@@ -91,8 +91,8 @@ async fn the_same_rush_with_some_servers_batching_and_some_not() {
     rush([true, false, true]).await;
 }
 
-/// Lock the ticket type's row on server 1 for half a second, as a long transaction there would,
-/// so holds made meanwhile queue up behind it; returns once it's locked.
+/// Lock the ticket type's row on server 1 for a second, as a long transaction there would, so
+/// holds made meanwhile queue up behind it; returns once it's locked.
 async fn lock_on_server_1(
     cluster: &Cluster,
     ticket_type: i64,
@@ -108,7 +108,7 @@ async fn lock_on_server_1(
                         .update(values! { held: col("held") })
                         .await?;
                     locked.notify_one();
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     Ok(())
                 })
                 .await
@@ -175,8 +175,8 @@ async fn a_batch_that_runs_out_shares_what_is_left_in_the_order_its_holds_came()
             })
             .await
         }));
-        // So they reach the writer in this order...
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // So they reach the writer in this order, with room for a slow runner...
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     blocker.await.unwrap().unwrap();
     let mut results = Vec::new();
@@ -2780,8 +2780,8 @@ async fn a_batch_of_bundle_holds_gives_each_every_part_or_none_in_the_order_they
             })
             .await
         }));
-        // So they reach the writer in this order...
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // So they reach the writer in this order, with room for a slow runner...
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     blocker.await.unwrap().unwrap();
     let mut results = Vec::new();
