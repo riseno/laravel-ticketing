@@ -422,7 +422,7 @@ testing::travel(10.seconds()).await?;                  // a room's next turn, ev
 WaitingRoom::admit().await?;                           // as the tick would
 ```
 
-It moves each stored time the package compares with the clock back by `span`: holds' ends, refunds' and webhooks' back-offs, waiting rooms' openings and turns, admissions' ends, price tiers' and promo codes' windows. It's refused in production.
+It moves each stored time the package compares with the clock back by `span`: holds' ends, refunds' and webhooks' back-offs, waiting rooms' openings and turns, admissions' ends, price tiers' and promo codes' windows. It's refused in production. The frozen clock is the moment the test's transaction began, a little before `laravel::now()` during the test, so to pass a time the test set from `laravel::now()`, such as a waiting room's `opens_at` an hour on, travel a little further: `61.minutes()`.
 
 **Stripe's webhook.** `sign_stripe_webhook(body, secret, timestamp)` signs a recorded Stripe payload for the route, with `STRIPE_WEBHOOK_SECRET` the test's. The package acts only on sessions it opened, which it names in their metadata, so a payload to replay needs it:
 

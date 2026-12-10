@@ -23,7 +23,8 @@ const TIMERS: &[(&str, &[&str])] = &[
 /// `refresh_database` runs each test in one; `app.travel(..)` moves only the application's clock.
 /// So this moves each of those times back by `span` instead, in the test's own transaction. Call
 /// [`Tickets::sweep`](crate::Tickets::sweep) or [`WaitingRoom::admit`](crate::WaitingRoom::admit)
-/// after it, as the scheduler and the tick would.
+/// after it, as the scheduler and the tick would. The frozen clock is when the transaction began,
+/// a little before `laravel::now()` in the test, so travel a little past a time set from that.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
