@@ -324,18 +324,20 @@ The database is the only thing servers share, so any of them can serve any reque
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
-The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, 9,999 buyers raced for 2,000 tickets, standing, or seated in 100 rows of 20 with every buyer after the best seat left: as guests, as signed-in buyers, and as signed-in buyers through a waiting room. Holds per second:
+The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, 9,999 buyers raced for 2,000 tickets, standing, or seated in 100 rows of 20 with every buyer after the best seat left, or for 2,000 bundles of a standing ticket and a parking space: as guests, as signed-in buyers, and as signed-in buyers through a waiting room. Holds per second:
 
-| Tickets | Batching | Guests | Signed in | Through a waiting room |
+| Each buyer holds | Batching | Guests | Signed in | Through a waiting room |
 | --- | --- | --- | --- | --- |
-| standing | off | 2,221 | 1,687 | 1,726 |
-| standing | on | 21,015 | 5,446 | 5,000 |
-| seated | off | 1,656 | 1,390 | 1,357 |
-| seated | on | 18,925 | 6,341 | 5,373 |
+| a standing ticket | off | 3,713 | 2,759 | 2,645 |
+| a standing ticket | on | 32,168 | 10,491 | 9,449 |
+| a seat | off | 2,668 | 2,110 | 2,086 |
+| a seat | on | 23,591 | 9,797 | 8,241 |
+| a ticket and parking, bundled | off | 1,942 | 1,494 | 1,461 |
+| a ticket and parking, bundled | on | 11,477 | 4,964 | 4,119 |
 
-Every run held all 2,000, and none was oversold. Through the waiting room, the buyers joined before the sale at about 5,300 a second, were let in at 10,400 to 10,600 a second with 1,000 every 100 ms set, and read their admissions at about 11,700 a second.
+Every run held all 2,000, and none was oversold. Through the waiting room, the buyers joined before the sale at about 8,700 a second, were let in at 10,600 to 10,700 a second with 1,000 every 100 ms set, and read their admissions at about 17,800 a second. Runners vary: the same holds measured about two thirds of these on the runner before.
 
-With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch. A signed-in buyer's hold also counts against their limits, four statements of its own that a batch doesn't share yet, and an admission adds one more.
+With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch. A signed-in buyer's hold also counts against their limits, four statements of its own that a batch doesn't share yet, and an admission adds one more. A bundle's hold is a hold of each of its ticket types, so a bundle of two costs about two holds, and reading the bundle's ticket types adds a query per hold.
 
 ## Test your application
 
