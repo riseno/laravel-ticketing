@@ -31,25 +31,35 @@ impl Stock {
         }
     }
 
-    /// Move `quantity` from available to held, if that many are available on both. Says whether
-    /// it did; when it didn't, neither counter changed.
-    pub(crate) async fn hold(self, quantity: i64) -> laravel::Result<bool> {
-        self.take(quantity, "held").await
+    /// Move `quantity` from available to held, if that many are available on both, and with
+    /// `outside`, only while that event's sale has no waiting room. Says whether it did; when it
+    /// didn't, neither counter changed.
+    pub(crate) async fn hold(self, quantity: i64, outside: Option<i64>) -> laravel::Result<bool> {
+        self.take(quantity, "held", outside).await
     }
 
     /// Move `quantity` from available to sold, for a payment whose hold had already given its
     /// stock back. Says whether it did, as [`Stock::hold`] does.
     pub(crate) async fn sell(self, quantity: i64) -> laravel::Result<bool> {
-        self.take(quantity, "sold").await
+        self.take(quantity, "sold", None).await
     }
 
-    async fn take(self, quantity: i64, column: &'static str) -> laravel::Result<bool> {
+    async fn take(
+        self,
+        quantity: i64,
+        column: &'static str,
+        outside: Option<i64>,
+    ) -> laravel::Result<bool> {
         let available = db::raw!("capacity - sold - held >= {quantity}");
+        let queue = outside.map(|event| {
+            db::raw!("NOT EXISTS (SELECT 1 FROM ticketing_waiting_rooms WHERE event_id = {event})")
+        });
         for (table, id) in self.rows() {
             let taken = db::table(table)
                 .filter(col("id").eq(id))
                 .filter(available.clone())
                 .filter((table == TYPES).then(|| col("seated").eq(self.seated)))
+                .filter(queue.clone().filter(|_| table == TYPES))
                 .increment(column, quantity)
                 .await?;
             if taken == 0 {

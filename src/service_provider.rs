@@ -6,13 +6,13 @@ use laravel::foundation::ServiceProvider;
 use laravel::prelude::*;
 
 use crate::services::batcher::Batcher;
-use crate::{FakeGateway, Outbox, PaymentGateway, console};
+use crate::{FakeGateway, Outbox, PaymentGateway, WaitingRoom, console};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers ticketing: the `ticketing_*` migrations, the gateway, the Stripe webhook route, the
-/// `ticketing:*` commands, the sweeper every minute, and the outbox's publisher, a tick every
-/// second on every server and queue worker.
+/// `ticketing:*` commands, the sweeper every minute, and two ticks every second on every server
+/// and queue worker: the outbox's publisher, and the waiting rooms' batches.
 ///
 /// The gateway is the one [`gateway`](Self::gateway) gives, or else Stripe when `STRIPE_SECRET`
 /// is set, or else [`FakeGateway`], which the application can resolve to pay its sessions. In
@@ -74,6 +74,9 @@ impl ServiceProvider for TicketingServiceProvider {
         app.ticks()
             .every(1.second(), async || Outbox::publish().await.map(drop))
             .name("ticketing:outbox");
+        app.ticks()
+            .every(1.second(), async || WaitingRoom::admit().await.map(drop))
+            .name("ticketing:waiting-rooms");
         #[cfg(feature = "stripe")]
         {
             let path = app

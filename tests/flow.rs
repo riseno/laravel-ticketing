@@ -16,8 +16,8 @@ use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     EventSeat, FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox,
     Payment, PaymentGateway, Received, RefundIssued, RefundStatus, SeatStatus, Stripe,
-    TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitlistOffered, WaitlistStatus,
-    Webhooks, consistent, sign_stripe_webhook,
+    TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted,
+    WaitlistOffered, WaitlistStatus, Webhooks, consistent, sign_stripe_webhook,
 };
 use serde_json::json;
 
@@ -2206,6 +2206,440 @@ async fn a_hold_of_a_ticket_type_loaded_before_it_had_seats_takes_none() {
             let hold = Tickets::hold(&seated, 1).await.unwrap();
             assert_eq!(labels(&hold).await.len(), 1);
             assert_eq!(consistent(&seated).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_room_draws_places_before_the_sale_and_lets_buyers_in_by_batches_in_line_order() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, _ga) = concert(100).await;
+            let opens_at = hours(1);
+            concert
+                .waiting_room()
+                .create()
+                .opens_at(opens_at)
+                .admit(5)
+                .await
+                .unwrap();
+            let mut early = Vec::new();
+            for i in 0..12 {
+                let buyer = user(&format!("Early{i}")).await;
+                let joined = concert.waiting_room().join(&buyer).await.unwrap();
+                assert!(
+                    matches!(joined, Admission::Early { opens_at: at } if at.as_second() == opens_at.as_second()),
+                    "{joined:?}"
+                );
+                early.push(buyer);
+            }
+            assert_eq!(
+                concert.waiting_room().join(&early[0]).await.unwrap(),
+                concert.waiting_room().admission(&early[0]).await.unwrap().unwrap(),
+                "joining twice keeps the place"
+            );
+
+            common::open_sale(&concert).await;
+            let (late, later) = (user("Late").await, user("Later").await);
+            assert!(matches!(
+                concert.waiting_room().join(&late).await.unwrap(),
+                Admission::Waiting { position: 13, .. }
+            ));
+            assert!(matches!(
+                concert.waiting_room().join(&later).await.unwrap(),
+                Admission::Waiting { position: 14, .. }
+            ));
+            let mut places = Vec::new();
+            for buyer in &early {
+                places.push(common::position(&concert, buyer).await);
+            }
+            let mut sorted = places.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (1..=12).collect::<Vec<u64>>(), "one place each");
+            assert_ne!(places, sorted, "the places were drawn, not first come");
+
+            // Each turn lets the next five in, in line order, and the next turn waits its time...
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 5);
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 0);
+            for (buyer, place) in early.iter().zip(&places) {
+                let admission = concert.waiting_room().admission(buyer).await.unwrap().unwrap();
+                match admission {
+                    Admission::Admitted { quantity, .. } => assert!(*place <= 5 && quantity == 4),
+                    Admission::Waiting { position, .. } => assert_eq!(position, place - 5),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let (Admission::Waiting { expected_at: sixth, .. }, Admission::Waiting { expected_at: last, .. }) = (
+                concert.waiting_room().admission(&early[places.iter().position(|p| *p == 6).unwrap()]).await.unwrap().unwrap(),
+                concert.waiting_room().admission(&later).await.unwrap().unwrap(),
+            ) else {
+                panic!("still waiting");
+            };
+            assert!(last.as_second() - sixth.as_second() >= 10, "two turns later");
+
+            common::next_turn(&concert).await;
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 5);
+            common::next_turn(&concert).await;
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 4);
+            assert!(matches!(
+                concert.waiting_room().admission(&later).await.unwrap(),
+                Some(Admission::Admitted { .. })
+            ));
+            common::next_turn(&concert).await;
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 0, "nobody is left waiting");
+            let room = db::table("ticketing_waiting_rooms")
+                .filter(col("event_id").eq(concert.id));
+            assert_eq!(room.clone().value::<i64>("batches").await.unwrap(), Some(3));
+            assert_eq!(room.value::<i64>("admitted").await.unwrap(), Some(14));
+            assert_eq!(outbox("WaitingRoomAdmitted").await, 14);
+
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<WaitingRoomAdmitted>(|admitted| {
+                admitted.user_id == later.id && admitted.quantity == 4
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holds_of_a_sale_with_a_waiting_room_need_the_buyers_own_admission_standing_or_seated() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, reserved, stalls) = common::seated(2, 10).await;
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("General admission")
+                .capacity(3)
+                .price(Money::usd(4900))
+                .await
+                .unwrap();
+            concert.waiting_room().create().await.unwrap();
+            let (taylor, abigail) = (user("Taylor").await, user("Abigail").await);
+            let a1 = seat(&stalls, "A", "1").await;
+            let a1 = EventSeat::query()
+                .filter(EventSeat::seat_id.eq(a1.id))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Without an admission, no hold, standing or seated, a buyer's or a guest's...
+            let required = Tickets::hold(&ga, 1).for_user(&taylor).await.unwrap_err();
+            assert!(required.is_admission_required() && !required.is_invalid_admission());
+            assert!(matches!(
+                refused(Tickets::hold(&ga, 1).await),
+                Error::AdmissionRequired { event } if event == "Rust Fest"
+            ));
+            assert!(matches!(
+                refused(Tickets::hold(&reserved, 1).for_user(&taylor).await),
+                Error::AdmissionRequired { .. }
+            ));
+            assert!(matches!(
+                refused(
+                    Tickets::hold_seats(&reserved, [a1.id])
+                        .for_user(&taylor)
+                        .await
+                ),
+                Error::AdmissionRequired { .. }
+            ));
+
+            assert!(matches!(
+                concert.waiting_room().join(&taylor).await.unwrap(),
+                Admission::Waiting { position: 1, .. }
+            ));
+            concert.waiting_room().join(&abigail).await.unwrap();
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 2);
+            let token = common::token(&concert, &taylor).await;
+
+            // Up to its quantity, of any of the event's types, and a hold that ends gives back...
+            let first = Tickets::hold(&ga, 2)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            assert!(first.admission_id.is_some());
+            let chosen = Tickets::hold_seats(&reserved, [a1.id])
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            assert_eq!(labels(&chosen).await, ["Stalls, row A, seat 1"]);
+            let used_up = Tickets::hold(&reserved, 2)
+                .for_user(&taylor)
+                .admission(&token)
+                .await;
+            assert_eq!(
+                refused(used_up),
+                Error::AdmissionUsedUp {
+                    quantity: 4,
+                    used: 3
+                }
+            );
+            assert_eq!(fresh(&reserved).await.held, 1, "the refusal took no seat");
+            let last = Tickets::hold(&ga, 1)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            first.release().await.unwrap();
+            let pair = Tickets::hold(&reserved, 2)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            assert_eq!(labels(&pair).await.len(), 2);
+
+            // Another buyer's, a guest's, a forged and another event's use of it are refused...
+            let invalid = |error: Error| matches!(error, Error::InvalidAdmission { .. });
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&abigail)
+                    .admission(&token)
+                    .await
+            )));
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1).admission(&token).await
+            )));
+            let forged = token.replacen("A1.", "A1.9", 1);
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&taylor)
+                    .admission(forged)
+                    .await
+            )));
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&taylor)
+                    .admission("A1.1.1.1.00")
+                    .await
+            )));
+            let (other, other_ga) = common::concert(10).await;
+            other.waiting_room().create().await.unwrap();
+            other.waiting_room().join(&taylor).await.unwrap();
+            WaitingRoom::admit().await.unwrap();
+            let elsewhere = common::token(&other, &taylor).await;
+            assert!(matches!(
+                refused(Tickets::hold(&ga, 1).for_user(&taylor).admission(&elsewhere).await),
+                Error::InvalidAdmission { message } if message.contains("another event")
+            ));
+            let _hold = Tickets::hold(&other_ga, 1)
+                .for_user(&taylor)
+                .admission(&elsewhere)
+                .await
+                .unwrap();
+
+            // An admission runs out by the database's clock, and joining again goes to the back...
+            common::run_out_admission(&concert, &taylor).await;
+            let expired = Tickets::hold(&ga, 1)
+                .for_user(&taylor)
+                .admission(&token)
+                .await;
+            assert!(
+                refused(expired)
+                    .to_string()
+                    .contains("join the waiting room again")
+            );
+            assert_eq!(
+                concert.waiting_room().admission(&taylor).await.unwrap(),
+                Some(Admission::Expired)
+            );
+            assert!(matches!(
+                concert.waiting_room().join(&taylor).await.unwrap(),
+                Admission::Waiting { position: 1, .. }
+            ));
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&taylor)
+                    .admission(&token)
+                    .await
+            )));
+            let abigails = common::token(&concert, &abigail).await;
+            assert!(concert.waiting_room().leave(&abigail).await.unwrap());
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&abigail)
+                    .admission(&abigails)
+                    .await
+            )));
+            assert_eq!(
+                concert.waiting_room().admission(&abigail).await.unwrap(),
+                None
+            );
+
+            // The waitlist's offers need none, and once the room closes, no hold does...
+            let entry = ga.waitlist().join(&abigail).quantity(2).await.unwrap();
+            assert_eq!(entry.status, WaitlistStatus::Offered, "stock was there");
+            last.release().await.unwrap();
+            assert!(concert.waiting_room().close().await.unwrap());
+            assert!(!concert.waiting_room().close().await.unwrap());
+            let _hold = Tickets::hold(&ga, 1)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            assert!(invalid(refused(
+                Tickets::hold(&ga, 1)
+                    .for_user(&taylor)
+                    .admission("forged")
+                    .await
+            )));
+            assert_eq!(consistent(&fresh(&ga).await).await.unwrap(), Ok(()));
+            assert_eq!(consistent(&fresh(&reserved).await).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_room_is_set_up_once_per_event_changed_in_place_and_refused_when_it_cant_work() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, _ga) = concert(10).await;
+            let taylor = user("Taylor").await;
+            assert!(matches!(
+                refused(concert.waiting_room().join(&taylor).await),
+                Error::NoWaitingRoom { .. }
+            ));
+            assert_eq!(
+                concert.waiting_room().admission(&taylor).await.unwrap(),
+                None
+            );
+            assert!(!concert.waiting_room().leave(&taylor).await.unwrap());
+
+            let room = db::table("ticketing_waiting_rooms").filter(col("event_id").eq(concert.id));
+            let settings = async || {
+                let row = room.clone();
+                (
+                    row.clone().value::<i64>("admit").await.unwrap().unwrap(),
+                    row.clone().value::<i64>("every_ms").await.unwrap().unwrap(),
+                    row.clone()
+                        .value::<i64>("lasts_seconds")
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    row.value::<i64>("max_per_admission")
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+            };
+            concert.waiting_room().create().await.unwrap();
+            assert_eq!(settings().await, (100, 10_000, 600, 4));
+            assert!(
+                matches!(
+                    concert.waiting_room().join(&taylor).await.unwrap(),
+                    Admission::Waiting { position: 1, .. }
+                ),
+                "it opens now unless it says"
+            );
+            concert
+                .waiting_room()
+                .create()
+                .admit(500)
+                .every(30.seconds())
+                .admission_lasts(15.minutes())
+                .max_per_admission(2)
+                .await
+                .unwrap();
+            assert_eq!(settings().await, (500, 30_000, 900, 2));
+            concert.waiting_room().create().admit(1000).await.unwrap();
+            assert_eq!(
+                settings().await,
+                (1000, 30_000, 900, 2),
+                "only what it names changes"
+            );
+            assert_eq!(room.clone().count().await.unwrap(), 1);
+
+            let limited = Event::create()
+                .name("Limited")
+                .max_per_user(6)
+                .await
+                .unwrap();
+            limited.waiting_room().create().await.unwrap();
+            assert_eq!(
+                db::table("ticketing_waiting_rooms")
+                    .filter(col("event_id").eq(limited.id))
+                    .value::<i64>("max_per_admission")
+                    .await
+                    .unwrap(),
+                Some(6),
+                "the event's limit per user"
+            );
+
+            for wrong in [
+                concert.waiting_room().create().admit(0).await,
+                concert.waiting_room().create().every(0.seconds()).await,
+                concert
+                    .waiting_room()
+                    .create()
+                    .admission_lasts(0.seconds())
+                    .await,
+                concert.waiting_room().create().max_per_admission(0).await,
+            ] {
+                assert!(wrong.unwrap_err().is_invalid_waiting_room());
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admissions_tickets_come_back_when_a_hold_runs_out_and_count_again_when_it_is_paid_late()
+{
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            concert
+                .waiting_room()
+                .create()
+                .max_per_admission(2)
+                .await
+                .unwrap();
+            let taylor = user("Taylor").await;
+            concert.waiting_room().join(&taylor).await.unwrap();
+            WaitingRoom::admit().await.unwrap();
+            let token = common::token(&concert, &taylor).await;
+            let used = async || {
+                db::table("ticketing_waiting_room_entries")
+                    .filter(col("user_id").eq(taylor.id))
+                    .value::<i64>("used")
+                    .await
+                    .unwrap()
+            };
+
+            let hold = Tickets::hold(&ga, 2)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            assert_eq!(used().await, Some(2));
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            assert_eq!(used().await, Some(0), "the hold ran out unpaid");
+
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            assert_eq!(
+                Order::find_or_fail(checkout.order.id).await.unwrap().status,
+                OrderStatus::Paid
+            );
+            assert_eq!(used().await, Some(2), "paid late, it counts again");
+            assert_eq!(
+                refused(
+                    Tickets::hold(&ga, 1)
+                        .for_user(&taylor)
+                        .admission(&token)
+                        .await
+                ),
+                Error::AdmissionUsedUp {
+                    quantity: 2,
+                    used: 2
+                }
+            );
         })
         .await;
 }

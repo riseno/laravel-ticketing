@@ -7,7 +7,8 @@
 //! [`Tickets::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
 //! [`Seat`]s sell reserved seats, chosen from a [`SeatMap`] or picked best first. [`Refund`]s of
 //! whole orders, single tickets or some money, transfers, and a [`Waitlist`] that offers returned
-//! stock to the next in line complete the flow.
+//! stock to the next in line complete the flow. A [`WaitingRoom`] holds a rush back: a fair place
+//! in line, batches let in at its rate, and signed admission tokens that holds need.
 //!
 //! Every guarantee is the database's: conditional updates, unique constraints, and transitions
 //! guarded by the status they expect, timed by the database's clock. Any server can serve any
@@ -56,7 +57,7 @@ pub use error::{Error, TicketingError};
 pub use events::{
     HoldExpired, HoldReleased, Inbox, OrderCancelled, OrderPaid, OrderRefunded, Outbox,
     RefundIssued, TicketCheckedIn, TicketIssued, TicketTransferred, TicketingEvent, TicketsHeld,
-    WaitlistOffered,
+    WaitingRoomAdmitted, WaitlistOffered,
 };
 #[cfg(feature = "stripe")]
 pub use http::stripe_webhook;
@@ -80,8 +81,8 @@ pub use service_provider::TicketingServiceProvider;
 #[doc(hidden)]
 pub use services::tickets::consistent;
 pub use services::{
-    Checkout, CheckoutSession, JoinWaitlist, MapRow, MapSeat, MapSection, SeatMap, Stats, Sweep,
-    Tickets, Waitlist,
+    Admission, Checkout, CheckoutSession, CreateWaitingRoom, JoinWaitlist, MapRow, MapSeat,
+    MapSection, SeatMap, Stats, Sweep, Tickets, WaitingRoom, Waitlist,
 };
 
 /// The types most code needs, in one import.
@@ -91,7 +92,7 @@ pub use services::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode, Refund, Seat,
-        Section, Ticket, TicketType, TicketingError, Tickets, Venue,
+        Admission, Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode,
+        Refund, Seat, Section, Ticket, TicketType, TicketingError, Tickets, Venue,
     };
 }

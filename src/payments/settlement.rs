@@ -9,6 +9,7 @@ use crate::models::{
     HoldRecord, HoldStatus, Order, OrderStatus, PromoCode, Refund, RefundStatus, TicketStatus,
     TicketType, WaitlistEntry, WaitlistStatus, hold, order, refund, ticket,
 };
+use crate::services::waiting_room;
 
 /// What settling a payment did.
 #[derive(Debug, Clone)]
@@ -79,6 +80,9 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
             if let Some(user) = hold.user_id {
                 // They paid, so they keep them, past their limits if need be...
                 let _ = stock::count_purchase(&ticket_type, user, hold.quantity, false).await?;
+            }
+            if let Some(admission) = hold.admission_id {
+                waiting_room::recount(admission, hold.quantity).await?;
             }
             if from != OrderStatus::Pending
                 && let Some(code) = order.promo_code_id

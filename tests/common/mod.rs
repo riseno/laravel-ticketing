@@ -40,6 +40,7 @@ impl HasTickets for User {}
 pub struct Cluster {
     pub apps: Vec<Application>,
     pub gateway: FakeGateway,
+    url: String,
     database: Database,
 }
 
@@ -54,6 +55,13 @@ impl Cluster {
     /// The first instance, for work that any instance could do.
     pub fn app(&self) -> &Application {
         &self.apps[0]
+    }
+
+    /// Start another instance on the same database, as a server added mid-rush.
+    pub fn add(&mut self) -> &Application {
+        self.apps
+            .push(configure(&self.url, self.gateway.clone()).create());
+        self.apps.last().unwrap()
     }
 
     /// Run `work` on instance `i`, as a request to that server would.
@@ -176,6 +184,7 @@ pub async fn cluster_with(
     Cluster {
         apps,
         gateway,
+        url,
         database,
     }
 }
@@ -299,4 +308,52 @@ pub async fn outbox(name: &str) -> u64 {
         .count()
         .await
         .unwrap()
+}
+
+/// A time long gone, for turns and admissions whose time has come.
+fn long_ago() -> Timestamp {
+    "2000-01-01T00:00:00Z".parse().unwrap()
+}
+
+/// Open the sale behind the event's waiting room now, as if its time had come.
+pub async fn open_sale(event: &Event) {
+    db::table("ticketing_waiting_rooms")
+        .filter(col("event_id").eq(event.id))
+        .update(values! { opens_at: long_ago(), next_batch_at: long_ago() })
+        .await
+        .unwrap();
+}
+
+/// Make the event's waiting room's next turn come now.
+pub async fn next_turn(event: &Event) {
+    db::table("ticketing_waiting_rooms")
+        .filter(col("event_id").eq(event.id))
+        .update(values! { next_batch_at: long_ago() })
+        .await
+        .unwrap();
+}
+
+/// Make the user's admission to the event run out now.
+pub async fn run_out_admission(event: &Event, user: &User) {
+    db::table("ticketing_waiting_room_entries")
+        .filter(col("event_id").eq(event.id) & col("user_id").eq(user.id))
+        .update(values! { expires_at: long_ago() })
+        .await
+        .unwrap();
+}
+
+/// The user's admission token to the event, once they're let in.
+pub async fn token(event: &Event, user: &User) -> String {
+    match event.waiting_room().admission(user).await.unwrap() {
+        Some(laravel_ticketing::Admission::Admitted { token, .. }) => token,
+        other => panic!("{} isn't let in: {other:?}", user.name),
+    }
+}
+
+/// The user's place in line for the event, once the sale is open.
+pub async fn position(event: &Event, user: &User) -> u64 {
+    match event.waiting_room().admission(user).await.unwrap() {
+        Some(laravel_ticketing::Admission::Waiting { position, .. }) => position,
+        other => panic!("{} isn't waiting: {other:?}", user.name),
+    }
 }

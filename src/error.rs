@@ -179,6 +179,36 @@ pub enum Error {
     #[error("the seats can't be set up like that: {message}")]
     #[status(422)]
     InvalidSeats { message: String },
+    /// The event has no waiting room to join.
+    #[error("{event} has no waiting room; hold its tickets without joining one")]
+    #[status(404)]
+    NoWaitingRoom { event: String },
+    /// The event sells through a waiting room, and the hold has no admission token.
+    #[error(
+        "{event} sells through a waiting room; join it with `event.waiting_room().join(&user)`, and once they're let in, hold with `.for_user(&user).admission(&token)`"
+    )]
+    #[status(403)]
+    AdmissionRequired { event: String },
+    /// The admission token isn't one this hold may use.
+    #[error("this admission token can't be used: {message}")]
+    #[status(403)]
+    InvalidAdmission { message: String },
+    /// The buyer's time to hold ran out.
+    #[error(
+        "this admission ran out at {expired_at}; join the waiting room again, at the back of the line"
+    )]
+    #[status(410)]
+    AdmissionExpired { expired_at: Timestamp },
+    /// The admission's holds already have as many tickets as it allows.
+    #[error(
+        "this admission allows {quantity} tickets, and its holds have {used}; hold no more than {}, or release a hold", (quantity - used).max(0)
+    )]
+    #[status(422)]
+    AdmissionUsedUp { quantity: i64, used: i64 },
+    /// A waiting room can't be set up like that.
+    #[error("the waiting room can't be set up like that: {message}")]
+    #[status(422)]
+    InvalidWaitingRoom { message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error("the payment gateway failed: {0}; the sweeper retries what it can")]
     #[status(502)]
@@ -278,6 +308,12 @@ checks! {
     is_accessible_seat => AccessibleSeat,
     is_companion_seat => CompanionSeat,
     is_invalid_seats => InvalidSeats,
+    is_no_waiting_room => NoWaitingRoom,
+    is_admission_required => AdmissionRequired,
+    is_invalid_admission => InvalidAdmission,
+    is_admission_expired => AdmissionExpired,
+    is_admission_used_up => AdmissionUsedUp,
+    is_invalid_waiting_room => InvalidWaitingRoom,
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,

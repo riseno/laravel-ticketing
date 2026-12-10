@@ -1,7 +1,8 @@
 //! The database's clock, in each driver's SQL. Every expiry is written and compared with it, so
 //! servers whose clocks disagree still agree on when a hold runs out.
 
-use laravel::db::{self, Driver, Raw};
+use laravel::db::{self, AssertSqlSafe, Driver, Raw};
+use laravel::time::Timestamp;
 
 /// The database's current time, as a value or in a condition.
 pub(crate) fn now() -> laravel::Result<Raw> {
@@ -23,6 +24,20 @@ pub(crate) fn later(seconds: i64) -> laravel::Result<Raw> {
             db::raw!("strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', {modifier})")
         }
     })
+}
+
+/// The database's current time, read, for arithmetic on times the database gave.
+pub(crate) async fn read() -> laravel::Result<Timestamp> {
+    let sql = match db::default_connection()?.driver() {
+        Driver::Postgres => "SELECT CURRENT_TIMESTAMP AT TIME ZONE 'UTC'",
+        Driver::MySql | Driver::MariaDb => "SELECT UTC_TIMESTAMP(6)",
+        Driver::Sqlite => "SELECT strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')",
+    };
+    db::default_connection()?
+        .query(AssertSqlSafe(sql))
+        .scalar::<Timestamp>()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("the database didn't say what time it is"))
 }
 
 /// Whether the default connection can skip rows another transaction has locked:

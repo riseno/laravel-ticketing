@@ -303,3 +303,83 @@ Rows are a seat's `row` and `row_index`, not a table: a row is only ever its sea
 | A seat released while another server holds it | the release and the hold both change the type's row first; the seat's status guards each |
 | A late payment and a new buyer for its seats | the seats are taken back with `WHERE hold_id = ? AND status = 'available'`, all or the payment is refunded |
 | Seats added on two servers at once | `insert_or_ignore` on `(event_id, seat_id)`, and the capacity counted from the rows |
+
+## Pass 2, step 4: a waiting room
+
+Drafted before the code.
+
+```rust
+// Before the sale: put it behind a waiting room. From nine, 500 buyers are let in every 30
+// seconds, each for 10 minutes and up to 4 tickets. Everything has a default but the time.
+concert.waiting_room().create()
+    .opens_at(nine).admit(500).every(30.seconds())
+    .admission_lasts(10.minutes()).max_per_admission(4)
+    .await?;
+
+// A buyer joins, and asks where they are until they're let in (a page polls, or a listener of
+// `WaitingRoomAdmitted` tells them).
+let admission = concert.waiting_room().join(&user).await?;
+match concert.waiting_room().admission(&user).await? {
+    Some(Admission::Early { opens_at }) => { /* "you'll get a place at random at nine" */ }
+    Some(Admission::Waiting { position, expected_at }) => { /* "you're number 1,234" */ }
+    Some(Admission::Admitted { token, quantity, expires_at }) => { /* send them to the shop */ }
+    Some(Admission::Expired) | None => { /* join again, at the back */ }
+}
+
+// A hold of a sale with a waiting room needs the buyer's token, standing or seated.
+let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
+let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).admission(&token).await?;
+
+concert.waiting_room().leave(&user).await?; // gives the place up
+concert.waiting_room().close().await?;      // the rush is over: holds need no token again
+```
+
+| Concept | Type | Table |
+| --- | --- | --- |
+| An event's waiting room | `WaitingRoom` (from `event.waiting_room()`, as `ga.waitlist()`), with `create()`, `join`, `admission`, `leave`, `close`, and `WaitingRoom::admit()` for every room | `ticketing_waiting_rooms` (one per event) |
+| A buyer's place, then their admission | (internal) | `ticketing_waiting_room_entries` (one per event and user) |
+| Where a buyer is | `Admission`: `Early`, `Waiting`, `Admitted`, `Expired`; it serializes for a page that polls | |
+| A buyer let in | `WaitingRoomAdmitted { event_id, user_id, quantity, expires_at }`, through the outbox | |
+
+- **The line is in the database**: one row per event and user, unique, so a buyer joins once
+  however many servers they reach. Joining is one insert, and no row is shared by every join, so
+  joins don't wait on each other.
+- **A fair place**: who joins before `opens_at` gets a place drawn at random (a random number from
+  the operating system's generator), so arriving first or by a script gains nothing; who joins
+  later goes to the back, in the order the database numbered them. A place isn't shown before the
+  sale opens, so leaving and joining again to draw a better one is blind; after it opens, joining
+  again goes to the back.
+- **Batches at a rate**: the room's row has its next batch's time, by the database's clock, and a
+  counter. Every server's tick, once a second, finds the rooms whose time has come, and takes each
+  turn with `UPDATE .. SET batches = batches + 1, next_batch_at = .. WHERE id = ? AND batches = k`:
+  one server wins each turn, and lets in the next `admit` waiting entries, in order, in the same
+  transaction. A server killed mid-batch rolls it back, and the next tick on any server takes the
+  turn. Turns are `every` apart without drifting; a room that fell behind (every server down)
+  catches up at most one second's worth, then carries on from now.
+- **Tokens**: `A1.{entry}.{user}.{event}.{hmac}`, signed like QR codes with `TICKETING_QR_KEY` or
+  `APP_KEY`. A hold checks the signature, the event and the user (`for_user` must be the buyer it
+  was given to) before it starts, then, in its transaction, counts its tickets against the
+  admission: `UPDATE .. SET used = used + n WHERE id = ? AND status = 'admitted' AND expires_at >
+  now AND used + n <= quantity`. So a token can't hold past its quantity, on any number of servers,
+  nor after it expires by the database's clock, nor for another buyer. A hold that ends unpaid
+  gives its tickets back to its admission, as it does to the limits per user.
+- **Holds without a token** of a sale with a waiting room are refused (`Error::AdmissionRequired`),
+  guests' too, as a token is a buyer's. A sale without one holds as before; a genuine token of a
+  room that has closed is ignored. Waitlist offers are holds the package makes for those in that
+  line, and need none.
+- **No cost for sales without one**: a batch of holds without admissions takes its stock with
+  `.. AND NOT EXISTS (SELECT 1 FROM ticketing_waiting_rooms WHERE event_id = ?)` in the stock
+  update it already makes, and the room is read only when that update fails though the stock
+  was there, or a batch mixes holds with and without admissions. (Added after the first load run:
+  a read per hold before it was batched cost a quarter of the batched holds a second.)
+- **Errors**: `NoWaitingRoom`, `AdmissionRequired`, `InvalidAdmission { message }` (forged, another
+  event's or buyer's, or a place given up), `AdmissionExpired`, `AdmissionUsedUp { quantity,
+  used }`, `InvalidWaitingRoom { message }`, each with its check.
+
+| Race | Guard |
+| --- | --- |
+| One buyer joining on several servers | `(event_id, user_id)` unique, `insert_or_ignore` |
+| Servers' ticks letting in the same batch | `UPDATE .. WHERE batches = k` on the room's row, and the batch in its transaction |
+| A server killed mid-batch, or added | the batch rolls back with its turn; every server's tick is the same conditional update |
+| One token on several servers | `used + n <= quantity` in one conditional update, in each hold's transaction |
+| Expiry, whatever the servers' clocks say | `expires_at` written and compared with the database's clock |

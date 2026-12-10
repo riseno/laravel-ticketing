@@ -9,6 +9,7 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 - [Define what's for sale](#define-whats-for-sale)
 - [Sell reserved seats](#sell-reserved-seats)
 - [Hold tickets](#hold-tickets)
+- [Queue a rush](#queue-a-rush)
 - [Take payment](#take-payment)
 - [Deliver tickets](#deliver-tickets)
 - [Check tickets in](#check-tickets-in)
@@ -43,7 +44,7 @@ Register the provider, implement `HasTickets` for your user, then run `migrate`:
 impl laravel_ticketing::HasTickets for User {}
 ```
 
-The provider adds the `ticketing_*` tables, the Stripe webhook route, the `ticketing:*` commands, the sweeper every minute, and the outbox's publisher. The default `stripe` feature brings Stripe; without `STRIPE_SECRET` the application uses the fake gateway, which refuses to start in production.
+The provider adds the `ticketing_*` tables, the Stripe webhook route, the `ticketing:*` commands, the sweeper every minute, the outbox's publisher, and the waiting rooms' batches. The default `stripe` feature brings Stripe; without `STRIPE_SECRET` the application uses the fake gateway, which refuses to start in production.
 
 ## At a glance
 
@@ -59,6 +60,8 @@ concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await
 let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
 let hold = Tickets::hold_seats(&reserved, seat_ids).for_user(&user).await?;       // or Err(SeatTaken)
 let map = concert.seat_map().await?;                           // JSON for a seat picker
+let admission = concert.waiting_room().join(&user).await?;     // a fair place in line, then a token
+let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
 let checkout = hold.checkout().with_promo("EARLY").await?;    // a Stripe Checkout Session
 // Redirect to checkout.url. Stripe's webhook, at /stripe/webhook, issues the tickets.
 
@@ -145,6 +148,29 @@ The hold is one `UPDATE ... SET held = held + 2 WHERE capacity - sold - held >= 
 Without `expires_in`, a hold lasts `TICKETING_HOLD_MINUTES` (10). `user.holds()` lists a user's active holds.
 
 Every refusal is an `Error` whose message says what to do next. `error.is_sold_out()`, `error.is_user_limit_exceeded()`, `error.is_event_limit_exceeded()` and one check for each other refusal tell them apart, and `Error::from_laravel(&error)` gets the refusal back to match on its fields.
+
+## Queue a rush
+
+A waiting room holds a rush back from the sale: buyers join a line kept in the database, are let in in batches at the room's rate, and hold with the token their admission gives them.
+
+```rust
+concert.waiting_room().create().opens_at(nine).admit(500).every(30.seconds()).await?;
+
+match concert.waiting_room().join(&user).await? {               // and again, as their page polls
+    Admission::Early { opens_at } => { /* "you'll get a place at random at nine" */ }
+    Admission::Waiting { position, expected_at } => { /* "you're number 1,234" */ }
+    Admission::Admitted { token, .. } => { /* send them to the shop with the token */ }
+    Admission::Expired => { /* their time ran out: joining again goes to the back */ }
+}
+let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?;
+concert.waiting_room().close().await?;                          // the rush is over
+```
+
+- **A fair place**: everyone who joins before `opens_at` gets a place drawn at random, so arriving first, or by a script, gains nothing, and the place shows once the sale opens; who joins later goes to the back. A buyer has one place, however many servers or tabs they join from.
+- **Batches at a rate**: from `opens_at`, `admit` buyers are let in every `every`, in line order: 100 every 10 seconds unless it says. A tick lets them in on every server, and one conditional update on the room's row takes each turn, so each batch is let in once, a server killed mid-batch leaves its turn to the others, and servers can be added at any time. `WaitingRoomAdmitted` tells a listener who's in.
+- **Admission tokens** are signed like QR codes. A hold of a sale with a waiting room needs one, standing or seated (`Error::AdmissionRequired`), for the buyer it was given to (`Error::InvalidAdmission`), until it runs out by the database's clock (`.admission_lasts(..)`, 10 minutes; `Error::AdmissionExpired`). Its holds have at most `max_per_admission` tickets at once, held or bought, of any of the event's ticket types: the event's `max_per_user`, or 4 (`Error::AdmissionUsedUp`). A hold that ends unpaid gives its tickets back.
+- **What it doesn't gate**: the waitlist's offers, holds the package makes for those in that line, and a sale without a waiting room, which sells as before. Once a room closes, its tokens are ignored; a forged one is always refused.
+- **Changing it**: `create()` again changes only what it names, such as `.admit(1000)` mid-rush, and `close()` ends it, after which holds need no token.
 
 ## Take payment
 
@@ -239,7 +265,7 @@ async fn email_ticket(issued: Event<TicketIssued>) -> laravel::Result<()> {
 }
 ```
 
-`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `OrderRefunded`, `OrderCancelled` and `WaitlistOffered` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
+`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `OrderRefunded`, `OrderCancelled`, `WaitlistOffered` and `WaitingRoomAdmitted` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
 
 ## Run on many servers
 
@@ -251,6 +277,9 @@ The database is the only thing servers share, so any of them can serve any reque
 | Buyers for the same seats | one row per event and seat; the seats read under the ticket type's row lock, which every change to its seats takes first, and claimed by `UPDATE ... WHERE id IN (..) AND status = 'available'`, every row or the transaction rolls back |
 | Stock running out in a batch of holds | what's left read under the type's and pool's row locks, and shared out in the order the holds came |
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
+| A buyer joining a waiting room on several servers | a unique `(event_id, user_id)` row, inserted or ignored |
+| Servers letting a waiting room's batch in | `UPDATE ... SET batches = batches + 1 WHERE batches = k` on the room's row, with the batch in that transaction |
+| One admission token on several servers | `UPDATE ... SET used = used + n WHERE used + n <= quantity AND expires_at > now` in each hold's transaction |
 | A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
 | A payment as its hold expires | both move the hold with `WHERE status = 'active'`, the hold's row locked first |
 | Duplicate and out-of-order webhooks | the gateway's event id as primary key, and status-guarded transitions; one that arrives too early is retried |
@@ -313,7 +342,7 @@ Open `http://localhost:8000`, sign in with a name, hold tickets, pay with the co
 
 ## What isn't supported yet
 
-A waiting room for ticket rushes, bundles, and several prices for one seat, such as an adult's and a child's.
+Bundles, and several prices for one seat, such as an adult's and a child's.
 
 ## License
 

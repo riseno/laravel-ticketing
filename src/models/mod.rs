@@ -12,6 +12,7 @@ pub(crate) mod section;
 pub(crate) mod ticket;
 pub(crate) mod ticket_type;
 pub(crate) mod venue;
+pub(crate) mod waiting_room;
 pub(crate) mod waitlist_entry;
 
 pub use event::Event;

@@ -93,14 +93,7 @@ impl Ticket {
     ///
     /// Fails with [`Error::NotConfigured`] when neither `TICKETING_QR_KEY` nor `APP_KEY` is set.
     pub fn qr_code(&self) -> laravel::Result<String> {
-        let body = format!("{PREFIX}.{}.{}", self.id, self.code);
-        let signature = hex::encode(
-            signer()?
-                .chain_update(body.as_bytes())
-                .finalize()
-                .into_bytes(),
-        );
-        Ok(format!("{body}.{signature}"))
+        sign(&format!("{PREFIX}.{}.{}", self.id, self.code))
     }
 
     /// Give the ticket to another user. The old QR code stops working, as the code is replaced,
@@ -161,7 +154,34 @@ fn refusal(ticket: &Ticket) -> Option<Error> {
     })
 }
 
-/// The HMAC that signs QR payloads, keyed with `TICKETING_QR_KEY`, or else `APP_KEY`.
+/// `body`, followed by its signature: HMAC-SHA256 keyed with `TICKETING_QR_KEY`, or else
+/// `APP_KEY`, as QR payloads and admission tokens are signed.
+pub(crate) fn sign(body: &str) -> laravel::Result<String> {
+    let signature = hex::encode(
+        signer()?
+            .chain_update(body.as_bytes())
+            .finalize()
+            .into_bytes(),
+    );
+    Ok(format!("{body}.{signature}"))
+}
+
+/// What [`sign`] signed, when the signature is right.
+pub(crate) fn signed(payload: &str) -> laravel::Result<Option<&str>> {
+    let Some((body, signature)) = payload.trim().rsplit_once('.') else {
+        return Ok(None);
+    };
+    let Ok(signature) = hex::decode(signature) else {
+        return Ok(None);
+    };
+    let right = signer()?
+        .chain_update(body.as_bytes())
+        .verify_slice(&signature)
+        .is_ok();
+    Ok(right.then_some(body))
+}
+
+/// The HMAC that signs, keyed with `TICKETING_QR_KEY`, or else `APP_KEY`.
 fn signer() -> laravel::Result<Hmac<Sha256>> {
     let config = laravel::config();
     let key = config
@@ -178,20 +198,9 @@ fn signer() -> laravel::Result<Hmac<Sha256>> {
 
 /// The ticket id and code in a QR payload whose signature is right.
 fn verify(payload: &str) -> laravel::Result<Option<(i64, String)>> {
-    let payload = payload.trim();
-    let Some((body, signature)) = payload.rsplit_once('.') else {
+    let Some(body) = signed(payload)? else {
         return Ok(None);
     };
-    let Ok(signature) = hex::decode(signature) else {
-        return Ok(None);
-    };
-    if signer()?
-        .chain_update(body.as_bytes())
-        .verify_slice(&signature)
-        .is_err()
-    {
-        return Ok(None);
-    }
     let mut parts = body.splitn(3, '.');
     let (Some(PREFIX), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next()) else {
         return Ok(None);

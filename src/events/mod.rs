@@ -5,6 +5,7 @@
 
 use laravel::event::Event;
 use laravel::queue::Queueable;
+use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::Money;
@@ -278,5 +279,25 @@ events! {
         pub ticket_type_id: i64,
         pub user_id: i64,
         pub quantity: i64,
+    }
+
+    /// A buyer was let in from an event's waiting room, and may hold up to `quantity` tickets
+    /// until `expires_at`.
+    ///
+    /// ```no_run
+    /// use laravel::event::Event;
+    /// use laravel_ticketing::WaitingRoomAdmitted;
+    ///
+    /// laravel::Application::configure().with_events(|events, _| {
+    ///     events.listen(async |admitted: Event<WaitingRoomAdmitted>| {
+    ///         // Tell admitted.user_id it's their turn, until admitted.expires_at...
+    ///     });
+    /// });
+    /// ```
+    WaitingRoomAdmitted {
+        pub event_id: i64,
+        pub user_id: i64,
+        pub quantity: i64,
+        pub expires_at: Timestamp,
     }
 }

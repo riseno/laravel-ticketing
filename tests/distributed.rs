@@ -6,7 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Cluster, cluster, cluster_with, concert, fresh, outbox, run_out, user};
+use common::{Cluster, User, cluster, cluster_with, concert, fresh, outbox, run_out, user};
 use laravel::db::{self, col, values};
 use laravel::event::Event as Dispatched;
 use laravel::testing::prelude::*;
@@ -14,7 +14,7 @@ use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     EventSeat, HoldRecord, HoldStatus, Inbox, OrderStatus, Outbox, Received, RefundStatus,
-    TicketIssued, TicketsHeld, Webhooks, consistent,
+    TicketIssued, TicketsHeld, WaitingRoom, Webhooks, consistent,
 };
 
 /// Every result of `work`, run once for each of `n` buyers, spread over the cluster's servers,
@@ -1911,9 +1911,592 @@ async fn seats_put_on_sale_on_two_servers_at_once_are_on_sale_once() {
         .await;
 }
 
+/// An event behind a waiting room that opens in an hour, letting `admit` in each turn, and
+/// `buyers` users.
+async fn rush_room(admit: i64, every: Duration, buyers: usize) -> (Event, TicketType, Vec<User>) {
+    let (concert, ga) = concert(1000).await;
+    concert
+        .waiting_room()
+        .create()
+        .opens_at(laravel::now().plus(1.hour()).timestamp())
+        .admit(admit)
+        .every(every)
+        .await
+        .unwrap();
+    let mut users = Vec::with_capacity(buyers);
+    for i in 0..buyers {
+        users.push(user(&format!("Buyer{i}")).await);
+    }
+    (concert, ga, users)
+}
+
+/// The entries of the event's waiting room in line order: their user, and when they were let in.
+async fn line(concert: &Event) -> Vec<(i64, Option<Timestamp>)> {
+    db::table("ticketing_waiting_room_entries")
+        .select(["user_id", "admitted_at"])
+        .filter(col("event_id").eq(concert.id))
+        .order_by("draw")
+        .order_by("id")
+        .get::<(i64, Option<Timestamp>)>()
+        .await
+        .unwrap()
+}
+
+/// A waiting room's counter.
+async fn room(concert: &Event, column: &str) -> i64 {
+    db::table("ticketing_waiting_rooms")
+        .filter(col("event_id").eq(concert.id))
+        .value::<i64>(column)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buyers_joining_on_three_servers_at_once_get_one_place_each_in_one_line() {
+    let cluster = cluster(3).await;
+    let (concert, _ga, users) = cluster
+        .on(0, async || {
+            rush_room(25, Duration::from_secs(10), 120).await
+        })
+        .await;
+    let (concert, users) = (Arc::new(concert), Arc::new(users));
+
+    // Each of the first 100 joins on all three servers at once, before the sale opens...
+    let early = race(&cluster, 300, |i| {
+        let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+        Box::pin(async move { concert.waiting_room().join(&users[i / 3]).await.unwrap() })
+    })
+    .await;
+    assert!(
+        early
+            .iter()
+            .all(|admission| matches!(admission, Admission::Early { .. }))
+    );
+    cluster
+        .on(0, async || {
+            let entries = line(&concert).await;
+            assert_eq!(entries.len(), 100, "one place each");
+            common::open_sale(&concert).await;
+        })
+        .await;
+
+    // ...and the last 20, twice each, once it has...
+    let late = race(&cluster, 40, |i| {
+        let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+        Box::pin(async move {
+            concert
+                .waiting_room()
+                .join(&users[100 + i / 2])
+                .await
+                .unwrap()
+        })
+    })
+    .await;
+    assert!(
+        late.iter()
+            .all(|admission| matches!(admission, Admission::Waiting { .. }))
+    );
+    let places = race(&cluster, 120, |i| {
+        let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+        Box::pin(async move { common::position(&concert, &users[i]).await })
+    })
+    .await;
+    let mut early_places = places[..100].to_vec();
+    early_places.sort_unstable();
+    assert_eq!(early_places, (1..=100).collect::<Vec<u64>>());
+    let mut late_places = places[100..].to_vec();
+    late_places.sort_unstable();
+    assert_eq!(
+        late_places,
+        (101..=120).collect::<Vec<u64>>(),
+        "after every early one"
+    );
+    assert_ne!(
+        &places[..100],
+        early_places.as_slice(),
+        "drawn, not first come"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_letting_a_waiting_room_in_at_once_let_each_turns_batch_in_once_in_line_order() {
+    let cluster = cluster(3).await;
+    let (concert, _ga, users) = cluster
+        .on(0, async || {
+            let rush = rush_room(7, Duration::from_secs(10), 100).await;
+            for buyer in &rush.2 {
+                rush.0.waiting_room().join(buyer).await.unwrap();
+            }
+            common::open_sale(&rush.0).await;
+            rush
+        })
+        .await;
+    for round in 1..=10 {
+        let admitted = race(&cluster, 12, |_| {
+            Box::pin(async move { WaitingRoom::admit().await.unwrap() })
+        })
+        .await;
+        assert_eq!(admitted.iter().sum::<u64>(), 7, "round {round}");
+        cluster
+            .on(0, async || common::next_turn(&concert).await)
+            .await;
+    }
+    cluster
+        .on(1, async || {
+            let entries = line(&concert).await;
+            let let_in = entries.iter().take_while(|(_, at)| at.is_some()).count();
+            assert_eq!(let_in, 70, "the first 70 in line, and nobody after them");
+            assert!(entries[70..].iter().all(|(_, at)| at.is_none()));
+            assert_eq!(
+                (
+                    room(&concert, "batches").await,
+                    room(&concert, "admitted").await
+                ),
+                (10, 70)
+            );
+            assert_eq!(outbox("WaitingRoomAdmitted").await, 70);
+            for buyer in &users {
+                let place = entries.iter().position(|(id, _)| *id == buyer.id).unwrap();
+                let admission = concert
+                    .waiting_room()
+                    .admission(buyer)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(matches!(admission, Admission::Admitted { .. }), place < 70);
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_killed_mid_batch_leaves_its_turn_to_the_others() {
+    let mut cluster = cluster(3).await;
+    let (concert, _ga, _users) = cluster
+        .on(0, async || {
+            let rush = rush_room(5, Duration::from_secs(10), 20).await;
+            for buyer in &rush.2 {
+                rush.0.waiting_room().join(buyer).await.unwrap();
+            }
+            common::open_sale(&rush.0).await;
+            rush
+        })
+        .await;
+    let concert = Arc::new(concert);
+    // Server 2 holds the first in line's row, so server 0 takes the turn and then waits for it,
+    // mid-batch (SQLite has one lock, so there server 0 waits to take the turn)...
+    let first = cluster.on(2, async || line(&concert).await[0].0).await;
+    let (locked, release) = (
+        tokio::sync::oneshot::channel(),
+        tokio::sync::oneshot::channel::<()>(),
+    );
+    let (locked_tx, locked_rx) = locked;
+    let (release_tx, release_rx) = release;
+    let holder = {
+        let (app, concert) = (cluster.apps[2].clone(), Arc::clone(&concert));
+        tokio::spawn(async move {
+            app.scope(async || {
+                db::transaction(async |_| {
+                    db::table("ticketing_waiting_room_entries")
+                        .filter(col("event_id").eq(concert.id) & col("user_id").eq(first))
+                        .update(values! { used: 0 })
+                        .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    Ok::<_, laravel::Error>(())
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        })
+    };
+    locked_rx.await.unwrap();
+    let doomed = {
+        let app = cluster.apps[0].clone();
+        tokio::spawn(async move { app.scope(async || WaitingRoom::admit().await).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!doomed.is_finished(), "server 0 is waiting mid-batch");
+    doomed.abort();
+    assert!(doomed.await.unwrap_err().is_cancelled());
+    drop(cluster.apps.remove(0));
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+
+    // ...and the others take the turn it never finished, once...
+    let added = cluster.add().clone();
+    let admitted = race(&cluster, 6, |_| {
+        Box::pin(async { WaitingRoom::admit().await.unwrap() })
+    })
+    .await;
+    assert_eq!(admitted.iter().sum::<u64>(), 5);
+    added
+        .scope(async || {
+            let entries = line(&concert).await;
+            assert!(entries[..5].iter().all(|(_, at)| at.is_some()));
+            assert!(entries[5..].iter().all(|(_, at)| at.is_none()));
+            assert_eq!(
+                (
+                    room(&concert, "batches").await,
+                    room(&concert, "admitted").await
+                ),
+                (1, 5)
+            );
+            assert_eq!(outbox("WaitingRoomAdmitted").await, 5);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_keeps_its_rate_and_its_order_when_servers_are_killed_and_added_mid_rush() {
+    const EVERY: Duration = Duration::from_millis(20);
+    let mut cluster = cluster(3).await;
+    let (concert, _ga, _users) = cluster
+        .on(0, async || {
+            let rush = rush_room(3, EVERY, 240).await;
+            for buyer in &rush.2 {
+                rush.0.waiting_room().join(buyer).await.unwrap();
+            }
+            common::open_sale(&rush.0).await;
+            rush
+        })
+        .await;
+    let concert = Arc::new(concert);
+    // Each server lets turns in as fast as it can, as its tick would if it ticked that often...
+    let start = |app: &Application| {
+        let (app, concert) = (app.clone(), Arc::clone(&concert));
+        tokio::spawn(async move {
+            app.scope(async || {
+                while room(&concert, "admitted").await < 240 {
+                    WaitingRoom::admit().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        })
+    };
+    let mut admitters: Vec<_> = cluster.apps.iter().map(start).collect();
+    // ...while one is killed mid-batch, and another started, again and again...
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let killed = admitters.remove(0);
+        killed.abort();
+        let _ = killed.await;
+        drop(cluster.apps.remove(0));
+        admitters.push(start(cluster.add()));
+    }
+    for admitter in admitters {
+        admitter.await.unwrap();
+    }
+    cluster
+        .on(0, async || {
+            let entries = line(&concert).await;
+            let times: Vec<Timestamp> = entries.iter().map(|(_, at)| at.unwrap()).collect();
+            assert!(times.is_sorted(), "let in in line order");
+            assert_eq!(
+                (
+                    room(&concert, "batches").await,
+                    room(&concert, "admitted").await
+                ),
+                (80, 240)
+            );
+            assert_eq!(
+                outbox("WaitingRoomAdmitted").await,
+                240,
+                "each once, as its entry was"
+            );
+            // Turn k is due 20ms after turn k - 1, however many servers came and went...
+            let span = times[239].duration_since(times[0]);
+            assert!(
+                span >= laravel::time::SignedDuration::try_from(
+                    EVERY * 79 - Duration::from_millis(100)
+                )
+                .unwrap(),
+                "80 turns 20ms apart took {span:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_admission_used_on_three_servers_at_once_never_holds_more_than_its_quantity() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let (ga, reserved, users) = cluster
+        .on(0, async || {
+            let (concert, reserved, _stalls) = common::seated(4, 10).await;
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("General admission")
+                .capacity(200)
+                .price(Money::usd(4900))
+                .await
+                .unwrap();
+            concert
+                .waiting_room()
+                .create()
+                .max_per_admission(5)
+                .await
+                .unwrap();
+            let mut users = Vec::new();
+            for i in 0..12 {
+                let buyer = user(&format!("Buyer{i}")).await;
+                concert.waiting_room().join(&buyer).await.unwrap();
+                users.push(buyer);
+            }
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 12);
+            let mut tokens = Vec::new();
+            for buyer in &users {
+                tokens.push(common::token(&concert, buyer).await);
+            }
+            (
+                ga,
+                reserved,
+                users.into_iter().zip(tokens).collect::<Vec<_>>(),
+            )
+        })
+        .await;
+    let (ga, reserved, users) = (Arc::new(ga), Arc::new(reserved), Arc::new(users));
+    let hold = |i: usize| {
+        let (ga, reserved, users) = (Arc::clone(&ga), Arc::clone(&reserved), Arc::clone(&users));
+        Box::pin(async move {
+            let (buyer, token) = &users[i % users.len()];
+            let ticket_type = if i.is_multiple_of(2) {
+                &*ga
+            } else {
+                &*reserved
+            };
+            Tickets::hold(ticket_type, 1)
+                .for_user(buyer)
+                .admission(token)
+                .await
+        }) as std::pin::Pin<Box<dyn Future<Output = laravel::Result<Hold>> + Send>>
+    };
+
+    // Ten holds of one for each buyer's admission of five, at once, on servers batching or not...
+    let results = race(&cluster, 120, hold).await;
+    let mut held: Vec<Hold> = Vec::new();
+    for result in results {
+        match result {
+            Ok(hold) => held.push(hold),
+            Err(error) => assert!(error.is_admission_used_up(), "{error}"),
+        }
+    }
+    assert_eq!(held.len(), 60, "five each");
+    // ...then two of each buyer's released, as four more are tried...
+    let released = Arc::new(Mutex::new(held.split_off(36)));
+    let more = race(&cluster, 72, |i| {
+        let (hold, released) = (hold(i), Arc::clone(&released));
+        Box::pin(async move {
+            if i < 24 {
+                let gone = released.lock().unwrap().pop().unwrap();
+                gone.release().await.map(|()| None)
+            } else {
+                hold.await.map(Some)
+            }
+        }) as std::pin::Pin<Box<dyn Future<Output = laravel::Result<Option<Hold>>> + Send>>
+    })
+    .await;
+    for result in more {
+        if let Err(error) = result {
+            assert!(error.is_admission_used_up(), "{error}");
+        }
+    }
+    cluster
+        .on(2, async || {
+            for (buyer, _) in users.iter() {
+                let used: i64 = db::table("ticketing_waiting_room_entries")
+                    .filter(col("user_id").eq(buyer.id))
+                    .value("used")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let holding = HoldRecord::query()
+                    .filter(
+                        HoldRecord::user_id.eq(buyer.id)
+                            & HoldRecord::status.eq(HoldStatus::Active),
+                    )
+                    .sum::<i64>(HoldRecord::quantity)
+                    .await
+                    .unwrap()
+                    .unwrap_or(0);
+                assert_eq!(
+                    used, holding,
+                    "{}'s admission counts their holds",
+                    buyer.name
+                );
+                assert!(used <= 5);
+            }
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holds_without_an_admission_take_nothing_of_a_sale_behind_a_waiting_room_on_any_server() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let (ga, reserved, users) = cluster
+        .on(0, async || {
+            let (concert, reserved, _stalls) = common::seated(4, 10).await;
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("General admission")
+                .capacity(100)
+                .price(Money::usd(4900))
+                .await
+                .unwrap();
+            concert
+                .waiting_room()
+                .create()
+                .max_per_admission(1)
+                .await
+                .unwrap();
+            let mut users = Vec::new();
+            for i in 0..60 {
+                let buyer = user(&format!("Buyer{i}")).await;
+                concert.waiting_room().join(&buyer).await.unwrap();
+                users.push(buyer);
+            }
+            WaitingRoom::admit().await.unwrap();
+            let mut admitted = Vec::new();
+            for buyer in users {
+                let token = common::token(&concert, &buyer).await;
+                admitted.push((buyer, token));
+            }
+            (ga, reserved, admitted)
+        })
+        .await;
+    let (ga, reserved, users) = (Arc::new(ga), Arc::new(reserved), Arc::new(users));
+    // A third with their admission, a third the same buyers without it, and a third guests, all
+    // at once, standing and seated, on servers batching and not...
+    let results = race(&cluster, 180, |i| {
+        let (ga, reserved, users) = (Arc::clone(&ga), Arc::clone(&reserved), Arc::clone(&users));
+        Box::pin(async move {
+            let (buyer, token) = &users[i / 3];
+            let ticket_type = if i.is_multiple_of(2) {
+                &*ga
+            } else {
+                &*reserved
+            };
+            let hold = match i % 3 {
+                0 => {
+                    Tickets::hold(ticket_type, 1)
+                        .for_user(buyer)
+                        .admission(token)
+                        .await
+                }
+                1 => Tickets::hold(ticket_type, 1).for_user(buyer).await,
+                _ => Tickets::hold(ticket_type, 1).await,
+            };
+            (i % 3, hold.map(|hold| hold.quantity))
+        })
+    })
+    .await;
+    for (kind, result) in &results {
+        match (kind, result) {
+            (0, Ok(1)) => {}
+            (0, other) => panic!("an admitted hold failed: {other:?}"),
+            (_, Err(error)) => assert!(error.is_admission_required(), "{error}"),
+            (_, Ok(_)) => panic!("a hold without an admission was made"),
+        }
+    }
+    cluster
+        .on(1, async || {
+            let (ga, reserved) = (fresh(&ga).await, fresh(&reserved).await);
+            assert_eq!(
+                ga.held + reserved.held,
+                60,
+                "the admitted holds, and nothing else"
+            );
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admissions_and_turns_keep_the_databases_time_whatever_the_servers_clocks_say() {
+    let cluster = cluster(3).await;
+    cluster.apps[1].travel(3.hours());
+    cluster.apps[2].travel(-(3.hours()));
+    let (concert, ga, users) = cluster
+        .on(0, async || {
+            let rush = rush_room(10, Duration::from_secs(10), 1).await;
+            rush.0
+                .waiting_room()
+                .create()
+                .admission_lasts(2.seconds())
+                .await
+                .unwrap();
+            rush
+        })
+        .await;
+    let buyer = &users[0];
+    cluster
+        .on(1, async || {
+            assert!(matches!(
+                concert.waiting_room().join(buyer).await.unwrap(),
+                Admission::Early { .. }
+            ));
+            assert_eq!(
+                WaitingRoom::admit().await.unwrap(),
+                0,
+                "not open by the database's time"
+            );
+        })
+        .await;
+    cluster
+        .on(0, async || common::open_sale(&concert).await)
+        .await;
+    let token = cluster
+        .on(2, async || {
+            assert_eq!(
+                WaitingRoom::admit().await.unwrap(),
+                1,
+                "open by the database's time"
+            );
+            common::token(&concert, buyer).await
+        })
+        .await;
+    cluster
+        .on(1, async || {
+            let _hold = Tickets::hold(&ga, 1)
+                .for_user(buyer)
+                .admission(&token)
+                .await
+                .unwrap();
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    cluster
+        .on(2, async || {
+            let late = Tickets::hold(&ga, 1)
+                .for_user(buyer)
+                .admission(&token)
+                .await;
+            assert!(late.unwrap_err().is_admission_expired());
+            assert_eq!(
+                concert.waiting_room().admission(buyer).await.unwrap(),
+                Some(Admission::Expired)
+            );
+        })
+        .await;
+}
+
 /// The load test: run with `cargo test --release --test distributed load -- --ignored --nocapture`,
 /// against PostgreSQL through `TEST_DATABASE_URL`. It prints holds per second with batching off
-/// and on, for standing tickets and for seats picked best first, and fails on any oversell.
+/// and on, for standing tickets and for seats picked best first, then the same rushes through a
+/// waiting room, and fails on any oversell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "a load test: run it with --ignored"]
 async fn load() {
@@ -1977,4 +2560,206 @@ async fn load() {
             })
             .await;
     }
+    // Signed-in buyers, whose holds count against their limits, then the same buyers through a
+    // waiting room...
+    for room in [false, true] {
+        for (seated, batching) in [(false, false), (false, true), (true, false), (true, true)] {
+            rush_of_buyers(tickets, buyers / 3 * 3, seated, batching, room).await;
+        }
+    }
+}
+
+type Job<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Every result of `work` for `0..n`, a third on each of the cluster's servers, 64 at a time on
+/// each, and how many seconds it took.
+async fn spread<T: Send + 'static>(
+    cluster: &Cluster,
+    n: usize,
+    work: impl Fn(usize) -> Job<T> + Send + Sync + 'static,
+) -> (Vec<T>, f64) {
+    let work = Arc::new(work);
+    let started = Instant::now();
+    let parts = race(cluster, 3, |server| {
+        let work = Arc::clone(&work);
+        Box::pin(async move {
+            let range = server * n / 3..(server + 1) * n / 3;
+            laravel::task::map(range, 64, async |i| Ok::<_, laravel::Error>(work(i).await))
+                .await
+                .unwrap()
+        })
+    })
+    .await;
+    (
+        parts.into_iter().flatten().collect(),
+        started.elapsed().as_secs_f64(),
+    )
+}
+
+/// The load test's rush of signed-in buyers, each holding one ticket. With `room`, they join a
+/// waiting room before the sale opens, are let in 1,000 every 100ms by every server's admissions,
+/// then hold with their tokens.
+async fn rush_of_buyers(tickets: i64, buyers: usize, seated: bool, batching: bool, room: bool) {
+    let cluster = cluster_with(3, |builder, _| {
+        builder
+            .with_env("TICKETING_BATCH_HOLDS", batching.to_string())
+            .with_env("DB_MAX_CONNECTIONS", "20")
+    })
+    .await;
+    let (concert, ticket_type, users) = cluster
+        .on(0, async || {
+            let (concert, ticket_type) = if seated {
+                let rows = usize::try_from(tickets).unwrap().div_ceil(20);
+                let (concert, reserved, _) = common::seated(rows, 20).await;
+                (concert, reserved)
+            } else {
+                concert(tickets).await
+            };
+            if room {
+                concert
+                    .waiting_room()
+                    .create()
+                    .opens_at(laravel::now().plus(1.hour()).timestamp())
+                    .admit(1000)
+                    .every(Duration::from_millis(100))
+                    .max_per_admission(1)
+                    .await
+                    .unwrap();
+            }
+            let now = laravel::now().timestamp();
+            let numbers: Vec<usize> = (0..buyers).collect();
+            for chunk in numbers.chunks(1000) {
+                let rows: Vec<_> = chunk
+                    .iter()
+                    .map(|i| {
+                        values! {
+                            name: format!("Buyer{i}"),
+                            email: format!("buyer{i}@load.test"),
+                            created_at: now,
+                            updated_at: now,
+                        }
+                    })
+                    .collect();
+                db::table("users").insert(rows).await.unwrap();
+            }
+            let users = User::query().order_by(User::id).get().await.unwrap();
+            (concert, ticket_type, users)
+        })
+        .await;
+    let (concert, ticket_type, users) = (Arc::new(concert), Arc::new(ticket_type), Arc::new(users));
+    let rate = |seconds: f64| buyers as f64 / seconds;
+
+    let mut queue = String::new();
+    let mut tokens = vec![None; buyers];
+    if room {
+        let (joined, join_seconds) = spread(&cluster, buyers, {
+            let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+            move |i| {
+                let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+                Box::pin(async move { concert.waiting_room().join(&users[i]).await.is_ok() })
+            }
+        })
+        .await;
+        assert!(joined.iter().all(|joined| *joined));
+        // Every server lets turns in as they come, as its tick does, until nobody is waiting...
+        cluster
+            .on(0, async || common::open_sale(&concert).await)
+            .await;
+        let started = Instant::now();
+        race(&cluster, 3, |_| {
+            let concert = Arc::clone(&concert);
+            Box::pin(async move {
+                loop {
+                    WaitingRoom::admit().await.unwrap();
+                    let waiting = db::table("ticketing_waiting_room_entries")
+                        .filter(col("event_id").eq(concert.id) & col("status").eq("waiting"))
+                        .exists()
+                        .await
+                        .unwrap();
+                    if !waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        })
+        .await;
+        let admit_seconds = started.elapsed().as_secs_f64();
+        let (admitted, poll_seconds) = spread(&cluster, buyers, {
+            let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+            move |i| {
+                let (concert, users) = (Arc::clone(&concert), Arc::clone(&users));
+                Box::pin(async move { Some(common::token(&concert, &users[i]).await) })
+            }
+        })
+        .await;
+        tokens = admitted;
+        queue = format!(
+            ", through a waiting room: {buyers} joined in {join_seconds:.2}s ({:.0} joins/s), let in in {admit_seconds:.2}s ({:.0}/s, 10,000/s set), {:.0} admissions read/s",
+            rate(join_seconds),
+            rate(admit_seconds),
+            rate(poll_seconds),
+        );
+    }
+    let tokens = Arc::new(tokens);
+    let (outcomes, hold_seconds) = spread(&cluster, buyers, {
+        let (ticket_type, users) = (Arc::clone(&ticket_type), Arc::clone(&users));
+        move |i| {
+            let (ticket_type, users, tokens) = (
+                Arc::clone(&ticket_type),
+                Arc::clone(&users),
+                Arc::clone(&tokens),
+            );
+            Box::pin(async move {
+                let mut hold = Tickets::hold(&ticket_type, 1)
+                    .for_user(&users[i])
+                    .expires_in(10.minutes());
+                if let Some(token) = &tokens[i] {
+                    hold = hold.admission(token);
+                }
+                match hold.await {
+                    Ok(_hold) => Ok(()),
+                    Err(error) if error.is_sold_out() => Err(true),
+                    Err(error) => {
+                        eprintln!("a load hold failed: {error}");
+                        Err(false)
+                    }
+                }
+            })
+        }
+    })
+    .await;
+    let held = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    let failed = outcomes
+        .iter()
+        .filter(|outcome| **outcome == Err(false))
+        .count();
+    println!(
+        "load: 3 servers, {}, batching {}, signed-in buyers{queue}: {buyers} holds tried for {tickets} tickets in {hold_seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+        if seated { "seated" } else { "standing" },
+        if batching { "on" } else { "off" },
+        rate(hold_seconds),
+    );
+    assert_eq!(
+        held as i64,
+        tickets.min(buyers as i64),
+        "every ticket was held, and no more"
+    );
+    assert_eq!(failed, 0);
+    cluster
+        .on(0, async || {
+            assert_eq!(consistent(&ticket_type).await.unwrap(), Ok(()));
+            let used: i64 = db::table("ticketing_waiting_room_entries")
+                .filter(col("event_id").eq(concert.id))
+                .sum("used")
+                .await
+                .unwrap()
+                .unwrap_or(0);
+            assert_eq!(
+                used,
+                if room { held as i64 } else { 0 },
+                "each hold counted against its admission"
+            );
+        })
+        .await;
 }

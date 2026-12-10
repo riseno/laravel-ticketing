@@ -171,6 +171,7 @@ impl<'a> Waitlist<'a> {
                 user: Some(entry.user_id),
                 seconds: i64::try_from(lasts.as_secs()).unwrap_or(i64::MAX),
                 waitlist_entry: Some(entry.id),
+                admission: None,
             };
             match db::transaction(async |_| hold::reserve(&spec).await).await {
                 Ok(hold) => {

@@ -1,12 +1,12 @@
 # API reference
 
-Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Seat`, `Section`, `Ticket`, `TicketType`, `TicketingError`, `Tickets` and `Venue`. Each item's doc comment has an example.
+Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Admission`, `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Seat`, `Section`, `Ticket`, `TicketType`, `TicketingError`, `Tickets` and `Venue`. Each item's doc comment has an example.
 
 ## Setup
 
 | Item | What it does |
 | --- | --- |
-| `TicketingServiceProvider::new()` | Registers the migrations, gateway, webhook route, commands, sweeper schedule and outbox tick |
+| `TicketingServiceProvider::new()` | Registers the migrations, gateway, webhook route, commands, sweeper schedule, and the outbox's and waiting rooms' ticks |
 | `TicketingServiceProvider::gateway(gateway)` | Uses this `PaymentGateway` instead of Stripe or the fake |
 | `HasTickets` | Implemented by the application's user: `ticketing_id()`, `ticketing_email()`, `tickets()`, `holds()`, `orders()` |
 | `TicketingConfig`, `StripeConfig` | The configuration sections below |
@@ -17,12 +17,12 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `venue()`, `seat_map()`; `max_per_user` caps a user across its types |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `venue()`, `seat_map()`, `waiting_room()`; `max_per_user` caps a user across its types |
 | `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`; codes are stored in capitals |
-| `HoldRecord` | `ticketing_holds` | `seats()`; `subtotal`, what checkout charges, each seat at its own price; `Hold` wraps it |
+| `HoldRecord` | `ticketing_holds` | `seats()`; `subtotal`, what checkout charges, each seat at its own price; `admission_id`, the waiting room admission it counts against; `Hold` wraps it |
 | `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back |
 | `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()`; `seat_id` and `seat_label` for a seat, `price`, which weighs its refund share |
 | `Refund` | `ticketing_refunds` | `tickets()`, `order()`; `amount`, `quantity`, `reason`, `status`, `last_error` |
@@ -40,10 +40,14 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 
 | Item | What it does |
 | --- | --- |
-| `Tickets::hold(&ticket_type, quantity)` | A `HoldRequest`: `.for_user(&user)`, `.expires_in(span)`, `.accessible()`, then await for a `Hold`. For a ticket type with seats, the best side by side |
+| `Tickets::hold(&ticket_type, quantity)` | A `HoldRequest`: `.for_user(&user)`, `.expires_in(span)`, `.accessible()`, `.admission(token)`, then await for a `Hold`. For a ticket type with seats, the best side by side; for a sale with a waiting room, the buyer's admission token is needed |
 | `Tickets::hold_seats(&ticket_type, seat_ids)` | A `HoldRequest` for these seats, one ticket each: all of them, or a refusal |
 | `ticket_type.add_seats(&section)` | An `AddSeats`: `.rows(names)`, `.price(money)`, then await for how many went on sale; those on sale already are left as they are |
 | `event.seat_map()` | A `SeatMap { event_id, venue_id, sections }` of `MapSection { id, name, rows }`, `MapRow { name, seats }` and `MapSeat { id, number, label, x, y, accessible, companion, ticket_type_id, price, status }`, with `is_available()`; it serializes to JSON |
+| `event.waiting_room()` | The event's `WaitingRoom`: `create()`, `join(&user)` and `admission(&user)` (an `Admission`, or `None` when not in line), `leave(&user)`, `close()` |
+| `WaitingRoom::create()` | A `CreateWaitingRoom`: `.opens_at(time)` (now), `.admit(buyers)` (100), `.every(span)` (10 seconds), `.admission_lasts(span)` (10 minutes), `.max_per_admission(tickets)` (the event's `max_per_user`, or 4), then await to set the room up; on a room there is, only what it names changes |
+| `Admission` | `Early { opens_at }`, before the sale opens, when places are drawn at random; `Waiting { position, expected_at }`; `Admitted { token, quantity, expires_at }`; `Expired`, when joining again goes to the back. It serializes with a `status` |
+| `WaitingRoom::admit()` | Lets the next batch of every waiting room whose turn has come in, and returns how many; the tick runs it every second on every server |
 | `Hold<Unpaid>` | `checkout()`, `release()`, `pay(payment)`, `Hold::find_active(id)`; dereferences to `HoldRecord` |
 | `Hold<Paid>` | `order()`, `issue()`, which returns the tickets once |
 | `Unpaid`, `Paid` | The hold's states |
@@ -85,6 +89,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `OrderRefunded` | `order_id`, `user_id`, `amount`, `reason` | Every ticket of the order was refunded, and the last refund reached the gateway |
 | `OrderCancelled` | `order_id`, `user_id` | A paid order was cancelled without a refund |
 | `WaitlistOffered` | `waitlist_entry_id`, `hold_id`, `ticket_type_id`, `user_id`, `quantity` | Returned stock was held for the next in line |
+| `WaitingRoomAdmitted` | `event_id`, `user_id`, `quantity`, `expires_at` | A buyer was let in from the event's waiting room |
 
 | Item | What it does |
 | --- | --- |
@@ -125,6 +130,12 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `AccessibleSeat { seat }` | 422 | A chosen accessible seat, without `.accessible()` |
 | `CompanionSeat { seat }` | 422 | A chosen companion seat, without an accessible seat |
 | `InvalidSeats { message }` | 422 | A row without seats or named twice, seats of another venue, a price in another currency, or seats for a ticket type that sold without them |
+| `NoWaitingRoom { event }` | 404 | Joining the waiting room of an event without one |
+| `AdmissionRequired { event }` | 403 | A hold without an admission token, of a sale with a waiting room |
+| `InvalidAdmission { message }` | 403 | A forged token, another event's or another buyer's, or one given up by leaving or joining again |
+| `AdmissionExpired { expired_at }` | 410 | A hold with an admission whose time ran out |
+| `AdmissionUsedUp { quantity, used }` | 422 | A hold past what the admission's holds may have |
+| `InvalidWaitingRoom { message }` | 422 | A waiting room that lets nobody in, or for no time |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |
@@ -156,4 +167,4 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ## Tables
 
-`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`.
+`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`, `ticketing_waiting_rooms` (one per event, with its turn), `ticketing_waiting_room_entries` (one per event and buyer: their place, then their admission).
