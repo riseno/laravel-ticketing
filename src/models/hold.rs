@@ -1,0 +1,604 @@
+use std::future::{Future, IntoFuture};
+use std::ops::Deref;
+use std::pin::Pin;
+
+use laravel::db::{self, col, values};
+use laravel::model::{BelongsTo, model};
+use laravel::prelude::*;
+use laravel::time::{ExactDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::database::clock;
+use crate::database::stock::{self, Short, Stock};
+use crate::events::{HoldExpired, HoldReleased, TicketsHeld, outbox};
+use crate::services::batcher;
+use crate::{
+    Checkout, Error, HasTickets, Money, Order, OrderStatus, Payment, PromoCode, TicketType,
+    TicketingConfig, Waitlist, WaitlistEntry, WaitlistStatus, payments,
+};
+
+pub(crate) const HOLDS: &str = "ticketing_holds";
+
+/// Where a hold is in its life. Only `Active` holds stock aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldStatus {
+    /// Holding stock until it's paid for, released, or expires.
+    Active,
+    /// Paid for: its stock is sold.
+    Paid,
+    /// Ran out unpaid: its stock went back on sale.
+    Expired,
+    /// Released early: its stock went back on sale.
+    Released,
+}
+
+/// A hold's row in `ticketing_holds`. [`Hold`] wraps it with what may be done with it.
+///
+/// ```no_run
+/// use laravel_ticketing::{HoldRecord, HoldStatus};
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let active = HoldRecord::query().filter(HoldRecord::status.eq(HoldStatus::Active)).count().await?;
+/// # Ok(()) }
+/// ```
+#[model(table = "ticketing_holds")]
+pub struct HoldRecord {
+    pub id: i64,
+    pub event_id: i64,
+    pub ticket_type_id: i64,
+    pub user_id: Option<i64>,
+    pub quantity: i64,
+    /// The price of one ticket when the hold was made, which checkout charges.
+    #[embed]
+    pub unit_price: Money,
+    pub status: HoldStatus,
+    /// When the hold runs out, by the database's clock.
+    pub expires_at: Timestamp,
+    /// The waitlist entry the hold was offered to, if it was.
+    pub waitlist_entry_id: Option<i64>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub ticket_type: BelongsTo<TicketType>,
+}
+
+impl HoldRecord {
+    /// What the hold's tickets cost together, before any promo code.
+    ///
+    /// ```no_run
+    /// # fn example(hold: laravel_ticketing::Hold) {
+    /// println!("{}", hold.subtotal());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn subtotal(&self) -> Money {
+        self.unit_price.times(self.quantity)
+    }
+}
+
+/// A hold whose tickets aren't paid for yet. It's the only state [`Tickets::hold`](crate::Tickets::hold)
+/// makes.
+#[derive(Debug, Clone)]
+pub struct Unpaid(());
+
+/// A hold that's been paid for, with its order. Only a payment makes one, and only it can be
+/// issued as tickets.
+#[derive(Debug, Clone)]
+pub struct Paid {
+    order: Order,
+}
+
+/// Stock set aside for one buyer until it's paid for or runs out, made in one conditional update
+/// so it never takes more than there is.
+///
+/// The type says whether it's paid: `Hold<Unpaid>`, the default, checks out or releases, and only
+/// a `Hold<Paid>` issues tickets, so an unpaid hold can't become tickets:
+///
+/// ```compile_fail
+/// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
+/// hold.issue().await?; // `issue` is only on `Hold<Paid>`
+/// # Ok(()) }
+/// ```
+///
+/// It dereferences to its [`HoldRecord`], so `hold.quantity` and `hold.expires_at` read the row.
+#[must_use = "a hold keeps its tickets from other buyers until it expires: check it out, or release it"]
+#[derive(Debug, Clone)]
+pub struct Hold<S = Unpaid> {
+    record: HoldRecord,
+    state: S,
+}
+
+impl<S> Deref for Hold<S> {
+    type Target = HoldRecord;
+
+    fn deref(&self) -> &HoldRecord {
+        &self.record
+    }
+}
+
+impl<S> Serialize for Hold<S> {
+    fn serialize<Z: serde::Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        self.record.serialize(serializer)
+    }
+}
+
+impl Hold {
+    pub(crate) const fn unpaid(record: HoldRecord) -> Self {
+        Self {
+            record,
+            state: Unpaid(()),
+        }
+    }
+
+    /// The active hold with this id, if there's one.
+    ///
+    /// ```no_run
+    /// # async fn example(id: i64) -> laravel::Result<()> {
+    /// if let Some(hold) = laravel_ticketing::Hold::find_active(id).await? {
+    ///     let checkout = hold.checkout().await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be read.
+    pub async fn find_active(id: i64) -> laravel::Result<Option<Self>> {
+        Ok(HoldRecord::query()
+            .filter(HoldRecord::id.eq(id) & HoldRecord::status.eq(HoldStatus::Active))
+            .first()
+            .await?
+            .map(Self::unpaid))
+    }
+
+    /// Start paying for the hold: an [`Order`] and a checkout session at the application's
+    /// [`PaymentGateway`](crate::PaymentGateway).
+    ///
+    /// ```no_run
+    /// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
+    /// let checkout = hold.checkout().with_promo("EARLY").await?;
+    /// println!("pay at {}", checkout.url);
+    /// # Ok(()) }
+    /// ```
+    pub fn checkout(&self) -> Checkout<'_> {
+        Checkout::new(self)
+    }
+
+    /// Give the hold's stock back now, before it runs out. Releasing a hold that's already paid
+    /// for or expired does nothing.
+    ///
+    /// ```no_run
+    /// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
+    /// hold.release().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be written.
+    pub async fn release(self) -> laravel::Result<()> {
+        end(self.id, HoldStatus::Released).await.map(drop)
+    }
+
+    /// Record that the hold was paid for outside a gateway, such as at a box office, and return
+    /// the paid hold to [`issue`](Hold::issue). Its order is created, or the pending one is marked
+    /// paid. A payment that lands after the hold expired keeps its tickets while the stock is
+    /// still there, and fails with [`Error::SoldOut`] when it isn't.
+    ///
+    /// ```no_run
+    /// use laravel_ticketing::Payment;
+    ///
+    /// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
+    /// let tickets = hold.pay(Payment::offline("cash")).await?.issue().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::SoldOut`] as above, or when the database can't be written.
+    pub async fn pay(self, payment: Payment) -> laravel::Result<Hold<Paid>> {
+        let id = self.id;
+        let paid = db::transaction_with_attempts(5, async |_| {
+            lock(id).await?;
+            let order = Order::for_hold(&self.record, &payment.gateway).await?;
+            payments::settle(order, &payment).await
+        })
+        .await?;
+        match paid {
+            payments::Settled::Paid(order) | payments::Settled::Already(order) => {
+                let record = HoldRecord::find_or_fail(id).await?;
+                Ok(Hold {
+                    record,
+                    state: Paid { order },
+                })
+            }
+            // Its order is recorded as refunded, as a late gateway payment's would be...
+            payments::Settled::Refund(order) => {
+                payments::refund(order.id).await?;
+                Err(Error::SoldOut {
+                    ticket_type: self.ticket_type_name().await?,
+                    requested: self.quantity,
+                    available: 0,
+                }
+                .into())
+            }
+        }
+    }
+
+    async fn ticket_type_name(&self) -> laravel::Result<String> {
+        Ok(TicketType::find_or_fail(self.ticket_type_id).await?.name)
+    }
+}
+
+impl Hold<Paid> {
+    /// The paid order.
+    ///
+    /// ```no_run
+    /// # fn example(hold: laravel_ticketing::Hold<laravel_ticketing::Paid>) {
+    /// println!("order {} paid", hold.order().id);
+    /// # }
+    /// ```
+    pub const fn order(&self) -> &Order {
+        &self.state.order
+    }
+
+    /// Issue the order's tickets, each with a signed QR payload, and return them. Issuing twice
+    /// returns the same tickets.
+    ///
+    /// ```no_run
+    /// # async fn example(hold: laravel_ticketing::Hold<laravel_ticketing::Paid>) -> laravel::Result<()> {
+    /// for ticket in hold.issue().await? {
+    ///     println!("{}", ticket.qr_code()?);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be written.
+    pub async fn issue(self) -> laravel::Result<Vec<crate::Ticket>> {
+        let order = self.state.order;
+        db::transaction_with_attempts(5, async |_| crate::models::ticket::issue(&order).await).await
+    }
+}
+
+/// A hold being made: [`Tickets::hold`](crate::Tickets::hold) starts it, and awaiting it makes it.
+///
+/// ```no_run
+/// use laravel::prelude::*;
+/// use laravel_ticketing::Tickets;
+///
+/// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+/// let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+/// # Ok(()) }
+/// ```
+#[must_use = "a hold request does nothing until it's awaited"]
+pub struct HoldRequest<'a> {
+    ticket_type: &'a TicketType,
+    quantity: i64,
+    user: Option<i64>,
+    expires_in: Option<ExactDuration>,
+}
+
+impl<'a> HoldRequest<'a> {
+    pub(crate) const fn new(ticket_type: &'a TicketType, quantity: i64) -> Self {
+        Self {
+            ticket_type,
+            quantity,
+            user: None,
+            expires_in: None,
+        }
+    }
+
+    /// Hold for this user, counting against the ticket type's limit per user and listing the
+    /// hold in their [`holds`](HasTickets::holds).
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = laravel_ticketing::Tickets::hold(&ga, 1).for_user(&user).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn for_user(mut self, user: &impl HasTickets) -> Self {
+        self.user = Some(user.ticketing_id());
+        self
+    }
+
+    /// How long the hold lasts, in place of `TICKETING_HOLD_MINUTES`. Its end is set by the
+    /// database's clock.
+    ///
+    /// ```no_run
+    /// use laravel::prelude::*;
+    ///
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// let hold = laravel_ticketing::Tickets::hold(&ga, 1).expires_in(5.minutes()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn expires_in(mut self, duration: impl Into<ExactDuration>) -> Self {
+        self.expires_in = Some(duration.into());
+        self
+    }
+
+    async fn make(self) -> laravel::Result<Hold> {
+        let ticket_type = self.ticket_type;
+        check_quantity(ticket_type, self.quantity)?;
+        let config = laravel::config();
+        let config = config.section::<TicketingConfig>();
+        let lasts = self.expires_in.unwrap_or(config.hold_for);
+        let spec = Spec {
+            ticket_type: ticket_type.clone(),
+            quantity: self.quantity,
+            user: self.user,
+            seconds: i64::try_from(lasts.as_secs()).unwrap_or(i64::MAX),
+            waitlist_entry: None,
+        };
+        let record = if config.batch_holds {
+            batcher::hold(spec).await?
+        } else {
+            db::transaction_with_attempts(5, async |_| reserve(&spec).await).await?
+        };
+        Ok(Hold::unpaid(record))
+    }
+}
+
+impl<'a> IntoFuture for HoldRequest<'a> {
+    type Output = laravel::Result<Hold>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.make())
+    }
+}
+
+/// Refuse less than one ticket, or more than one order may have.
+pub(crate) fn check_quantity(ticket_type: &TicketType, quantity: i64) -> Result<(), Error> {
+    if quantity < 1 {
+        return Err(Error::InvalidQuantity { quantity });
+    }
+    match ticket_type.max_per_order {
+        Some(max) if quantity > max => Err(Error::OrderLimitExceeded {
+            ticket_type: ticket_type.name.clone(),
+            max,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// What a hold takes, for [`reserve`].
+#[derive(Clone, Debug)]
+pub(crate) struct Spec {
+    pub ticket_type: TicketType,
+    pub quantity: i64,
+    pub user: Option<i64>,
+    pub seconds: i64,
+    pub waitlist_entry: Option<i64>,
+}
+
+/// Make a hold in the caller's transaction: take the stock from the ticket type and its pool,
+/// count it against the user's limit, price it, and record [`TicketsHeld`]. The stock comes
+/// first, so on SQLite the transaction's first statement takes the write lock.
+pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
+    let ticket_type = &spec.ticket_type;
+    let stock = Stock::of(ticket_type);
+    if let Err(short) = stock.hold(spec.quantity).await? {
+        return Err(sold_out(ticket_type, spec.quantity, short).await?.into());
+    }
+    if let Some(user) = spec.user
+        && let Err(already) = stock::count_purchase(
+            ticket_type.id,
+            user,
+            spec.quantity,
+            ticket_type.max_per_user,
+        )
+        .await?
+    {
+        return Err(Error::UserLimitExceeded {
+            ticket_type: ticket_type.name.clone(),
+            max: ticket_type.max_per_user.unwrap_or(0),
+            already,
+        }
+        .into());
+    }
+    let Some(price) = ticket_type.current_price().await? else {
+        return Err(Error::NotOnSale {
+            ticket_type: ticket_type.name.clone(),
+        }
+        .into());
+    };
+    let now = clock::now()?;
+    let id = db::table(HOLDS)
+        .insert_get_id(
+            values! {
+                event_id: ticket_type.event_id,
+                ticket_type_id: ticket_type.id,
+                user_id: spec.user,
+                quantity: spec.quantity,
+                unit_price_amount: price.amount,
+                unit_price_currency: &price.currency,
+                status: HoldStatus::Active,
+                expires_at: clock::later(spec.seconds)?,
+                waitlist_entry_id: spec.waitlist_entry,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+    let record = HoldRecord::find_or_fail(id).await?;
+    outbox::record(&TicketsHeld {
+        id: outbox::id(),
+        hold_id: record.id,
+        ticket_type_id: record.ticket_type_id,
+        user_id: record.user_id,
+        quantity: record.quantity,
+    })
+    .await?;
+    Ok(record)
+}
+
+/// The refusal for stock that ran short, with what's left.
+async fn sold_out(
+    ticket_type: &TicketType,
+    requested: i64,
+    short: Short,
+) -> laravel::Result<Error> {
+    let available = match short {
+        Short::TicketType => ticket_type
+            .fresh()
+            .await?
+            .map_or(0, |fresh| fresh.available()),
+        Short::Pool(pool) => crate::Pool::find(pool)
+            .await?
+            .map_or(0, |pool| pool.available()),
+    };
+    Ok(Error::SoldOut {
+        ticket_type: ticket_type.name.clone(),
+        requested,
+        available: available.max(0),
+    })
+}
+
+/// Move an active hold to `to`, unless it's moved on already.
+pub(crate) async fn transition(id: i64, from: HoldStatus, to: HoldStatus) -> laravel::Result<bool> {
+    Ok(db::table(HOLDS)
+        .filter(col("id").eq(id) & col("status").eq(from))
+        .update(values! { status: to, updated_at: clock::now()? })
+        .await?
+        > 0)
+}
+
+/// What ending a hold left to do after its transaction: expire its order's checkout session.
+pub(crate) struct Ended {
+    session: Option<Order>,
+}
+
+/// End the active hold `id` as `Expired` or `Released`, in a transaction of its own, then
+/// expire its checkout session at the gateway. Says whether this call ended it: ending a hold
+/// that isn't active, or that another server is ending, does nothing.
+pub(crate) async fn end(id: i64, to: HoldStatus) -> laravel::Result<bool> {
+    let ended =
+        db::transaction_with_attempts(5, async |_| end_in_transaction(id, to).await).await?;
+    let Some(Ended { session }) = ended else {
+        return Ok(false);
+    };
+    if let Some(order) = session
+        && let Err(error) = payments::gateway().await?.expire_checkout(&order).await
+    {
+        tracing::warn!(order = order.id, %error, "A checkout session couldn't be expired");
+    }
+    Ok(true)
+}
+
+/// End the hold in the caller's transaction: give its stock back, close its unpaid order and
+/// waitlist offer, offer the stock to the waitlist, and record the event.
+pub(crate) async fn end_in_transaction(id: i64, to: HoldStatus) -> laravel::Result<Option<Ended>> {
+    if clock::skips_locked()? {
+        let mine: Option<i64> = db::table(HOLDS)
+            .filter(col("id").eq(id) & col("status").eq(HoldStatus::Active))
+            .lock_for_update()
+            .skip_locked()
+            .value("id")
+            .await?;
+        if mine.is_none() {
+            return Ok(None);
+        }
+    }
+    if !transition(id, HoldStatus::Active, to).await? {
+        return Ok(None);
+    }
+    let hold = HoldRecord::find_or_fail(id).await?;
+    let ticket_type = TicketType::find_or_fail(hold.ticket_type_id).await?;
+    Stock::of(&ticket_type).release(hold.quantity).await?;
+    if let Some(user) = hold.user_id {
+        stock::uncount_purchase(hold.ticket_type_id, user, hold.quantity).await?;
+    }
+    if let Some(entry) = hold.waitlist_entry_id {
+        WaitlistEntry::transition(entry, WaitlistStatus::Offered, WaitlistStatus::Expired).await?;
+    }
+    let order = Order::query()
+        .filter(Order::hold_id.eq(id) & Order::status.eq(OrderStatus::Pending))
+        .first()
+        .await?;
+    if let Some(order) = &order {
+        let closed = if to == HoldStatus::Expired {
+            OrderStatus::Expired
+        } else {
+            OrderStatus::Cancelled
+        };
+        if order.transition(OrderStatus::Pending, closed).await?
+            && let Some(code) = order.promo_code_id
+        {
+            PromoCode::release(code).await?;
+        }
+    }
+    let (event, hold_id, ticket_type_id, user_id, quantity) = (
+        outbox::id(),
+        hold.id,
+        hold.ticket_type_id,
+        hold.user_id,
+        hold.quantity,
+    );
+    if to == HoldStatus::Expired {
+        outbox::record(&HoldExpired {
+            id: event,
+            hold_id,
+            ticket_type_id,
+            user_id,
+            quantity,
+        })
+        .await?;
+    } else {
+        outbox::record(&HoldReleased {
+            id: event,
+            hold_id,
+            ticket_type_id,
+            user_id,
+            quantity,
+        })
+        .await?;
+    }
+    Waitlist::offer(&ticket_type).await?;
+    Ok(Some(Ended {
+        session: order.filter(|order| order.gateway_session_id.is_some()),
+    }))
+}
+
+/// Lock the hold's row until the transaction ends. Holds are locked before their orders.
+pub(crate) async fn lock(id: i64) -> laravel::Result<()> {
+    db::table(HOLDS)
+        .filter(col("id").eq(id))
+        .update(values! { quantity: col("quantity") })
+        .await?;
+    Ok(())
+}
+
+/// The active holds whose time is up by the database's clock, oldest first.
+pub(crate) async fn due(limit: u64) -> laravel::Result<Vec<i64>> {
+    db::table(HOLDS)
+        .filter(col("status").eq(HoldStatus::Active) & col("expires_at").le(clock::now()?))
+        .order_by("id")
+        .limit(limit)
+        .pluck("id")
+        .await
+}
+
+/// Whether the hold is active and its time isn't up, by the database's clock.
+pub(crate) async fn live(id: i64) -> laravel::Result<Result<(), Error>> {
+    let hold = HoldRecord::find_or_fail(id).await?;
+    if hold.status != HoldStatus::Active {
+        return Ok(Err(Error::HoldClosed {
+            hold: id,
+            status: format!("{:?}", hold.status).to_lowercase(),
+        }));
+    }
+    let running = db::table(HOLDS)
+        .filter(col("id").eq(id) & col("expires_at").gt(clock::now()?))
+        .exists()
+        .await?;
+    Ok(if running {
+        Ok(())
+    } else {
+        Err(Error::HoldExpired { hold: id })
+    })
+}

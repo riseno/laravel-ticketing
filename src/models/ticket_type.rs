@@ -1,0 +1,132 @@
+use laravel::db::{self, col};
+use laravel::model::{BelongsTo, HasMany, model};
+use laravel::time::Timestamp;
+
+use crate::database::clock;
+use crate::{Event, Money, Pool, PriceTier, Waitlist};
+
+/// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
+/// time slot, a shared [`Pool`], [`PriceTier`]s, and limits per order and per user.
+///
+/// `sold` and `held` are counters the database keeps: a hold adds to `held` only while
+/// `capacity - sold - held` covers it, so no number of servers can sell more than `capacity`.
+///
+/// ```no_run
+/// use laravel::prelude::*;
+/// use laravel_ticketing::{Event, Money};
+///
+/// # async fn example(concert: Event, ten: laravel::time::Timestamp, half_past: laravel::time::Timestamp) -> laravel::Result<()> {
+/// let ga = concert
+///     .ticket_types()
+///     .create()
+///     .name("General admission")
+///     .capacity(500)
+///     .price(Money::usd(4900))
+///     .max_per_order(4)
+///     .max_per_user(6)
+///     .await?;
+///
+/// // A timed slot is a ticket type with a start and an end.
+/// let morning = concert
+///     .ticket_types()
+///     .create()
+///     .name("10:00 entry")
+///     .capacity(50)
+///     .price(Money::usd(1500))
+///     .slot_starts_at(ten)
+///     .slot_ends_at(half_past)
+///     .await?;
+/// # Ok(()) }
+/// ```
+#[model(table = "ticketing_ticket_types")]
+pub struct TicketType {
+    pub id: i64,
+    pub event_id: i64,
+    pub pool_id: Option<i64>,
+    pub name: String,
+    /// The price when no [`PriceTier`] is on.
+    #[embed]
+    pub price: Money,
+    pub capacity: i64,
+    /// Paid for, kept up to date by the database.
+    #[default]
+    pub sold: i64,
+    /// Set aside by holds that haven't been paid for or released yet.
+    #[default]
+    pub held: i64,
+    /// The most one hold may take.
+    pub max_per_order: Option<i64>,
+    /// The most one user may hold and buy, together.
+    pub max_per_user: Option<i64>,
+    /// When a timed slot starts, for a ticket type that is one.
+    pub slot_starts_at: Option<Timestamp>,
+    pub slot_ends_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub event: BelongsTo<Event>,
+    #[belongs_to]
+    pub pool: BelongsTo<Option<Pool>>,
+    #[has_many]
+    pub price_tiers: HasMany<PriceTier>,
+}
+
+impl TicketType {
+    /// What's left to hold, as of when the ticket type was loaded. A shared [`Pool`] may have
+    /// less.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// let left = ga.fresh().await?.map_or(0, |ga| ga.available());
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub const fn available(&self) -> i64 {
+        self.capacity - self.sold - self.held
+    }
+
+    /// The price now, by the database's clock: the tier on sale now that started last, or
+    /// `price` when the ticket type has no tiers. `None` when it has tiers and none is on.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// if let Some(price) = ga.current_price().await? {
+    ///     println!("{} for {price}", ga.name);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be read.
+    pub async fn current_price(&self) -> laravel::Result<Option<Money>> {
+        let tiers = self.price_tiers();
+        if !tiers.exists().await? {
+            return Ok(Some(self.price.clone()));
+        }
+        let now = clock::now()?;
+        let on = tiers
+            .filter(col("starts_at").is_null() | col("starts_at").le(now.clone()))
+            .filter(col("ends_at").is_null() | col("ends_at").gt(now))
+            .order_by(db::raw!("starts_at IS NULL"))
+            .order_by(PriceTier::starts_at.desc())
+            .order_by(PriceTier::id.desc())
+            .first()
+            .await?;
+        Ok(on.map(|tier| tier.price))
+    }
+
+    /// The waitlist for this ticket type, which offers stock that comes back to the people on
+    /// it, oldest first.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// ga.waitlist().join(&user).await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub const fn waitlist(&self) -> Waitlist<'_> {
+        Waitlist::new(self)
+    }
+}

@@ -1,0 +1,248 @@
+//! A cluster of application instances in one process, sharing one database the way separate
+//! servers do: each `Application` has its own connection pool, container, clock and batcher, and
+//! the database is the only thing they share. Every test gets a database of its own, migrated and
+//! committed for real, so concurrent transactions meet as they do in production.
+//!
+//! The database is SQLite in a file, or the server `TEST_DATABASE_URL` names, as CI's PostgreSQL
+//! and MySQL jobs do: each test creates its own database there.
+
+#![allow(dead_code, reason = "each test file uses some of these")]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use laravel::db::{self, col, values};
+use laravel::foundation::ApplicationBuilder;
+use laravel::model::{create, model};
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
+use laravel_ticketing::prelude::*;
+use laravel_ticketing::{CheckoutSession, FakeGateway, HasTickets, TicketingServiceProvider};
+
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
+/// The key every instance signs QR codes and sessions with, as servers of one application share
+/// theirs.
+pub const APP_KEY: &str = "base64:YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY=";
+pub const WEBHOOK_SECRET: &str = "whsec_test_secret";
+
+#[model]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl HasTickets for User {}
+
+/// Several instances of one application on one database.
+pub struct Cluster {
+    pub apps: Vec<Application>,
+    pub gateway: FakeGateway,
+    database: Database,
+}
+
+/// Where a test's database lives, to delete it afterwards.
+enum Database {
+    File(String),
+    /// The server's URL and the database's name.
+    Server(String, String),
+}
+
+impl Cluster {
+    /// The first instance, for work that any instance could do.
+    pub fn app(&self) -> &Application {
+        &self.apps[0]
+    }
+
+    /// Run `work` on instance `i`, as a request to that server would.
+    pub async fn on<T>(&self, i: usize, work: impl AsyncFnOnce() -> T) -> T {
+        self.apps[i % self.apps.len()].scope(work).await
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        match &self.database {
+            Database::File(file) => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                }
+            }
+            // A runtime of its own, as `Drop` can't await, connected to the server's own
+            // database, as a database can't be dropped from inside it...
+            Database::Server(server, name) => {
+                let (server, name) = (server.clone(), name.clone());
+                let dropped = std::thread::spawn(move || {
+                    let (maintenance, sql) = if server.starts_with("postgres") {
+                        (
+                            "postgres",
+                            format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+                        )
+                    } else {
+                        ("mysql", format!("DROP DATABASE IF EXISTS `{name}`"))
+                    };
+                    let app = Application::configure()
+                        .for_testing(env!("CARGO_MANIFEST_DIR"))
+                        .with_env("DATABASE_URL", format!("{server}/{maintenance}"))
+                        .create();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime to drop the database");
+                    runtime.block_on(app.scope(async || {
+                        db::default_connection()?
+                            .query(db::AssertSqlSafe(sql))
+                            .statement()
+                            .await
+                    }))
+                });
+                if let Ok(Err(error)) = dropped.join() {
+                    eprintln!("couldn't drop the test database: {error}");
+                }
+            }
+        }
+    }
+}
+
+static DATABASES: AtomicU64 = AtomicU64::new(0);
+
+/// A new database's URL: a file for SQLite, or a database on `TEST_DATABASE_URL`'s server.
+fn new_database() -> (String, Database) {
+    let name = format!(
+        "ticketing_{}_{}",
+        std::process::id(),
+        DATABASES.fetch_add(1, Ordering::Relaxed)
+    );
+    match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) => {
+            let (server, _) = url
+                .rsplit_once('/')
+                .expect("TEST_DATABASE_URL names a database");
+            (
+                format!("{server}/{name}"),
+                Database::Server(server.to_owned(), name),
+            )
+        }
+        Err(_) => {
+            let file = std::env::temp_dir().join(format!("{name}.sqlite"));
+            let file = file.to_string_lossy().into_owned();
+            (
+                format!("sqlite://{file}?mode=rwc&journal_mode=wal&busy_timeout=20000"),
+                Database::File(file),
+            )
+        }
+    }
+}
+
+/// One instance's configuration, pointed at `url`.
+pub fn configure(url: &str, gateway: FakeGateway) -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", url),
+            ("DB_MAX_CONNECTIONS", "4"),
+            ("APP_KEY", APP_KEY),
+            ("APP_URL", "http://tickets.test"),
+            ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+        ])
+        .with_providers(move |providers| {
+            providers.add(TicketingServiceProvider::new().gateway(gateway));
+        })
+        .with_migrations(migrations())
+}
+
+/// `n` instances on a new, migrated database.
+pub async fn cluster(n: usize) -> Cluster {
+    cluster_with(n, |builder, _| builder).await
+}
+
+/// `n` instances on a new, migrated database, each configured further by `configure`, which gets
+/// the instance's number.
+pub async fn cluster_with(
+    n: usize,
+    configure_each: impl Fn(ApplicationBuilder, usize) -> ApplicationBuilder,
+) -> Cluster {
+    let (url, database) = new_database();
+    let gateway = FakeGateway::new();
+    let apps: Vec<Application> = (0..n)
+        .map(|i| configure_each(configure(&url, gateway.clone()), i).create())
+        .collect();
+    apps[0]
+        .command("migrate:fresh --force")
+        .await
+        .assert_successful();
+    Cluster {
+        apps,
+        gateway,
+        database,
+    }
+}
+
+static USERS: AtomicU64 = AtomicU64::new(0);
+
+pub async fn user(name: &str) -> User {
+    let n = USERS.fetch_add(1, Ordering::Relaxed);
+    create!(User {
+        name,
+        email: format!("{}{n}@example.com", name.to_lowercase()),
+    })
+    .await
+    .unwrap()
+}
+
+/// An event with one general admission type of `capacity` at $49.
+pub async fn concert(capacity: i64) -> (Event, TicketType) {
+    let concert = Event::create().name("Rust Fest").await.unwrap();
+    let ga = concert
+        .ticket_types()
+        .create()
+        .name("General admission")
+        .capacity(capacity)
+        .price(Money::usd(4900))
+        .await
+        .unwrap();
+    (concert, ga)
+}
+
+/// The ticketing error inside a `laravel::Error`.
+pub fn error(error: &laravel::Error) -> Error {
+    Error::from_laravel(error).unwrap_or_else(|| panic!("not a ticketing error: {error}"))
+}
+
+/// The ticketing error a result failed with.
+pub fn refused<T: std::fmt::Debug>(result: laravel::Result<T>) -> Error {
+    error(&result.expect_err("it should be refused"))
+}
+
+/// Make the hold's time up now, as if it had been held long enough.
+pub async fn run_out(hold: i64) {
+    let past: Timestamp = "2000-01-01T00:00:00Z".parse().unwrap();
+    db::table("ticketing_holds")
+        .filter(col("id").eq(hold))
+        .update(values! { expires_at: past })
+        .await
+        .unwrap();
+}
+
+/// Check the hold out and pay for it through the fake gateway's webhook.
+pub async fn buy(cluster: &Cluster, hold: &Hold) -> CheckoutSession {
+    let checkout = hold.checkout().await.unwrap();
+    cluster.gateway.pay(&checkout.session_id).await.unwrap();
+    checkout
+}
+
+/// The ticket type as the database has it now.
+pub async fn fresh(ticket_type: &TicketType) -> TicketType {
+    ticket_type.fresh().await.unwrap().unwrap()
+}
+
+/// The outbox's rows of `name`, published or not.
+pub async fn outbox(name: &str) -> u64 {
+    db::table("ticketing_outbox")
+        .filter(col("name").eq(name))
+        .count()
+        .await
+        .unwrap()
+}

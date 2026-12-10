@@ -1,0 +1,13 @@
+{% extends "demo::layout" %}
+{% block content %}
+<h1>My tickets</h1>
+{% for ticket in tickets %}
+<div class="card">
+    <img src="{{ ticket.qr }}" width="180" height="180" alt="QR code of ticket {{ ticket.id }}">
+    <p>Ticket {{ ticket.id }}{% if ticket.checked_in_at %}, checked in at {{ ticket.checked_in_at|date("%H:%M:%S UTC") }} at gate {{ ticket.gate }}{% endif %}</p>
+    <p><code>{{ ticket.payload }}</code></p>
+</div>
+{% else %}
+<p>No tickets yet.</p>
+{% endfor %}
+{% endblock %}

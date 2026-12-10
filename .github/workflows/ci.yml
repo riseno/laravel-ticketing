@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    # Tags run the same checks through release.yml.
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Each test binary links all of Laravel, for several feature sets. With debug info they fill the
+  # runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # `--all-targets` and `cargo test` build examples/ticketing-demo too. The tests' SQLite comes
+      # from the dev-dependencies, since laravel-rust's `database` needs a driver.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features laravel/database-sqlite -- -D warnings
+      - run: cargo test
+      - run: cargo test --all-features
+      - run: cargo doc --no-deps --features stripe,laravel/database-sqlite
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # Every guarantee is the database's, so the suite runs on PostgreSQL and MySQL too. Each test
+  # creates a database of its own, which the user needs permission to do.
+  databases:
+    name: tests on ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: postgres
+            image: postgres:16
+            url: postgres://postgres:password@127.0.0.1:5432/ticketing
+            options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+          - database: mysql
+            image: mysql:8.4
+            url: mysql://root:password@127.0.0.1:3306/ticketing
+            options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword" --health-interval 5s --health-timeout 5s --health-retries 30
+    services:
+      database:
+        image: ${{ matrix.image }}
+        # Each image reads its own variables and ignores the other's.
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: ticketing
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: ticketing
+        ports:
+          - 5432:5432
+          - 3306:3306
+        options: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.database }}
+      - run: cargo test --features laravel/database-${{ matrix.database }} --lib --tests
+        env:
+          TEST_DATABASE_URL: ${{ matrix.url }}
+
+  # Holds per second on three instances sharing PostgreSQL, with the batcher off and on, and no
+  # oversell. The numbers are in the step's output.
+  load:
+    runs-on: ubuntu-latest
+    services:
+      database:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: ticketing
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: load
+      - run: cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture
+        env:
+          TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/ticketing

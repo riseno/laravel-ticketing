@@ -1,0 +1,49 @@
+[package]
+name = "laravel-ticketing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Ticketing for Laravel Rust: events and ticket types the business defines, race-free holds, Stripe checkout, signed QR tickets, check-in, refunds and a waitlist, correct across servers."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-ticketing"
+keywords = ["laravel", "ticketing", "tickets", "stripe", "events"]
+categories = ["web-programming"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["stripe", "laravel/database-sqlite"]
+
+[features]
+default = ["stripe"]
+# Stripe Checkout Sessions, refunds and the signed webhook route.
+stripe = []
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+# `PaymentGateway` is a trait object, which `async fn` in traits can't be yet.
+async-trait = "0.1"
+# The rest are already in laravel-rust's dependency tree. `hmac` and `sha2` sign QR payloads and
+# check Stripe's webhook signatures, and `tokio`'s channels feed the optional hold batcher.
+hex = "0.4"
+hmac = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# The demo draws each ticket's signed payload as a QR code.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+# An event page, holds, Stripe Checkout in test mode (the fake without keys), the webhook, my
+# tickets with QR codes, and a check-in page, which the README's "Trying it out" runs.
+[[example]]
+name = "ticketing-demo"
+path = "examples/ticketing-demo/main.rs"

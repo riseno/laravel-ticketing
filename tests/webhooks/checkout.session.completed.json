@@ -1,0 +1,38 @@
+{
+  "id": "evt_1QRecordedCompleted",
+  "object": "event",
+  "api_version": "2026-11-18.endive",
+  "created": 1796000000,
+  "data": {
+    "object": {
+      "id": "{session}",
+      "object": "checkout.session",
+      "amount_subtotal": 9800,
+      "amount_total": 9800,
+      "client_reference_id": "{order}",
+      "currency": "usd",
+      "customer_details": {
+        "email": "taylor@example.com",
+        "name": "Taylor Otwell"
+      },
+      "expires_at": 1796086400,
+      "livemode": false,
+      "metadata": {
+        "order_id": "{order}"
+      },
+      "mode": "payment",
+      "payment_intent": "pi_3Recorded",
+      "payment_status": "paid",
+      "status": "complete",
+      "success_url": "http://tickets.test/tickets",
+      "url": null
+    }
+  },
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": {
+    "id": null,
+    "idempotency_key": null
+  },
+  "type": "checkout.session.completed"
+}

@@ -1,0 +1,90 @@
+//! Ticketing for Laravel Rust, where the business defines what a ticket is.
+//!
+//! [`Event`]s, [`TicketType`]s, shared [`Pool`]s, [`PriceTier`]s and [`PromoCode`]s are models,
+//! created with the framework's builders. [`Tickets::hold`] sets stock aside for a buyer in one
+//! conditional update, [`Hold::checkout`] opens a Stripe Checkout Session, Stripe's signed webhook
+//! settles the [`Order`] and issues [`Ticket`]s with HMAC-signed QR codes, and
+//! [`Tickets::check_in`] admits each ticket once. Refunds, transfers and a [`Waitlist`] that
+//! offers returned stock to the next in line complete the flow.
+//!
+//! Every guarantee is the database's: conditional updates, unique constraints, and transitions
+//! guarded by the status they expect, timed by the database's clock. Any server can serve any
+//! request, the sweeper and the outbox's publisher are safe on every server at once, and the
+//! domain events are written to an outbox in the transaction that made the change.
+//!
+//! ```no_run
+//! use laravel::prelude::*;
+//! use laravel_ticketing::prelude::*;
+//!
+//! # async fn example(user: impl HasTickets, starts: laravel::time::Timestamp) -> laravel::Result<()> {
+//! let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
+//! let ga = concert
+//!     .ticket_types()
+//!     .create()
+//!     .name("General admission")
+//!     .capacity(500)
+//!     .price(Money::usd(4900))
+//!     .await?;
+//! let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+//! let checkout = hold.checkout().with_promo("EARLY").await?;
+//! // Send the buyer to checkout.url; Stripe's webhook issues the tickets.
+//! # Ok(()) }
+//! ```
+
+mod config;
+mod console;
+mod database;
+mod error;
+mod events;
+mod http;
+mod models;
+mod money;
+mod payments;
+mod service_provider;
+mod services;
+
+pub use async_trait::async_trait;
+#[cfg(feature = "stripe")]
+pub use config::StripeConfig;
+pub use config::TicketingConfig;
+pub use console::{BenchCommand, PublishCommand, StatsCommand, SweepCommand};
+#[doc(hidden)]
+pub use console::{BenchReport, bench};
+pub use error::Error;
+pub use events::{
+    HoldExpired, HoldReleased, Inbox, OrderCancelled, OrderPaid, OrderRefunded, Outbox,
+    TicketCheckedIn, TicketIssued, TicketTransferred, TicketingEvent, TicketsHeld, WaitlistOffered,
+};
+#[cfg(feature = "stripe")]
+pub use http::stripe_webhook;
+pub use models::{
+    CheckIn, Event, HasTickets, Hold, HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus,
+    Paid, Pool, PriceTier, PromoCode, Ticket, TicketStatus, TicketType, Unpaid, WaitlistEntry,
+    WaitlistStatus,
+};
+pub use money::Money;
+pub use payments::{
+    CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, Payment, PaymentEvent,
+    PaymentGateway, Received, Webhook, Webhooks,
+};
+#[cfg(feature = "stripe")]
+pub use payments::{
+    Stripe, parse as parse_stripe_event, sign as sign_stripe_webhook,
+    verify as verify_stripe_signature,
+};
+pub use service_provider::TicketingServiceProvider;
+#[doc(hidden)]
+pub use services::tickets::consistent;
+pub use services::{Checkout, CheckoutSession, JoinWaitlist, Stats, Sweep, Tickets, Waitlist};
+
+/// The types most code needs, in one import.
+///
+/// ```
+/// use laravel_ticketing::prelude::*;
+/// ```
+pub mod prelude {
+    pub use crate::{
+        Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode, Ticket,
+        TicketType, Tickets,
+    };
+}

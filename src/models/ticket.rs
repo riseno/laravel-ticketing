@@ -1,0 +1,352 @@
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+
+use hmac::{Hmac, KeyInit, Mac};
+use laravel::db::{self, col, values};
+use laravel::model::{BelongsTo, model};
+use laravel::prelude::*;
+use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+use crate::database::clock;
+use crate::events::{TicketCheckedIn, TicketIssued, TicketTransferred, outbox};
+use crate::{Error, Event, HasTickets, Order, TicketType, TicketingConfig};
+
+pub(crate) const TICKETS: &str = "ticketing_tickets";
+
+/// The version prefix of a QR payload: `T1.{id}.{code}.{signature}`.
+const PREFIX: &str = "T1";
+
+/// Whether a ticket admits someone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStatus {
+    /// Admits its holder once.
+    Valid,
+    /// Its order was refunded.
+    Refunded,
+    /// Its order was cancelled.
+    Cancelled,
+}
+
+/// A seat in the room: issued for a paid order, with a code that a signed QR payload carries.
+///
+/// ```no_run
+/// use laravel_ticketing::HasTickets;
+///
+/// # async fn example(user: impl HasTickets, friend: impl HasTickets) -> laravel::Result<()> {
+/// let tickets = user.tickets().await?;
+/// let payload = tickets[0].qr_code()?;
+/// let moved = tickets[0].transfer_to(&friend).await?;
+/// # Ok(()) }
+/// ```
+#[model(table = "ticketing_tickets")]
+pub struct Ticket {
+    pub id: i64,
+    pub order_id: i64,
+    pub event_id: i64,
+    pub ticket_type_id: i64,
+    /// Who holds it now.
+    pub user_id: Option<i64>,
+    /// Its place in the order, from 1.
+    pub number: i64,
+    /// The secret the QR payload carries. A transfer replaces it.
+    #[serde(skip)]
+    pub code: String,
+    pub status: TicketStatus,
+    /// When it was scanned in, by the database's clock.
+    pub checked_in_at: Option<Timestamp>,
+    pub checked_in_gate: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub order: BelongsTo<Order>,
+    #[belongs_to]
+    pub event: BelongsTo<Event>,
+    #[belongs_to]
+    pub ticket_type: BelongsTo<TicketType>,
+}
+
+impl Ticket {
+    /// The text to draw as the ticket's QR code: its id and code, signed with HMAC-SHA256 so
+    /// a payload can't be made up. Every server must sign with the same key.
+    ///
+    /// ```no_run
+    /// # fn example(ticket: laravel_ticketing::Ticket) -> laravel::Result<()> {
+    /// let payload = ticket.qr_code()?; // "T1.42.Zk3….9f1c…"
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::NotConfigured`] when neither `TICKETING_QR_KEY` nor `APP_KEY` is set.
+    pub fn qr_code(&self) -> laravel::Result<String> {
+        let body = format!("{PREFIX}.{}.{}", self.id, self.code);
+        let signature = hex::encode(
+            signer()?
+                .chain_update(body.as_bytes())
+                .finalize()
+                .into_bytes(),
+        );
+        Ok(format!("{body}.{signature}"))
+    }
+
+    /// Give the ticket to another user. The old QR code stops working, as the code is replaced,
+    /// and a ticket that was checked in, voided, or moved on since it was loaded stays put.
+    ///
+    /// ```no_run
+    /// # async fn example(ticket: laravel_ticketing::Ticket, friend: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let ticket = ticket.transfer_to(&friend).await?;
+    /// let new_payload = ticket.qr_code()?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::AlreadyCheckedIn`], [`Error::TicketVoid`] or [`Error::NotTheHolder`],
+    /// or when the database can't be written.
+    pub async fn transfer_to(&self, to: &impl HasTickets) -> laravel::Result<Self> {
+        let to = to.ticketing_id();
+        let id = self.id;
+        db::transaction_with_attempts(5, async |_| {
+            let holder = match self.user_id {
+                Some(user) => col("user_id").eq(user),
+                None => col("user_id").is_null(),
+            };
+            let moved = db::table(TICKETS)
+                .filter(col("id").eq(id) & holder)
+                .filter(col("status").eq(TicketStatus::Valid) & col("checked_in_at").is_null())
+                .update(values! { user_id: to, code: laravel::str::random(32), updated_at: clock::now()? })
+                .await?;
+            if moved == 0 {
+                let ticket = Self::find_or_fail(id).await?;
+                return Err(refusal(&ticket).unwrap_or(Error::NotTheHolder { ticket: id }).into());
+            }
+            outbox::record(&TicketTransferred {
+                id: outbox::id(),
+                ticket_id: id,
+                from_user_id: self.user_id,
+                to_user_id: to,
+            })
+            .await
+        })
+        .await?;
+        Self::find_or_fail(id).await
+    }
+}
+
+/// Why a ticket can't be moved or scanned, if it's checked in or void.
+fn refusal(ticket: &Ticket) -> Option<Error> {
+    if let Some(at) = ticket.checked_in_at {
+        return Some(Error::AlreadyCheckedIn {
+            at,
+            gate: ticket.checked_in_gate.clone(),
+        });
+    }
+    (ticket.status != TicketStatus::Valid).then(|| Error::TicketVoid {
+        ticket: ticket.id,
+        status: format!("{:?}", ticket.status).to_lowercase(),
+    })
+}
+
+/// The HMAC that signs QR payloads, keyed with `TICKETING_QR_KEY`, or else `APP_KEY`.
+fn signer() -> laravel::Result<Hmac<Sha256>> {
+    let config = laravel::config();
+    let key = config
+        .section::<TicketingConfig>()
+        .qr_key
+        .clone()
+        .or_else(|| config.app.key.clone())
+        .filter(|key| !key.is_empty())
+        .ok_or(Error::NotConfigured(
+            "set TICKETING_QR_KEY, or APP_KEY, to the same value on every server to sign QR codes",
+        ))?;
+    Hmac::new_from_slice(key.as_bytes()).map_err(|error| laravel::Error::msg(error.to_string()))
+}
+
+/// The ticket id and code in a QR payload whose signature is right.
+fn verify(payload: &str) -> laravel::Result<Option<(i64, String)>> {
+    let payload = payload.trim();
+    let Some((body, signature)) = payload.rsplit_once('.') else {
+        return Ok(None);
+    };
+    let Ok(signature) = hex::decode(signature) else {
+        return Ok(None);
+    };
+    if signer()?
+        .chain_update(body.as_bytes())
+        .verify_slice(&signature)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let mut parts = body.splitn(3, '.');
+    let (Some(PREFIX), Some(id), Some(code)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    Ok(id.parse().ok().map(|id| (id, code.to_owned())))
+}
+
+/// A scan at the door: [`Tickets::check_in`](crate::Tickets::check_in) starts it, and awaiting it
+/// admits the ticket once, by one conditional update, however many gates and servers scan it.
+///
+/// ```no_run
+/// use laravel_ticketing::{Error, Tickets};
+///
+/// # async fn example(scanned: &str, concert: laravel_ticketing::Event) -> laravel::Result<()> {
+/// match Tickets::check_in(scanned).at_gate("A").for_event(&concert).await {
+///     Ok(ticket) => println!("welcome, ticket {}", ticket.id),
+///     Err(error) => match Error::from_laravel(&error) {
+///         Some(Error::AlreadyCheckedIn { at, gate }) => println!("used at {at} at {gate:?}"),
+///         _ => return Err(error),
+///     },
+/// }
+/// # Ok(()) }
+/// ```
+#[must_use = "a check-in does nothing until it's awaited"]
+pub struct CheckIn<'a> {
+    payload: &'a str,
+    gate: Option<String>,
+    event: Option<i64>,
+}
+
+impl<'a> CheckIn<'a> {
+    pub(crate) const fn new(payload: &'a str) -> Self {
+        Self {
+            payload,
+            gate: None,
+            event: None,
+        }
+    }
+
+    /// The gate scanning, which the ticket keeps and a second scan reports.
+    ///
+    /// ```no_run
+    /// # async fn example(scanned: &str) -> laravel::Result<()> {
+    /// let ticket = laravel_ticketing::Tickets::check_in(scanned).at_gate("North").await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn at_gate(mut self, gate: impl Into<String>) -> Self {
+        self.gate = Some(gate.into());
+        self
+    }
+
+    /// Admit only tickets to this event, and refuse others with [`Error::WrongEvent`].
+    ///
+    /// ```no_run
+    /// # async fn example(scanned: &str, concert: laravel_ticketing::Event) -> laravel::Result<()> {
+    /// let ticket = laravel_ticketing::Tickets::check_in(scanned).for_event(&concert).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn for_event(mut self, event: &Event) -> Self {
+        self.event = Some(event.id);
+        self
+    }
+
+    async fn run(self) -> laravel::Result<Ticket> {
+        let Some((id, code)) = verify(self.payload)? else {
+            return Err(Error::InvalidTicket.into());
+        };
+        let gate = self.gate.as_deref();
+        let event = self.event;
+        db::transaction_with_attempts(5, async |_| {
+            let mut scan = db::table(TICKETS)
+                .filter(col("id").eq(id) & col("code").eq(&code))
+                .filter(col("status").eq(TicketStatus::Valid) & col("checked_in_at").is_null());
+            if let Some(event) = event {
+                scan = scan.filter(col("event_id").eq(event));
+            }
+            let now = clock::now()?;
+            let admitted = scan
+                .update(
+                    values! { checked_in_at: now.clone(), checked_in_gate: gate, updated_at: now },
+                )
+                .await?;
+            let ticket = Ticket::find(id).await?.ok_or(Error::InvalidTicket)?;
+            if admitted == 0 {
+                let error = if ticket.code != code {
+                    Error::InvalidTicket
+                } else if let Some(error) = refusal(&ticket) {
+                    error
+                } else {
+                    Error::WrongEvent { ticket: id }
+                };
+                return Err(error.into());
+            }
+            outbox::record(&TicketCheckedIn {
+                id: outbox::id(),
+                ticket_id: id,
+                event_id: ticket.event_id,
+                gate: ticket.checked_in_gate.clone(),
+            })
+            .await?;
+            Ok(ticket)
+        })
+        .await
+    }
+}
+
+impl<'a> IntoFuture for CheckIn<'a> {
+    type Output = laravel::Result<Ticket>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.run())
+    }
+}
+
+/// Issue `order`'s tickets in the caller's transaction, once: each has its place in the order,
+/// which is unique, so issuing again adds none. Records [`TicketIssued`] for each new one.
+pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
+    let mut issued = Vec::new();
+    for number in 1..=order.quantity {
+        let now = clock::now()?;
+        let added = db::table(TICKETS)
+            .insert_or_ignore(values! {
+                order_id: order.id,
+                event_id: order.event_id,
+                ticket_type_id: order.ticket_type_id,
+                user_id: order.user_id,
+                number: number,
+                code: laravel::str::random(32),
+                status: TicketStatus::Valid,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await?;
+        if added > 0 {
+            issued.push(number);
+        }
+    }
+    let tickets = order.tickets().order_by(Ticket::number).get().await?;
+    for ticket in tickets
+        .iter()
+        .filter(|ticket| issued.contains(&ticket.number))
+    {
+        outbox::record(&TicketIssued {
+            id: outbox::id(),
+            ticket_id: ticket.id,
+            order_id: order.id,
+            ticket_type_id: ticket.ticket_type_id,
+            user_id: ticket.user_id,
+        })
+        .await?;
+    }
+    Ok(tickets)
+}
+
+/// The paid orders with fewer tickets than they bought, such as after a crash between
+/// [`Hold::pay`](crate::Hold::pay) and [`Hold::issue`](crate::Hold::issue).
+pub(crate) async fn unissued(limit: u64) -> laravel::Result<Vec<i64>> {
+    db::table(crate::models::order::ORDERS)
+        .filter(col("status").eq(crate::OrderStatus::Paid))
+        .filter(db::raw!(
+            "quantity > (SELECT COUNT(*) FROM ticketing_tickets WHERE ticketing_tickets.order_id = ticketing_orders.id)"
+        ))
+        .order_by("id")
+        .limit(limit)
+        .pluck("id")
+        .await
+}

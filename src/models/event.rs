@@ -1,0 +1,42 @@
+use laravel::model::{HasMany, model};
+use laravel::time::Timestamp;
+
+use crate::{Pool, PromoCode, TicketType};
+
+/// Something people buy tickets to: a concert, a conference, a museum's day. Its ticket types,
+/// pools and promo codes are created through it.
+///
+/// ```no_run
+/// use laravel::prelude::*;
+/// use laravel_ticketing::{Event, Money};
+///
+/// # async fn example(starts: laravel::time::Timestamp) -> laravel::Result<()> {
+/// let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
+/// let ga = concert
+///     .ticket_types()
+///     .create()
+///     .name("General admission")
+///     .capacity(500)
+///     .price(Money::usd(4900))
+///     .await?;
+/// # Ok(()) }
+/// ```
+#[model(table = "ticketing_events")]
+pub struct Event {
+    pub id: i64,
+    pub name: String,
+    pub starts_at: Option<Timestamp>,
+    pub ends_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    /// What a ticket to the event is: general admission, VIP, a 10:00 slot.
+    #[has_many]
+    pub ticket_types: HasMany<TicketType>,
+    /// Capacities that several ticket types share, such as the venue's.
+    #[has_many]
+    pub pools: HasMany<Pool>,
+    /// Discounts, each with an optional limit on its uses.
+    #[has_many]
+    pub promo_codes: HasMany<PromoCode>,
+}

@@ -1,0 +1,36 @@
+{% extends "demo::layout" %}
+{% block content %}
+<h1>{{ concert.name }}</h1>
+{% if user %}
+    <p>Signed in as {{ user.name }}.</p>
+    {% for row in rows %}
+    <div class="card">
+        <h2>{{ row.name }}</h2>
+        <p>{{ row.available }} left{% if row.price %} at {{ row.price }}{% endif %}</p>
+        {% if row.available > 0 %}
+        <form method="post" action="/holds">
+            {{ csrf_field() }}
+            <input type="hidden" name="ticket_type_id" value="{{ row.id }}">
+            <label>Tickets <input type="number" name="quantity" value="1" min="1" max="4"></label>
+            <button>Hold for 10 minutes</button>
+        </form>
+        {% else %}
+        <form method="post" action="/waitlist/{{ row.id }}">
+            {{ csrf_field() }}
+            <button>Join the waitlist</button>
+        </form>
+        {% endif %}
+    </div>
+    {% endfor %}
+    {% if holds %}
+    <h2>Your holds</h2>
+    <ul>{% for hold in holds %}<li><a href="/holds/{{ hold.id }}">{{ hold.quantity }} held until {{ hold.expires_at|date("%H:%M:%S UTC") }}</a></li>{% endfor %}</ul>
+    {% endif %}
+{% else %}
+    <form method="post" action="/login">
+        {{ csrf_field() }}
+        <label>Your name <input name="name" required></label>
+        <button>Sign in</button>
+    </form>
+{% endif %}
+{% endblock %}

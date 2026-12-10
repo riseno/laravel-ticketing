@@ -1,0 +1,1105 @@
+//! Each feature's happy path, and every refusal, on one instance.
+
+mod common;
+
+use common::{
+    Cluster, WEBHOOK_SECRET, buy, cluster, concert, configure, fresh, outbox, refused, run_out,
+    user,
+};
+use laravel::db::{self, col, values};
+use laravel::event;
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
+use laravel_ticketing::prelude::*;
+use laravel_ticketing::{
+    FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment,
+    Received, TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitlistOffered,
+    WaitlistStatus, Webhooks, sign_stripe_webhook,
+};
+
+fn hours(n: i64) -> Timestamp {
+    laravel::now().plus(n.hours()).timestamp()
+}
+
+async fn one() -> Cluster {
+    cluster(1).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_checked_out_and_paid_issues_tickets_and_publishes_its_events() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let (_concert, ga) = concert(500).await;
+
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            assert_eq!((hold.quantity, hold.status), (2, HoldStatus::Active));
+            assert_eq!(hold.unit_price, Money::usd(4900));
+            assert_eq!((fresh(&ga).await.held, fresh(&ga).await.sold), (2, 0));
+            assert_eq!(taylor.holds().await.unwrap().len(), 1);
+
+            let checkout = hold.checkout().await.unwrap();
+            assert!(
+                checkout
+                    .url
+                    .starts_with("http://tickets.test/ticketing/fake-checkout/cs_fake_")
+            );
+            assert_eq!(checkout.order.total, Money::usd(9800));
+            assert_eq!(cluster.gateway.sessions().len(), 1);
+
+            assert_eq!(
+                cluster.gateway.pay(&checkout.session_id).await.unwrap(),
+                Received::Handled
+            );
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert!(order.paid_at.is_some());
+            let tickets = taylor.tickets().await.unwrap();
+            assert_eq!(tickets.len(), 2);
+            assert!(
+                tickets
+                    .iter()
+                    .all(|ticket| ticket.status == TicketStatus::Valid)
+            );
+            assert_eq!((fresh(&ga).await.held, fresh(&ga).await.sold), (0, 2));
+            assert!(taylor.holds().await.unwrap().is_empty());
+            assert_eq!(taylor.orders().await.unwrap()[0].id, order.id);
+
+            let events = event::fake();
+            assert_eq!(Outbox::publish().await.unwrap(), 4);
+            events.assert_dispatched_times::<TicketsHeld>(1);
+            events.assert_dispatched_where::<OrderPaid>(|paid| {
+                paid.order_id == order.id && !paid.late
+            });
+            events.assert_dispatched_times::<TicketIssued>(2);
+            assert_eq!(Outbox::pending().await.unwrap(), 0);
+            assert_eq!(Outbox::publish().await.unwrap(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_for_more_than_is_left_is_sold_out() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(3).await;
+            let _first = Tickets::hold(&ga, 2).await.unwrap();
+
+            let error = refused(Tickets::hold(&ga, 2).await);
+            assert_eq!(
+                error,
+                Error::SoldOut {
+                    ticket_type: "General admission".into(),
+                    requested: 2,
+                    available: 1
+                }
+            );
+            assert!(error.to_string().contains("join the waitlist"));
+            assert_eq!(
+                refused(Tickets::hold(&ga, 0).await),
+                Error::InvalidQuantity { quantity: 0 }
+            );
+            assert_eq!(fresh(&ga).await.held, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_shares_one_capacity_between_ticket_types() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let venue = concert
+                .pools()
+                .create()
+                .name("Venue")
+                .capacity(3)
+                .await
+                .unwrap();
+            let make = async |name: &str| {
+                concert
+                    .ticket_types()
+                    .create()
+                    .name(name)
+                    .capacity(3)
+                    .price(Money::usd(4900))
+                    .pool(&venue)
+                    .await
+                    .unwrap()
+            };
+            let (ga, vip) = (make("GA").await, make("VIP").await);
+
+            let _ga = Tickets::hold(&ga, 2).await.unwrap();
+            assert_eq!(
+                refused(Tickets::hold(&vip, 2).await),
+                Error::SoldOut {
+                    ticket_type: "VIP".into(),
+                    requested: 2,
+                    available: 1
+                }
+            );
+            let _vip = Tickets::hold(&vip, 1).await.unwrap();
+            assert_eq!(
+                fresh(&vip).await.held,
+                1,
+                "the refused hold took nothing from its type"
+            );
+            assert_eq!(venue.fresh().await.unwrap().unwrap().held, 3);
+            let stats = Tickets::stats(&concert).await.unwrap();
+            assert_eq!(stats.len(), 3);
+            assert!(stats[2].pool && stats[2].available == 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_slots_are_ticket_types_with_their_own_capacity() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let museum = Event::create().name("Museum, Saturday").await.unwrap();
+            let slot = async |starts: i64, capacity: i64| {
+                museum
+                    .ticket_types()
+                    .create()
+                    .name(format!("{starts}:00 entry"))
+                    .capacity(capacity)
+                    .price(Money::usd(1500))
+                    .slot_starts_at(hours(starts))
+                    .slot_ends_at(hours(starts + 1))
+                    .await
+                    .unwrap()
+            };
+            let (ten, eleven) = (slot(10, 1).await, slot(11, 5).await);
+
+            let _ten = Tickets::hold(&ten, 1).await.unwrap();
+            assert!(matches!(
+                refused(Tickets::hold(&ten, 1).await),
+                Error::SoldOut { .. }
+            ));
+            let _eleven = Tickets::hold(&eleven, 1).await.unwrap();
+
+            let slots = museum
+                .ticket_types()
+                .filter(TicketType::slot_starts_at.is_not_null())
+                .order_by(TicketType::slot_starts_at)
+                .get()
+                .await
+                .unwrap();
+            assert_eq!(
+                slots.iter().map(TicketType::available).collect::<Vec<_>>(),
+                [0, 4]
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn price_tiers_price_holds_in_their_window_and_close_the_sale_outside_it() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(100).await;
+            ga.price_tiers()
+                .create()
+                .name("Early bird")
+                .price(Money::usd(3900))
+                .ends_at(hours(2))
+                .await
+                .unwrap();
+            ga.price_tiers()
+                .create()
+                .name("Regular")
+                .price(Money::usd(4900))
+                .starts_at(hours(2))
+                .await
+                .unwrap();
+            assert_eq!(ga.current_price().await.unwrap(), Some(Money::usd(3900)));
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            assert_eq!(hold.subtotal(), Money::usd(7800));
+
+            let later = concert
+                .ticket_types()
+                .create()
+                .name("Door")
+                .capacity(10)
+                .price(Money::usd(5900))
+                .await
+                .unwrap();
+            later
+                .price_tiers()
+                .create()
+                .name("At the door")
+                .price(Money::usd(5900))
+                .starts_at(hours(5))
+                .await
+                .unwrap();
+            assert_eq!(
+                refused(Tickets::hold(&later, 1).await),
+                Error::NotOnSale {
+                    ticket_type: "Door".into()
+                }
+            );
+            assert_eq!(fresh(&later).await.held, 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promo_codes_discount_once_each_use_and_refuse_when_used_up_unknown_or_expired() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(100).await;
+            concert
+                .promo_codes()
+                .create()
+                .code("early")
+                .percent_off(20)
+                .max_uses(1)
+                .await
+                .unwrap();
+            concert
+                .promo_codes()
+                .create()
+                .code("OLD")
+                .amount_off(500)
+                .expires_at(hours(-1))
+                .await
+                .unwrap();
+
+            let first = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = first.checkout().with_promo("Early").await.unwrap();
+            assert_eq!(checkout.order.discount, Money::usd(1960));
+            assert_eq!(checkout.order.total, Money::usd(7840));
+
+            let second = Tickets::hold(&ga, 1).await.unwrap();
+            assert_eq!(
+                refused(second.checkout().with_promo("EARLY").await),
+                Error::PromoCodeUsedUp {
+                    code: "EARLY".into(),
+                    max_uses: 1
+                }
+            );
+            assert_eq!(
+                refused(second.checkout().with_promo("NOPE").await),
+                Error::PromoCodeNotFound {
+                    code: "NOPE".into()
+                }
+            );
+            assert_eq!(
+                refused(second.checkout().with_promo("old").await),
+                Error::PromoCodeExpired { code: "OLD".into() }
+            );
+            let plain = second.checkout().await.unwrap();
+            assert_eq!(plain.order.total, Money::usd(4900));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promo_codes_use_comes_back_when_its_order_expires_unpaid() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(100).await;
+            let code = concert
+                .promo_codes()
+                .create()
+                .code("ONE")
+                .percent_off(50)
+                .max_uses(1)
+                .await
+                .unwrap();
+            let hold = Tickets::hold(&ga, 1).await.unwrap();
+            let checkout = hold.checkout().with_promo("ONE").await.unwrap();
+            assert_eq!(code.fresh().await.unwrap().unwrap().uses, 1);
+
+            run_out(hold.id).await;
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 1);
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Expired);
+            assert_eq!(code.fresh().await.unwrap().unwrap().uses, 0);
+            assert_eq!(
+                cluster.gateway.expired(),
+                std::slice::from_ref(&checkout.session_id)
+            );
+
+            let next = Tickets::hold(&ga, 1).await.unwrap();
+            assert_eq!(
+                next.checkout()
+                    .with_promo("ONE")
+                    .await
+                    .unwrap()
+                    .order
+                    .discount,
+                Money::usd(2450)
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_per_order_and_per_user_are_kept() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("GA")
+                .capacity(100)
+                .price(Money::usd(4900))
+                .max_per_order(4)
+                .max_per_user(3)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                refused(Tickets::hold(&ga, 5).for_user(&taylor).await),
+                Error::OrderLimitExceeded {
+                    ticket_type: "GA".into(),
+                    max: 4
+                }
+            );
+            let first = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            assert_eq!(
+                refused(Tickets::hold(&ga, 2).for_user(&taylor).await),
+                Error::UserLimitExceeded {
+                    ticket_type: "GA".into(),
+                    max: 3,
+                    already: 2
+                }
+            );
+            assert_eq!(
+                fresh(&ga).await.held,
+                2,
+                "the refused hold gave its stock back"
+            );
+            first.release().await.unwrap();
+            let _again = Tickets::hold(&ga, 3).for_user(&taylor).await.unwrap();
+            let _anyone = Tickets::hold(&ga, 4).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holds_end_by_the_sweeper_or_by_release_and_give_their_stock_back() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let short = Tickets::hold(&ga, 2).expires_in(1.hour()).await.unwrap();
+            let released = Tickets::hold(&ga, 3).await.unwrap();
+            let kept = Tickets::hold(&ga, 1).await.unwrap();
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 0);
+
+            run_out(short.id).await;
+            assert_eq!(
+                refused(short.checkout().await),
+                Error::HoldExpired { hold: short.id },
+                "a hold whose time is up can't be checked out, swept or not"
+            );
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 1);
+            assert_eq!(
+                refused(short.checkout().await),
+                Error::HoldClosed {
+                    hold: short.id,
+                    status: "expired".into()
+                }
+            );
+            released.release().await.unwrap();
+            assert_eq!(fresh(&ga).await.held, 1);
+            assert_eq!(
+                kept.fresh().await.unwrap().unwrap().status,
+                HoldStatus::Active
+            );
+            assert_eq!(
+                (outbox("HoldExpired").await, outbox("HoldReleased").await),
+                (1, 1)
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_is_idempotent_for_a_hold_and_for_a_key() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let first = hold.checkout().idempotency_key("key-1").await.unwrap();
+            let again = hold.checkout().idempotency_key("key-1").await.unwrap();
+            let other_key = hold.checkout().idempotency_key("key-2").await.unwrap();
+            assert_eq!(first.order.id, again.order.id);
+            assert_eq!(first.order.id, other_key.order.id);
+            assert_eq!(
+                (first.url.clone(), first.session_id.clone()),
+                (again.url, again.session_id)
+            );
+            assert_eq!(cluster.gateway.sessions().len(), 1);
+            assert_eq!(
+                cluster.gateway.sessions()[0].idempotency_key,
+                format!("ticketing-order-{}-checkout", first.order.id)
+            );
+
+            let another = Tickets::hold(&ga, 1).await.unwrap();
+            assert_eq!(
+                refused(another.checkout().idempotency_key("key-1").await),
+                Error::IdempotencyKeyReused {
+                    key: "key-1".into()
+                }
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_that_costs_nothing_is_paid_without_the_gateway() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            concert
+                .promo_codes()
+                .create()
+                .code("COMP")
+                .percent_off(100)
+                .await
+                .unwrap();
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = hold.checkout().with_promo("COMP").await.unwrap();
+            assert_eq!(checkout.order.status, OrderStatus::Paid);
+            assert_eq!(checkout.url, "http://tickets.test/tickets");
+            assert_eq!(checkout.order.tickets().count().await.unwrap(), 2);
+            assert!(cluster.gateway.sessions().is_empty());
+
+            let order = checkout.order.refund().await.unwrap();
+            assert_eq!(order.status, OrderStatus::Refunded);
+            assert!(
+                cluster.gateway.refunds().is_empty(),
+                "nothing was paid, so nothing goes to the gateway"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_webhook_does_nothing_and_an_expired_session_releases_the_hold() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            let paid = cluster.gateway.paid(&checkout.session_id);
+            assert_eq!(
+                Webhooks::receive(paid.clone()).await.unwrap(),
+                Received::Handled
+            );
+            assert_eq!(Webhooks::receive(paid).await.unwrap(), Received::Duplicate);
+            assert_eq!(checkout.order.tickets().count().await.unwrap(), 2);
+            assert_eq!(outbox("OrderPaid").await, 1);
+
+            let abandoned = Tickets::hold(&ga, 3).await.unwrap();
+            let left = abandoned.checkout().await.unwrap();
+            let expired = cluster.gateway.expired_webhook(&left.session_id);
+            assert_eq!(Webhooks::receive(expired).await.unwrap(), Received::Handled);
+            assert_eq!(
+                Order::find_or_fail(left.order.id).await.unwrap().status,
+                OrderStatus::Cancelled
+            );
+            assert_eq!(
+                abandoned.fresh().await.unwrap().unwrap().status,
+                HoldStatus::Released
+            );
+            assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (2, 0));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_after_its_hold_expired_keeps_the_tickets_while_the_stock_is_there() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let (_concert, ga) = concert(2).await;
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            assert_eq!(fresh(&ga).await.held, 0);
+
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(taylor.tickets().await.unwrap().len(), 2);
+            assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (2, 0));
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<OrderPaid>(|paid| paid.late);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_after_its_hold_expired_and_its_stock_sold_is_refunded_and_recorded() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(2).await;
+            let late = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = late.checkout().await.unwrap();
+            run_out(late.id).await;
+            Tickets::sweep().await.unwrap();
+            let _someone_else = Tickets::hold(&ga, 2).await.unwrap();
+
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Refunded);
+            assert_eq!(order.refund_reason.as_deref(), Some("payment_after_expiry"));
+            assert!(order.refunded_at.is_some());
+            assert_eq!(order.tickets().count().await.unwrap(), 0);
+            let refunds = cluster.gateway.refunds();
+            assert_eq!(refunds.len(), 1);
+            assert_eq!(refunds[0].amount, Money::usd(9800));
+            assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<OrderRefunded>(|refunded| {
+                refunded.reason == "payment_after_expiry"
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_made_in_the_gateway_voids_the_tickets_even_before_its_payment_arrives() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            let refunded = cluster.gateway.refunded_webhook(&checkout.session_id);
+            assert!(matches!(
+                Webhooks::receive(refunded.clone()).await.unwrap(),
+                Received::Deferred(_)
+            ));
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            assert_eq!(fresh(&ga).await.sold, 2);
+
+            // The refund waits out its back-off, then the sweeper handles it...
+            db::table("ticketing_webhook_events")
+                .filter(col("id").eq(&refunded.id))
+                .update(values! { locked_until: None::<Timestamp> })
+                .await
+                .unwrap();
+            assert_eq!(Tickets::sweep().await.unwrap().webhooks, 1);
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.refund_reason.as_deref()),
+                (OrderStatus::Refunded, Some("gateway"))
+            );
+            let tickets = order.tickets().get().await.unwrap();
+            assert!(
+                tickets
+                    .iter()
+                    .all(|ticket| ticket.status == TicketStatus::Refunded)
+            );
+            assert_eq!(fresh(&ga).await.sold, 0);
+            assert_eq!(
+                Webhooks::receive(refunded).await.unwrap(),
+                Received::Duplicate
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stripe_route_takes_signed_recorded_events_once_and_refuses_bad_signatures() {
+    let cluster = one().await;
+    let app = cluster.app();
+    let (order, session) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            (checkout.order, checkout.session_id)
+        })
+        .await;
+    let body = include_str!("webhooks/checkout.session.completed.json")
+        .replace("{session}", &session)
+        .replace("{order}", &order.id.to_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signature = sign_stripe_webhook(body.as_bytes(), WEBHOOK_SECRET, now);
+    let post = |signature: String| {
+        app.post("/stripe/webhook")
+            .header("content-type", "application/json")
+            .header("stripe-signature", signature)
+            .body(body.clone())
+    };
+
+    post("t=1,v1=00".into()).await.assert_status(400);
+    post(sign_stripe_webhook(body.as_bytes(), "whsec_wrong", now))
+        .await
+        .assert_status(400);
+    post(sign_stripe_webhook(
+        body.as_bytes(),
+        WEBHOOK_SECRET,
+        now - 3600,
+    ))
+    .await
+    .assert_status(400);
+    post(signature.clone())
+        .await
+        .assert_ok()
+        .assert_see("Handled");
+    post(signature).await.assert_ok().assert_see("Duplicate");
+    cluster
+        .on(0, async || {
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(order.gateway_payment_id.as_deref(), Some("pi_3Recorded"));
+            assert_eq!(order.tickets().count().await.unwrap(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_checks_in_once_and_forged_or_foreign_codes_are_refused() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let (concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 1).for_user(&taylor).await.unwrap();
+            buy(&cluster, &hold).await;
+            let ticket = &taylor.tickets().await.unwrap()[0];
+            let payload = ticket.qr_code().unwrap();
+            assert!(payload.starts_with(&format!("T1.{}.", ticket.id)));
+
+            let mut forged = payload.clone();
+            let last = forged.pop().unwrap();
+            forged.push(if last == '0' { '1' } else { '0' });
+            assert_eq!(
+                refused(Tickets::check_in(&forged).await),
+                Error::InvalidTicket
+            );
+            assert_eq!(
+                refused(Tickets::check_in("hello").await),
+                Error::InvalidTicket
+            );
+            let elsewhere = Event::create().name("Other").await.unwrap();
+            assert_eq!(
+                refused(Tickets::check_in(&payload).for_event(&elsewhere).await),
+                Error::WrongEvent { ticket: ticket.id }
+            );
+
+            let admitted = Tickets::check_in(&payload)
+                .at_gate("A")
+                .for_event(&concert)
+                .await
+                .unwrap();
+            assert_eq!(admitted.checked_in_gate.as_deref(), Some("A"));
+            let at = admitted.checked_in_at.unwrap();
+            assert_eq!(
+                refused(Tickets::check_in(&payload).at_gate("B").await),
+                Error::AlreadyCheckedIn {
+                    at,
+                    gate: Some("A".into())
+                }
+            );
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<TicketCheckedIn>(|scan| {
+                scan.gate.as_deref() == Some("A")
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_moves_the_ticket_and_the_old_code_stops_working() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            buy(&cluster, &hold).await;
+            let tickets = taylor.tickets().await.unwrap();
+            let old = tickets[0].qr_code().unwrap();
+
+            let moved = tickets[0].transfer_to(&jess).await.unwrap();
+            assert_eq!(moved.user_id, Some(jess.id));
+            assert_eq!(jess.tickets().await.unwrap().len(), 1);
+            assert_eq!(taylor.tickets().await.unwrap().len(), 1);
+            assert_eq!(refused(Tickets::check_in(&old).await), Error::InvalidTicket);
+            assert_eq!(
+                refused(tickets[0].transfer_to(&taylor).await),
+                Error::NotTheHolder { ticket: moved.id },
+                "the stale copy says Taylor holds it"
+            );
+            Tickets::check_in(&moved.qr_code().unwrap()).await.unwrap();
+            assert!(matches!(
+                refused(moved.transfer_to(&taylor).await),
+                Error::AlreadyCheckedIn { .. }
+            ));
+            assert_eq!(outbox("TicketTransferred").await, 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_voids_the_tickets_and_puts_the_stock_back_once() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            let checkout = buy(&cluster, &hold).await;
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+
+            let refunded = order.refund().await.unwrap();
+            assert_eq!(
+                (refunded.status, refunded.refund_reason.as_deref()),
+                (OrderStatus::Refunded, Some("requested"))
+            );
+            assert!(taylor.tickets().await.unwrap().is_empty());
+            assert_eq!(fresh(&ga).await.sold, 0);
+            let refunds = cluster.gateway.refunds();
+            assert_eq!(refunds.len(), 1);
+            assert_eq!(
+                refunds[0].idempotency_key,
+                format!("ticketing-order-{}-refund", order.id)
+            );
+            assert_eq!(
+                refused(order.refund().await),
+                Error::OrderNotPaid {
+                    order: order.id,
+                    status: "refunded".into(),
+                    action: "refunded"
+                }
+            );
+
+            let used = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            let used = Order::find_or_fail(buy(&cluster, &used).await.order.id)
+                .await
+                .unwrap();
+            let ticket = used.tickets().first().await.unwrap().unwrap();
+            Tickets::check_in(&ticket.qr_code().unwrap()).await.unwrap();
+            assert_eq!(
+                refused(used.refund().await),
+                Error::TicketsUsed {
+                    order: used.id,
+                    action: "refunded"
+                }
+            );
+            assert_eq!(
+                fresh(&ga).await.sold,
+                2,
+                "the refused refund put nothing back"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_the_gateway_refuses_is_sent_again_by_the_sweeper() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 1).await.unwrap();
+            let order = Order::find_or_fail(buy(&cluster, &hold).await.order.id)
+                .await
+                .unwrap();
+
+            cluster.gateway.fail(true);
+            let refunding = order.refund().await.unwrap();
+            assert_eq!(refunding.status, OrderStatus::Refunding);
+            assert!(refunding.last_error.unwrap().contains("failing"));
+            assert_eq!(
+                fresh(&ga).await.sold,
+                0,
+                "the tickets are void and the stock back already"
+            );
+            assert_eq!(
+                Tickets::sweep().await.unwrap().refunds,
+                0,
+                "it waits out its back-off"
+            );
+
+            cluster.gateway.fail(false);
+            db::table("ticketing_orders")
+                .filter(col("id").eq(order.id))
+                .update(values! { locked_until: None::<Timestamp> })
+                .await
+                .unwrap();
+            assert_eq!(Tickets::sweep().await.unwrap().refunds, 1);
+            assert_eq!(
+                Order::find_or_fail(order.id).await.unwrap().status,
+                OrderStatus::Refunded
+            );
+            assert_eq!(cluster.gateway.refunds().len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_voids_the_tickets_without_a_refund_and_a_box_office_sale_issues_them() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let paid = hold.pay(Payment::offline("cash")).await.unwrap();
+            let order = paid.order().clone();
+            assert_eq!(
+                (order.status, order.gateway.as_str()),
+                (OrderStatus::Paid, "offline")
+            );
+            let tickets = paid.clone().issue().await.unwrap();
+            assert_eq!(tickets.len(), 2);
+            let ids =
+                |tickets: &[Ticket]| tickets.iter().map(|ticket| ticket.id).collect::<Vec<_>>();
+            assert_eq!(
+                ids(&paid.issue().await.unwrap()),
+                ids(&tickets),
+                "issuing again issues nothing new"
+            );
+            assert_eq!(outbox("TicketIssued").await, 2);
+
+            let cancelled = order.cancel().await.unwrap();
+            assert_eq!(cancelled.status, OrderStatus::Cancelled);
+            assert!(cluster.gateway.refunds().is_empty());
+            assert_eq!(fresh(&ga).await.sold, 0);
+            assert_eq!(outbox("OrderCancelled").await, 1);
+            let ticket = &order.tickets().get().await.unwrap()[0];
+            assert!(matches!(
+                refused(Tickets::check_in(&ticket.qr_code().unwrap()).await),
+                Error::TicketVoid { .. }
+            ));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_waitlist_offers_returned_stock_to_the_line_in_order() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess, sam) = (user("Taylor").await, user("Jess").await, user("Sam").await);
+            let (_concert, ga) = concert(2).await;
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            assert!(matches!(
+                refused(Tickets::hold(&ga, 1).await),
+                Error::SoldOut { .. }
+            ));
+
+            let jess_entry = ga.waitlist().join(&jess).quantity(2).await.unwrap();
+            let sam_entry = ga.waitlist().join(&sam).await.unwrap();
+            assert_eq!(
+                ga.waitlist().join(&sam).await.unwrap().id,
+                sam_entry.id,
+                "joining twice keeps the place"
+            );
+            assert_eq!(ga.waitlist().position(&jess).await.unwrap(), Some(1));
+            assert_eq!(ga.waitlist().position(&sam).await.unwrap(), Some(2));
+
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            let offered = jess_entry.fresh().await.unwrap().unwrap();
+            assert_eq!(offered.status, WaitlistStatus::Offered);
+            let offer = offered.hold().await.unwrap().unwrap();
+            assert_eq!((offer.quantity, offer.user_id), (2, Some(jess.id)));
+            assert_eq!(jess.holds().await.unwrap().len(), 1);
+            assert_eq!(
+                fresh(&ga).await.held,
+                2,
+                "nobody outside the line could take it"
+            );
+            assert_eq!(ga.waitlist().position(&sam).await.unwrap(), Some(1));
+
+            buy(&cluster, &offer).await;
+            assert_eq!(
+                jess_entry.fresh().await.unwrap().unwrap().status,
+                WaitlistStatus::Converted
+            );
+            assert_eq!(outbox("WaitlistOffered").await, 1);
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<WaitlistOffered>(|offer| offer.user_id == jess.id);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_left_to_expire_goes_to_the_next_in_line_and_leaving_takes_you_out() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (jess, sam, kai) = (user("Jess").await, user("Sam").await, user("Kai").await);
+            let (_concert, ga) = concert(1).await;
+            let first = ga.waitlist().join(&jess).await.unwrap();
+            assert_eq!(
+                first.fresh().await.unwrap().unwrap().status,
+                WaitlistStatus::Offered,
+                "stock was there"
+            );
+            let second = ga.waitlist().join(&sam).await.unwrap();
+            ga.waitlist().join(&kai).await.unwrap();
+            assert!(ga.waitlist().leave(&kai).await.unwrap());
+            assert_eq!(ga.waitlist().position(&kai).await.unwrap(), None);
+
+            run_out(first.fresh().await.unwrap().unwrap().hold_id.unwrap()).await;
+            Tickets::sweep().await.unwrap();
+            assert_eq!(
+                first.fresh().await.unwrap().unwrap().status,
+                WaitlistStatus::Expired
+            );
+            assert_eq!(
+                second.fresh().await.unwrap().unwrap().status,
+                WaitlistStatus::Offered
+            );
+            assert_eq!(ga.waitlist().waiting().await.unwrap().len(), 0);
+
+            let back = ga.waitlist().join(&jess).await.unwrap();
+            assert_eq!(back.status, WaitlistStatus::Waiting);
+            assert!(back.id > second.id, "joining again goes to the back");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_handles_each_event_once() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let mut runs = 0;
+            assert!(
+                Inbox::once("emails", "01JEVENT", async || {
+                    runs += 1;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            );
+            assert!(
+                !Inbox::once("emails", "01JEVENT", async || {
+                    runs += 1;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            );
+            assert!(
+                Inbox::once("analytics", "01JEVENT", async || Ok(()))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                Inbox::once("emails", "01JOTHER", async || Err(laravel::Error::msg(
+                    "down"
+                )))
+                .await
+                .is_err()
+            );
+            assert!(
+                Inbox::once("emails", "01JOTHER", async || Ok(()))
+                    .await
+                    .unwrap(),
+                "a failure leaves it to retry"
+            );
+            assert_eq!(runs, 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_console_commands_sweep_show_stats_publish_and_bench() {
+    let cluster = one().await;
+    let app = cluster.app();
+    let event = cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            run_out(hold.id).await;
+            concert
+        })
+        .await;
+    app.command("ticketing:sweep")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Expired 1 holds");
+    app.command(&format!("ticketing:stats {}", event.id))
+        .await
+        .assert_successful()
+        .assert_output_contains("General admission");
+    app.command("ticketing:outbox:publish")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Published 2 events");
+    app.command("ticketing:bench --tickets 20 --buyers 40 --concurrency 8")
+        .await
+        .assert_successful()
+        .assert_output_contains("40 holds tried")
+        .assert_error_output_contains("No ticket was oversold");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fake_gateway_stops_a_production_application_from_starting() {
+    let error = configure("sqlite::memory:", FakeGateway::new())
+        .with_env("APP_ENV", "production")
+        .create()
+        .boot()
+        .await
+        .expect_err("it shouldn't start")
+        .to_string();
+    assert!(error.contains("STRIPE_SECRET"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_office_payment_for_a_hold_whose_stock_was_resold_is_refused_and_recorded() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(2).await;
+            let late = Tickets::hold(&ga, 2).await.unwrap();
+            run_out(late.id).await;
+            Tickets::sweep().await.unwrap();
+            let _resold = Tickets::hold(&ga, 2).await.unwrap();
+
+            let id = late.id;
+            assert!(matches!(
+                refused(late.pay(Payment::offline("cash")).await),
+                Error::SoldOut { requested: 2, .. }
+            ));
+            let order = Order::first_where(Order::hold_id.eq(id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (order.status, order.refund_reason.as_deref()),
+                (OrderStatus::Refunded, Some("payment_after_expiry"))
+            );
+            assert!(
+                cluster.gateway.refunds().is_empty(),
+                "cash goes back at the till"
+            );
+            assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
+        })
+        .await;
+}

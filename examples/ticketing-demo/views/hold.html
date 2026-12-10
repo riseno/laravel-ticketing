@@ -1,0 +1,14 @@
+{% extends "demo::layout" %}
+{% block content %}
+<h1>{{ hold.quantity }} × {{ ticket_type.name }}</h1>
+<p>{{ subtotal }}, held until {{ hold.expires_at|date("%H:%M:%S UTC") }}. After that they go back on sale.</p>
+<form method="post" action="/holds/{{ hold.id }}/checkout">
+    {{ csrf_field() }}
+    <label>Promo code <input name="promo" placeholder="EARLY"></label>
+    <button>Pay</button>
+</form>
+<form method="post" action="/holds/{{ hold.id }}/release">
+    {{ csrf_field() }}
+    <button>Release them</button>
+</form>
+{% endblock %}

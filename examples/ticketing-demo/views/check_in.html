@@ -1,0 +1,11 @@
+{% extends "demo::layout" %}
+{% block content %}
+<h1>Check-in</h1>
+<p>Paste a ticket's QR payload, as a scanner would read it.</p>
+<form method="post" action="/check-in">
+    {{ csrf_field() }}
+    <p><label>Payload <input name="payload" size="60" required></label></p>
+    <p><label>Gate <input name="gate" value="A" required></label></p>
+    <button>Scan</button>
+</form>
+{% endblock %}

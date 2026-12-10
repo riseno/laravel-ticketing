@@ -1,0 +1,834 @@
+//! Races between servers: several `Application`s in one process, each with its own pool, clock
+//! and batcher, sharing one database and nothing else.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Cluster, cluster, cluster_with, concert, fresh, outbox, run_out, user};
+use laravel::db::{self, col, values};
+use laravel::event::Event as Dispatched;
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
+use laravel_ticketing::prelude::*;
+use laravel_ticketing::{
+    HoldStatus, Inbox, OrderStatus, Outbox, Received, TicketIssued, TicketsHeld, Webhooks,
+    consistent,
+};
+
+/// Every result of `work`, run once for each of `n` buyers, spread over the cluster's servers,
+/// all at once.
+async fn race<T: Send + 'static>(
+    cluster: &Cluster,
+    n: usize,
+    work: impl Fn(usize) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
+) -> Vec<T> {
+    let tasks: Vec<_> = (0..n)
+        .map(|i| {
+            let app = cluster.apps[i % cluster.apps.len()].clone();
+            let job = work(i);
+            tokio::spawn(async move { app.scope(async || job.await).await })
+        })
+        .collect();
+    let mut results = Vec::with_capacity(n);
+    for task in tasks {
+        results.push(task.await.expect("a buyer panicked"));
+    }
+    results
+}
+
+/// Hundreds of buyers on three servers for the last `capacity` tickets.
+async fn rush(batching: [bool; 3]) {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", batching[i].to_string())
+    })
+    .await;
+    let (_concert, ga) = cluster.on(0, async || concert(25).await).await;
+    let ga = Arc::new(ga);
+
+    let results = race(&cluster, 300, |_| {
+        let ga = Arc::clone(&ga);
+        Box::pin(async move { Tickets::hold(&ga, 1).await.map(|hold| hold.id) })
+    })
+    .await;
+
+    let held = results.iter().filter(|result| result.is_ok()).count();
+    let sold_out = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .filter(|error| matches!(Error::from_laravel(error), Some(Error::SoldOut { .. })))
+        .count();
+    let other: Vec<_> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .filter(|error| !matches!(Error::from_laravel(error), Some(Error::SoldOut { .. })))
+        .map(ToString::to_string)
+        .collect();
+    assert!(other.is_empty(), "unexpected failures: {other:?}");
+    assert_eq!((held, sold_out), (25, 275));
+    cluster
+        .on(1, async || {
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+            assert_eq!(fresh(&ga).await.held, 25);
+            assert_eq!(outbox("TicketsHeld").await, 25);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hundreds_of_buyers_on_three_servers_get_exactly_the_last_tickets() {
+    rush([false, false, false]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_rush_with_every_server_batching_its_holds() {
+    rush([true, true, true]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_rush_with_some_servers_batching_and_some_not() {
+    rush([true, false, true]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_buyers_on_two_servers_race_for_a_promo_codes_last_use() {
+    let cluster = cluster(2).await;
+    for round in 0..10 {
+        let (holds, ga) = cluster
+            .on(0, async || {
+                let (concert, ga) = concert(10).await;
+                concert
+                    .promo_codes()
+                    .create()
+                    .code("LAST")
+                    .percent_off(50)
+                    .max_uses(1)
+                    .await
+                    .unwrap();
+                let first = Tickets::hold(&ga, 1).await.unwrap();
+                let second = Tickets::hold(&ga, 1).await.unwrap();
+                (Arc::new(vec![first, second]), ga)
+            })
+            .await;
+        let results = race(&cluster, 2, |i| {
+            let holds = Arc::clone(&holds);
+            Box::pin(async move {
+                holds[i]
+                    .checkout()
+                    .with_promo("LAST")
+                    .await
+                    .map(|checkout| checkout.order.discount)
+            })
+        })
+        .await;
+        let discounted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(discounted, 1, "round {round}: {results:?}");
+        let refusal = results.into_iter().find_map(Result::err).unwrap();
+        assert!(
+            matches!(
+                Error::from_laravel(&refusal),
+                Some(Error::PromoCodeUsedUp { max_uses: 1, .. })
+            ),
+            "{refusal:?}"
+        );
+        cluster
+            .on(1, async || {
+                let code = PromoCode::first_where(PromoCode::event_id.eq(ga.event_id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(code.uses, 1);
+            })
+            .await;
+    }
+}
+
+/// A hold checked out on one server, whose time is up.
+async fn checked_out_and_run_out(cluster: &Cluster, capacity: i64) -> (TicketType, Hold, String) {
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(capacity).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let session = hold.checkout().await.unwrap().session_id;
+            run_out(hold.id).await;
+            (ga, hold, session)
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_landing_as_its_hold_expires_ends_paid_whichever_side_wins() {
+    let cluster = cluster(2).await;
+    for _ in 0..10 {
+        let (ga, hold, session) = checked_out_and_run_out(&cluster, 2).await;
+        let gateway = cluster.gateway.clone();
+        let (swept, paid) = tokio::join!(
+            cluster.on(0, async || Tickets::sweep().await.unwrap()),
+            cluster.on(1, async || gateway.pay(&session).await.unwrap()),
+        );
+        assert_eq!(paid, Received::Handled);
+        assert!(swept.expired_holds <= 1);
+        cluster
+            .on(0, async || {
+                let order = Order::first_where(Order::hold_id.eq(hold.id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    order.status,
+                    OrderStatus::Paid,
+                    "the stock was there, so the payment kept it"
+                );
+                assert_eq!(order.tickets().count().await.unwrap(), 2);
+                assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (2, 0));
+                assert_eq!(
+                    hold.fresh().await.unwrap().unwrap().status,
+                    HoldStatus::Paid
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_racing_its_expiry_and_another_buyer_sells_the_stock_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..10 {
+        let (ga, hold, session) = checked_out_and_run_out(&cluster, 2).await;
+        let gateway = cluster.gateway.clone();
+        let (_swept, paid, other) = tokio::join!(
+            cluster.on(0, async || Tickets::sweep().await.unwrap()),
+            cluster.on(1, async || gateway.pay(&session).await.unwrap()),
+            cluster.on(2, async || {
+                // Another buyer tries until the expired hold's stock is back or sold...
+                for _ in 0..50 {
+                    match Tickets::hold(&ga, 2).await {
+                        Ok(hold) => return Some(hold),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                    }
+                }
+                None
+            }),
+        );
+        assert_eq!(paid, Received::Handled);
+        cluster
+            .on(0, async || {
+                let order = Order::first_where(Order::hold_id.eq(hold.id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let fresh = fresh(&ga).await;
+                match other {
+                    Some(_) => {
+                        assert_eq!(
+                            order.status,
+                            OrderStatus::Refunded,
+                            "the other buyer got the stock first"
+                        );
+                        assert_eq!(order.refund_reason.as_deref(), Some("payment_after_expiry"));
+                        assert_eq!((fresh.sold, fresh.held), (0, 2));
+                    }
+                    None => {
+                        assert_eq!(order.status, OrderStatus::Paid);
+                        assert_eq!((fresh.sold, fresh.held), (2, 0));
+                    }
+                }
+                assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_handled_before_the_sweep_leaves_the_sweeper_nothing() {
+    let cluster = cluster(2).await;
+    let (ga, hold, session) = checked_out_and_run_out(&cluster, 2).await;
+    cluster
+        .on(1, async || cluster.gateway.pay(&session).await.unwrap())
+        .await;
+    let swept = cluster
+        .on(0, async || Tickets::sweep().await.unwrap())
+        .await;
+    assert_eq!(swept.expired_holds, 0);
+    cluster
+        .on(0, async || {
+            assert_eq!(
+                hold.fresh().await.unwrap().unwrap().status,
+                HoldStatus::Paid
+            );
+            assert_eq!(fresh(&ga).await.sold, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_webhook_delivered_to_three_servers_at_once_is_handled_once() {
+    let cluster = cluster(3).await;
+    let (ga, hold) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            (ga, hold)
+        })
+        .await;
+    let session = cluster
+        .on(0, async || hold.checkout().await.unwrap().session_id)
+        .await;
+    let webhook = cluster.gateway.paid(&session);
+    let results = race(&cluster, 3, |_| {
+        let webhook = webhook.clone();
+        Box::pin(async move { Webhooks::receive(webhook).await.unwrap() })
+    })
+    .await;
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| **result == Received::Handled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| **result == Received::Duplicate)
+            .count(),
+        2
+    );
+    cluster
+        .on(2, async || {
+            assert_eq!(fresh(&ga).await.sold, 2);
+            assert_eq!(outbox("OrderPaid").await, 1);
+            assert_eq!(outbox("TicketIssued").await, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_session_and_its_payment_arriving_together_end_paid() {
+    let cluster = cluster(2).await;
+    for _ in 0..10 {
+        let (ga, hold) = cluster
+            .on(0, async || {
+                let (_concert, ga) = concert(10).await;
+                (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+            })
+            .await;
+        let session = cluster
+            .on(0, async || hold.checkout().await.unwrap().session_id)
+            .await;
+        let (paid, expired) = (
+            cluster.gateway.paid(&session),
+            cluster.gateway.expired_webhook(&session),
+        );
+        let (first, second) = tokio::join!(
+            cluster.on(0, async || Webhooks::receive(expired).await.unwrap()),
+            cluster.on(1, async || Webhooks::receive(paid).await.unwrap()),
+        );
+        assert_eq!((first, second), (Received::Handled, Received::Handled));
+        cluster
+            .on(1, async || {
+                let order = Order::first_where(Order::hold_id.eq(hold.id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(order.status, OrderStatus::Paid);
+                assert_eq!(order.tickets().count().await.unwrap(), 2);
+                assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (2, 0));
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_gates_on_two_servers_scanning_one_ticket_admit_it_once() {
+    let cluster = cluster(2).await;
+    for _ in 0..10 {
+        let payload = cluster
+            .on(0, async || {
+                let (_concert, ga) = concert(10).await;
+                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                let order = common::buy(&cluster, &hold).await.order;
+                Arc::new(
+                    order
+                        .tickets()
+                        .first()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .qr_code()
+                        .unwrap(),
+                )
+            })
+            .await;
+        let results = race(&cluster, 2, |i| {
+            let payload = Arc::clone(&payload);
+            let gate = ["North", "South"][i];
+            Box::pin(async move { Tickets::check_in(&payload).at_gate(gate).await })
+        })
+        .await;
+        let admitted: Vec<_> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        assert_eq!(admitted.len(), 1);
+        let refusal = results
+            .iter()
+            .find_map(|result| result.as_ref().err())
+            .unwrap();
+        assert_eq!(
+            Error::from_laravel(refusal),
+            Some(Error::AlreadyCheckedIn {
+                at: admitted[0].checked_in_at.unwrap(),
+                gate: admitted[0].checked_in_gate.clone(),
+            })
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweeper_running_on_every_server_at_once_expires_each_hold_once() {
+    let cluster = cluster(3).await;
+    let ga = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(100).await;
+            for _ in 0..60 {
+                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                run_out(hold.id).await;
+            }
+            ga
+        })
+        .await;
+    let sweeps = race(&cluster, 6, |_| {
+        Box::pin(async { Tickets::sweep().await.unwrap() })
+    })
+    .await;
+    assert_eq!(
+        sweeps.iter().map(|sweep| sweep.expired_holds).sum::<u64>(),
+        60
+    );
+    cluster
+        .on(1, async || {
+            assert_eq!(fresh(&ga).await.held, 0);
+            assert_eq!(outbox("HoldExpired").await, 60);
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_dropped_mid_checkout_leaves_another_to_finish_it() {
+    let mut cluster = cluster(2).await;
+    let (ga, hold) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+        })
+        .await;
+
+    // Server 0 commits the order, then the gateway call fails as the server goes down...
+    cluster.gateway.fail(true);
+    cluster
+        .on(0, async || assert!(hold.checkout().await.is_err()))
+        .await;
+    cluster.gateway.fail(false);
+    drop(cluster.apps.remove(0));
+
+    // The buyer's retry lands on the other server, which finds the order and opens one session...
+    let checkout = cluster.on(0, async || hold.checkout().await.unwrap()).await;
+    let again = cluster.on(0, async || hold.checkout().await.unwrap()).await;
+    assert_eq!(
+        (checkout.order.id, &checkout.session_id),
+        (again.order.id, &again.session_id)
+    );
+    assert_eq!(cluster.gateway.sessions().len(), 1);
+    cluster
+        .on(0, async || {
+            cluster.gateway.pay(&checkout.session_id).await.unwrap()
+        })
+        .await;
+    cluster
+        .on(0, async || {
+            assert_eq!(checkout.order.tickets().count().await.unwrap(), 2);
+            assert_eq!(fresh(&ga).await.sold, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_opened_by_a_server_that_died_before_saving_it_is_still_paid() {
+    let cluster = cluster(2).await;
+    let (ga, hold) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+        })
+        .await;
+    let checkout = cluster.on(0, async || hold.checkout().await.unwrap()).await;
+    // As if the session's id never reached the database...
+    cluster
+        .on(1, async || {
+            db::table("ticketing_orders")
+                .filter(col("id").eq(checkout.order.id))
+                .update(
+                    values! { gateway_session_id: None::<String>, checkout_url: None::<String> },
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+    // Stripe's webhook names the order in `client_reference_id`, so any server finds it...
+    assert_eq!(
+        cluster
+            .on(1, async || cluster
+                .gateway
+                .pay(&checkout.session_id)
+                .await
+                .unwrap())
+            .await,
+        Received::Handled
+    );
+    cluster
+        .on(1, async || {
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(
+                order.gateway_session_id.as_deref(),
+                Some(checkout.session_id.as_str())
+            );
+            assert_eq!(fresh(&ga).await.sold, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_whose_clocks_disagree_expire_holds_by_the_databases_clock() {
+    let cluster = cluster(3).await;
+    cluster.apps[1].travel(3.hours());
+    cluster.apps[2].travel(-(3.hours()));
+    let (ga, ahead_hold) = cluster
+        .on(1, async || {
+            let (_concert, ga) = concert(10).await;
+            (
+                ga.clone(),
+                Tickets::hold(&ga, 1)
+                    .expires_in(10.minutes())
+                    .await
+                    .unwrap(),
+            )
+        })
+        .await;
+    let behind_hold = cluster
+        .on(2, async || {
+            Tickets::hold(&ga, 1)
+                .expires_in(10.minutes())
+                .await
+                .unwrap()
+        })
+        .await;
+    let gap = (ahead_hold.expires_at.as_second() - behind_hold.expires_at.as_second()).abs();
+    assert!(gap < 60, "both ends were set by the database, {gap}s apart");
+
+    assert_eq!(
+        cluster
+            .on(1, async || Tickets::sweep().await.unwrap())
+            .await
+            .expired_holds,
+        0
+    );
+    assert_eq!(
+        cluster
+            .on(2, async || Tickets::sweep().await.unwrap())
+            .await
+            .expired_holds,
+        0
+    );
+
+    let quick = cluster
+        .on(2, async || {
+            Tickets::hold(&ga, 1).expires_in(1.second()).await.unwrap()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        cluster
+            .on(2, async || Tickets::sweep().await.unwrap())
+            .await
+            .expired_holds,
+        1
+    );
+    cluster
+        .on(0, async || {
+            assert_eq!(
+                quick.fresh().await.unwrap().unwrap().status,
+                HoldStatus::Expired
+            );
+            assert_eq!(fresh(&ga).await.held, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_outlive_a_crash_between_commit_and_publish_and_reach_consumers_once() {
+    // Each server's listener records the deliveries it saw and the work it did...
+    let deliveries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let work = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let crash = Arc::new(Mutex::new(true));
+    let cluster = cluster_with(3, |builder, i| {
+        let (deliveries, work, crash) = (
+            Arc::clone(&deliveries),
+            Arc::clone(&work),
+            Arc::clone(&crash),
+        );
+        builder.with_events(move |events, _| {
+            events.listen(move |issued: Dispatched<TicketIssued>| {
+                let (deliveries, work, crash) = (
+                    Arc::clone(&deliveries),
+                    Arc::clone(&work),
+                    Arc::clone(&crash),
+                );
+                async move {
+                    deliveries.lock().unwrap().push(issued.id.clone());
+                    Inbox::once("email-ticket", &issued.id, async || {
+                        work.lock().unwrap().push(issued.ticket_id);
+                        Ok(())
+                    })
+                    .await?;
+                    // Server 0 goes down after its consumer's work, before the row is marked...
+                    if i == 0 && *crash.lock().unwrap() {
+                        return Err(laravel::Error::msg("the server went down"));
+                    }
+                    Ok(())
+                }
+            });
+        })
+    })
+    .await;
+
+    let (ga, hold) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            (ga.clone(), Tickets::hold(&ga, 3).await.unwrap())
+        })
+        .await;
+    cluster
+        .on(0, async || common::buy(&cluster, &hold).await)
+        .await;
+    assert_eq!(
+        cluster
+            .on(0, async || Outbox::pending().await.unwrap())
+            .await,
+        5
+    );
+
+    // Server 0 delivers and goes down; its leases run out...
+    assert_eq!(
+        cluster
+            .on(0, async || Outbox::publish().await.unwrap())
+            .await,
+        2
+    );
+    *crash.lock().unwrap() = false;
+    cluster
+        .on(1, async || {
+            db::table("ticketing_outbox")
+                .update(values! { locked_until: None::<Timestamp> })
+                .await
+                .unwrap();
+        })
+        .await;
+    // Every server publishes at once, and the rest go out once...
+    let published = race(&cluster, 3, |_| {
+        Box::pin(async { Outbox::publish().await.unwrap() })
+    })
+    .await;
+    assert_eq!(published.iter().sum::<usize>(), 3);
+    assert_eq!(
+        cluster
+            .on(2, async || Outbox::pending().await.unwrap())
+            .await,
+        0
+    );
+
+    let deliveries = deliveries.lock().unwrap().clone();
+    assert_eq!(
+        deliveries.len(),
+        6,
+        "each of 3 tickets delivered twice: before and after the crash"
+    );
+    let mut work = work.lock().unwrap().clone();
+    work.sort_unstable();
+    work.dedup();
+    assert_eq!(work.len(), 3, "the consumer did each ticket's work once");
+    assert_eq!(cluster.on(1, async || fresh(&ga).await.sold).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_outbox_publishes_each_event_once_with_every_server_publishing() {
+    let dispatched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cluster = cluster_with(3, |builder, _| {
+        let dispatched = Arc::clone(&dispatched);
+        builder.with_events(move |events, _| {
+            events.listen(move |held: Dispatched<TicketsHeld>| {
+                let dispatched = Arc::clone(&dispatched);
+                async move { dispatched.lock().unwrap().push(held.id.clone()) }
+            });
+        })
+    })
+    .await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(100).await;
+            for _ in 0..40 {
+                let _hold = Tickets::hold(&ga, 1).await.unwrap();
+            }
+        })
+        .await;
+    let published = race(&cluster, 6, |_| {
+        Box::pin(async { Outbox::publish().await.unwrap() })
+    })
+    .await;
+    assert_eq!(published.iter().sum::<usize>(), 40);
+    let mut ids = dispatched.lock().unwrap().clone();
+    assert_eq!(ids.len(), 40);
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 40);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_waitlist_is_offered_once_when_servers_release_stock_at_once() {
+    let cluster = cluster(3).await;
+    let (ga, holds, waiting) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(5).await;
+            let mut holds = Vec::new();
+            for _ in 0..5 {
+                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                run_out(hold.id).await;
+                holds.push(hold);
+            }
+            let mut waiting = Vec::new();
+            for i in 0..8 {
+                let person = user(&format!("Waiting{i}")).await;
+                waiting.push(ga.waitlist().join(&person).await.unwrap());
+            }
+            (ga, holds, waiting)
+        })
+        .await;
+    assert_eq!(holds.len(), 5);
+    race(&cluster, 3, |_| {
+        Box::pin(async { Tickets::sweep().await.unwrap() })
+    })
+    .await;
+    cluster
+        .on(1, async || {
+            let mut statuses = Vec::new();
+            for entry in &waiting {
+                statuses.push(entry.fresh().await.unwrap().unwrap().status);
+            }
+            use laravel_ticketing::WaitlistStatus::{Offered, Waiting};
+            assert_eq!(
+                statuses,
+                [
+                    Offered, Offered, Offered, Offered, Offered, Waiting, Waiting, Waiting
+                ]
+            );
+            assert_eq!(fresh(&ga).await.held, 5);
+            assert_eq!(outbox("WaitlistOffered").await, 5);
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_refused_on_one_server_takes_nothing_from_another() {
+    let cluster = cluster(2).await;
+    let taylor = cluster.on(0, async || user("Taylor").await).await;
+    let ga = cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            concert
+                .ticket_types()
+                .create()
+                .name("GA")
+                .capacity(100)
+                .price(Money::usd(4900))
+                .max_per_user(2)
+                .await
+                .unwrap()
+        })
+        .await;
+    let (ga, taylor) = (Arc::new(ga), Arc::new(taylor));
+    let results = race(&cluster, 10, |_| {
+        let (ga, taylor) = (Arc::clone(&ga), Arc::clone(&taylor));
+        Box::pin(async move {
+            Tickets::hold(&ga, 1)
+                .for_user(&*taylor)
+                .await
+                .map(|hold| hold.id)
+        })
+    })
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 2);
+    let refusal = results.into_iter().find_map(Result::err).unwrap();
+    assert!(matches!(
+        Error::from_laravel(&refusal),
+        Some(Error::UserLimitExceeded { max: 2, .. })
+    ));
+    cluster
+        .on(1, async || assert_eq!(fresh(&ga).await.held, 2))
+        .await;
+}
+
+/// The load test: run with `cargo test --release --test distributed load -- --ignored --nocapture`,
+/// against PostgreSQL through `TEST_DATABASE_URL`. It prints holds per second with batching off
+/// and on, and fails on any oversell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a load test: run it with --ignored"]
+async fn load() {
+    let tickets: i64 = std::env::var("LOAD_TICKETS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(2000);
+    let buyers: usize = std::env::var("LOAD_BUYERS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(10_000);
+    for batching in [false, true] {
+        let cluster = cluster_with(3, |builder, _| {
+            builder
+                .with_env("TICKETING_BATCH_HOLDS", batching.to_string())
+                .with_env("DB_MAX_CONNECTIONS", "20")
+        })
+        .await;
+        let (_concert, ga) = cluster.on(0, async || concert(tickets).await).await;
+        let ga = Arc::new(ga);
+        let started = Instant::now();
+        let reports = race(&cluster, 3, |_| {
+            let ga = Arc::clone(&ga);
+            Box::pin(async move { laravel_ticketing::bench(&ga, buyers / 3, 64).await.unwrap() })
+        })
+        .await;
+        let seconds = started.elapsed().as_secs_f64();
+        let held: i64 = reports.iter().map(|report| report.held).sum();
+        let failed: usize = reports.iter().map(|report| report.failed).sum();
+        let attempts: usize = reports.iter().map(|report| report.attempts).sum();
+        println!(
+            "load: 3 servers, batching {}: {attempts} holds tried for {tickets} tickets in {seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+            if batching { "on" } else { "off" },
+            attempts as f64 / seconds
+        );
+        assert_eq!(
+            held,
+            tickets.min(attempts as i64),
+            "every ticket was held, and no more"
+        );
+        assert_eq!(failed, 0);
+        cluster
+            .on(0, async || {
+                assert_eq!(consistent(&ga).await.unwrap(), Ok(()))
+            })
+            .await;
+    }
+}
