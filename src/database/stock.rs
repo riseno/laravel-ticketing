@@ -6,7 +6,7 @@ use laravel::db::{self, col, values};
 
 use crate::TicketType;
 
-const TYPES: &str = "ticketing_ticket_types";
+pub(crate) const TYPES: &str = "ticketing_ticket_types";
 const POOLS: &str = "ticketing_pools";
 const PURCHASES: &str = "ticketing_purchases";
 const EVENT_PURCHASES: &str = "ticketing_event_purchases";
@@ -16,6 +16,9 @@ const EVENT_PURCHASES: &str = "ticketing_event_purchases";
 pub(crate) struct Stock {
     pub ticket_type: i64,
     pub pool: Option<i64>,
+    /// Whether the ticket type has seats, which taking stock checks: a hold made with the ticket
+    /// type as it was before it had seats takes none.
+    pub seated: bool,
 }
 
 impl Stock {
@@ -24,6 +27,7 @@ impl Stock {
         Self {
             ticket_type: ticket_type.id,
             pool: ticket_type.pool_id,
+            seated: ticket_type.seated,
         }
     }
 
@@ -45,6 +49,7 @@ impl Stock {
             let taken = db::table(table)
                 .filter(col("id").eq(id))
                 .filter(available.clone())
+                .filter((table == TYPES).then(|| col("seated").eq(self.seated)))
                 .increment(column, quantity)
                 .await?;
             if taken == 0 {

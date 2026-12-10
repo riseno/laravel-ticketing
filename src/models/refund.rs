@@ -103,7 +103,8 @@ impl RefundRequest {
     }
 
     /// Refund only these tickets of the order, each at its share of the order's total: the total
-    /// split by ticket, so the shares of every ticket add up to the total, discount included.
+    /// split by ticket, as each was priced, so the shares of every ticket add up to the total,
+    /// discount included.
     ///
     /// ```no_run
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
@@ -185,11 +186,14 @@ impl RefundRequest {
             Some(amount) => amount.amount,
             None if everything => refundable.amount,
             // A money-only refund may have taken some of the tickets' shares already...
-            None => tickets
-                .iter()
-                .map(|ticket| share(order.total.amount, order.quantity, ticket.number))
-                .sum::<i64>()
-                .min(refundable.amount),
+            None => {
+                let prices = weights(&order).await?;
+                tickets
+                    .iter()
+                    .map(|ticket| share(order.total.amount, &prices, ticket.number))
+                    .sum::<i64>()
+                    .min(refundable.amount)
+            }
         };
         let refund = create(
             &order,
@@ -371,12 +375,36 @@ impl Ticket {
     }
 }
 
-/// What ticket `number` of an order of `quantity` for `total` paid: the total split by ticket
-/// number, so the shares of every ticket add up to the total, with no cent lost to rounding.
-fn share(total: i64, quantity: i64, number: i64) -> i64 {
-    let (total, quantity) = (i128::from(total), i128::from(quantity.max(1)));
-    let upto = |n: i64| total * i128::from(n) / quantity;
-    i64::try_from(upto(number) - upto(number - 1)).unwrap_or(0)
+/// What each ticket of the order weighs in its refund share, by number: its price, or one each
+/// when its tickets don't all say, such as before they're issued or when they cost nothing.
+async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
+    let prices: Vec<i64> = order
+        .tickets()
+        .order_by(Ticket::number)
+        .pluck(Ticket::price.amount)
+        .await?;
+    let counted = usize::try_from(order.quantity).is_ok_and(|quantity| prices.len() == quantity);
+    Ok(if counted && prices.iter().sum::<i64>() > 0 {
+        prices
+    } else {
+        vec![1; usize::try_from(order.quantity).unwrap_or(0)]
+    })
+}
+
+/// What ticket `number` paid of `total`, when each ticket weighs its `weights`, by number: the
+/// total split by weight, so the shares of every ticket add up to the total, with no cent lost to
+/// rounding.
+fn share(total: i64, weights: &[i64], number: i64) -> i64 {
+    let upto = |n: i64| -> i128 {
+        weights
+            .iter()
+            .take(usize::try_from(n).unwrap_or(0))
+            .map(|&weight| i128::from(weight))
+            .sum()
+    };
+    let all = upto(i64::MAX).max(1);
+    let split = |n: i64| i128::from(total) * upto(n) / all;
+    i64::try_from(split(number) - split(number - 1)).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -385,14 +413,20 @@ mod tests {
 
     #[test]
     fn shares_add_up_to_the_total() {
-        let shares = |total, quantity| {
-            (1..=quantity)
-                .map(|n| share(total, quantity, n))
+        let shares = |total, weights: &[i64]| {
+            (1..=weights.len() as i64)
+                .map(|n| share(total, weights, n))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(shares(10_000, 3), [3333, 3333, 3334]);
-        assert_eq!(shares(9_999, 7).iter().sum::<i64>(), 9_999);
-        assert_eq!(shares(1, 2), [0, 1]);
-        assert_eq!(shares(0, 2), [0, 0]);
+        assert_eq!(shares(10_000, &[1, 1, 1]), [3333, 3333, 3334]);
+        assert_eq!(shares(9_999, &[1; 7]).iter().sum::<i64>(), 9_999);
+        assert_eq!(shares(1, &[1, 1]), [0, 1]);
+        assert_eq!(shares(0, &[1, 1]), [0, 0]);
+        // Seats at $79 and $49, 20% off: each gives back its own price, less the discount...
+        assert_eq!(shares(10_240, &[7900, 4900]), [6320, 3920]);
+        assert_eq!(
+            shares(9_999, &[7900, 4900, 4900]).iter().sum::<i64>(),
+            9_999
+        );
     }
 }

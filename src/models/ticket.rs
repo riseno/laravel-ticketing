@@ -9,9 +9,9 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::database::clock;
+use crate::database::{clock, seats};
 use crate::events::{TicketCheckedIn, TicketIssued, TicketTransferred, outbox};
-use crate::{Error, Event, HasTickets, Order, TicketType, TicketingConfig};
+use crate::{Error, Event, HasTickets, Money, Order, TicketType, TicketingConfig};
 
 pub(crate) const TICKETS: &str = "ticketing_tickets";
 
@@ -30,7 +30,8 @@ pub enum TicketStatus {
     Cancelled,
 }
 
-/// A seat in the room: issued for a paid order, with a code that a signed QR payload carries.
+/// A place at the event, issued for a paid order, with a code that a signed QR payload carries,
+/// and its seat when its ticket type has seats.
 ///
 /// ```no_run
 /// use laravel_ticketing::HasTickets;
@@ -51,6 +52,13 @@ pub struct Ticket {
     pub user_id: Option<i64>,
     /// Its place in the order, from 1.
     pub number: i64,
+    /// Its [`Seat`](crate::Seat), for a ticket type with seats.
+    pub seat_id: Option<i64>,
+    /// Its seat as the ticket prints it, which a check-in shows: `Stalls, row A, seat 12`.
+    pub seat_label: Option<String>,
+    /// What it cost before the order's discount, which weighs its share of the order in a refund.
+    #[embed]
+    pub price: Money,
     /// The secret the QR payload carries. A transfer replaces it.
     #[serde(skip)]
     pub code: String,
@@ -300,10 +308,16 @@ impl<'a> IntoFuture for CheckIn<'a> {
 }
 
 /// Issue `order`'s tickets in the caller's transaction, once: each has its place in the order,
-/// which is unique, so issuing again adds none. Records [`TicketIssued`] for each new one.
+/// which is unique, so issuing again adds none, and its seat, in seat order. Records
+/// [`TicketIssued`] for each new one.
 pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
+    let seats = seats::sold(order.hold_id).await?;
+    let each = order.subtotal.amount / order.quantity.max(1);
     let mut issued = Vec::new();
     for number in 1..=order.quantity {
+        let seat = usize::try_from(number - 1)
+            .ok()
+            .and_then(|index| seats.get(index));
         let now = clock::now()?;
         let added = db::table(TICKETS)
             .insert_or_ignore(values! {
@@ -312,6 +326,10 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
                 ticket_type_id: order.ticket_type_id,
                 user_id: order.user_id,
                 number: number,
+                seat_id: seat.map(|seat| seat.seat_id),
+                seat_label: seat.map(|seat| seat.label.as_str()),
+                price_amount: seat.and_then(|seat| seat.held_price).unwrap_or(each),
+                price_currency: &order.subtotal.currency,
                 code: laravel::str::random(32),
                 status: TicketStatus::Valid,
                 created_at: now.clone(),

@@ -3,10 +3,13 @@ use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
 
 use crate::database::clock;
-use crate::{Event, Money, Pool, PriceTier, Waitlist};
+use crate::{Event, EventSeat, Money, Pool, PriceTier, Waitlist};
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
-/// time slot, a shared [`Pool`], [`PriceTier`]s, and limits per order and per user.
+/// time slot, a shared [`Pool`], [`PriceTier`]s, limits per order and per user, and seats.
+///
+/// A ticket type with seats sells one ticket per seat, which [`add_seats`](Self::add_seats) puts
+/// on sale: a hold of it takes the seats it chose, or the best side by side.
 ///
 /// `sold` and `held` are counters the database keeps: a hold adds to `held` only while
 /// `capacity - sold - held` covers it, so no number of servers can sell more than `capacity`.
@@ -47,6 +50,8 @@ pub struct TicketType {
     /// The price when no [`PriceTier`] is on.
     #[embed]
     pub price: Money,
+    /// How many it sells: for a ticket type with seats, its number of seats, which adding seats
+    /// sets.
     pub capacity: i64,
     /// Paid for, kept up to date by the database.
     #[default]
@@ -61,6 +66,9 @@ pub struct TicketType {
     /// When a timed slot starts, for a ticket type that is one.
     pub slot_starts_at: Option<Timestamp>,
     pub slot_ends_at: Option<Timestamp>,
+    /// Whether it sells seats, which adding seats makes it.
+    #[default]
+    pub seated: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
@@ -70,6 +78,9 @@ pub struct TicketType {
     pub pool: BelongsTo<Option<Pool>>,
     #[has_many]
     pub price_tiers: HasMany<PriceTier>,
+    /// Its seats on sale, for a ticket type with seats.
+    #[has_many]
+    pub seats: HasMany<EventSeat>,
 }
 
 impl TicketType {

@@ -2,8 +2,8 @@ use laravel::db::{self, col, values};
 
 use super::{LEASE, OFFLINE, Payment, backoff, gateway};
 use crate::Money;
-use crate::database::clock;
 use crate::database::stock::{self, Stock};
+use crate::database::{clock, seats};
 use crate::events::{OrderPaid, outbox};
 use crate::models::{
     HoldRecord, HoldStatus, Order, OrderStatus, PromoCode, Refund, RefundStatus, TicketStatus,
@@ -43,11 +43,20 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
     let late = match hold.status {
         HoldStatus::Active => {
             stock.convert(hold.quantity).await?;
+            if ticket_type.seated {
+                seats::sell(hold.id).await?;
+            }
             false
         }
         HoldStatus::Paid => return Ok(Settled::Already(order)),
         HoldStatus::Expired | HoldStatus::Released => {
-            if !stock.sell(hold.quantity).await? {
+            let mut resold = stock.sell(hold.quantity).await?;
+            // The seats it paid for, unless someone has held them since...
+            if resold && ticket_type.seated && !seats::resell(hold.id, hold.quantity).await? {
+                stock.restock(hold.quantity).await?;
+                resold = false;
+            }
+            if !resold {
                 db::table(order::ORDERS)
                     .filter(col("id").eq(order.id) & col("status").eq(from))
                     .update(values! {

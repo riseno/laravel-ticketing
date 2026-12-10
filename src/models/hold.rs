@@ -9,12 +9,13 @@ use laravel::time::{ExactDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::database::clock;
-use crate::database::stock::{self, OverLimit, Stock};
+use crate::database::seats::{self, EVENT_SEATS, Place, Seating};
+use crate::database::stock::{self, OverLimit, Stock, TYPES};
 use crate::events::{HoldExpired, HoldReleased, TicketsHeld, outbox};
 use crate::services::batcher;
 use crate::{
-    Checkout, Error, Event, HasTickets, Money, Order, OrderStatus, Payment, PromoCode, TicketType,
-    TicketingConfig, Waitlist, WaitlistEntry, WaitlistStatus, payments,
+    Checkout, Error, Event, HasTickets, Money, Order, OrderStatus, Payment, PromoCode, Seat,
+    SeatStatus, TicketType, TicketingConfig, Waitlist, WaitlistEntry, WaitlistStatus, payments,
 };
 
 pub(crate) const HOLDS: &str = "ticketing_holds";
@@ -49,9 +50,13 @@ pub struct HoldRecord {
     pub ticket_type_id: i64,
     pub user_id: Option<i64>,
     pub quantity: i64,
-    /// The price of one ticket when the hold was made, which checkout charges.
+    /// The ticket type's price when the hold was made.
     #[embed]
     pub unit_price: Money,
+    /// What its tickets cost together, before any promo code, which checkout charges: the unit
+    /// price for each, or for a seat with a price of its own, that price.
+    #[embed]
+    pub subtotal: Money,
     pub status: HoldStatus,
     /// When the hold runs out, by the database's clock.
     pub expires_at: Timestamp,
@@ -65,16 +70,32 @@ pub struct HoldRecord {
 }
 
 impl HoldRecord {
-    /// What the hold's tickets cost together, before any promo code.
+    /// The seats the hold has, in seat order, none for a ticket type without seats or a hold
+    /// that ended.
     ///
     /// ```no_run
-    /// # fn example(hold: laravel_ticketing::Hold) {
-    /// println!("{}", hold.subtotal());
-    /// # }
+    /// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
+    /// for seat in hold.seats().await? {
+    ///     println!("{}", seat.label);
+    /// }
+    /// # Ok(()) }
     /// ```
-    #[must_use]
-    pub fn subtotal(&self) -> Money {
-        self.unit_price.times(self.quantity)
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database can't be read.
+    pub async fn seats(&self) -> laravel::Result<Vec<Seat>> {
+        let held = db::table(EVENT_SEATS)
+            .select(["seat_id"])
+            .filter(col("hold_id").eq(self.id))
+            .filter(col("status").is_in([SeatStatus::Held, SeatStatus::Sold]));
+        Seat::query()
+            .filter(Seat::id.is_in(held))
+            .order_by(Seat::section_id)
+            .order_by(Seat::row_index)
+            .order_by(Seat::position)
+            .get()
+            .await
     }
 }
 
@@ -278,6 +299,8 @@ impl Hold<Paid> {
 pub struct HoldRequest<'a> {
     ticket_type: &'a TicketType,
     quantity: i64,
+    seats: Option<Vec<i64>>,
+    accessible: bool,
     user: Option<i64>,
     expires_in: Option<ExactDuration>,
 }
@@ -287,9 +310,38 @@ impl<'a> HoldRequest<'a> {
         Self {
             ticket_type,
             quantity,
+            seats: None,
+            accessible: false,
             user: None,
             expires_in: None,
         }
+    }
+
+    pub(crate) fn of_seats(
+        ticket_type: &'a TicketType,
+        seats: impl IntoIterator<Item = i64>,
+    ) -> Self {
+        let mut seats: Vec<i64> = seats.into_iter().collect();
+        seats.sort_unstable();
+        seats.dedup();
+        Self {
+            quantity: i64::try_from(seats.len()).unwrap_or(i64::MAX),
+            seats: Some(seats),
+            ..Self::new(ticket_type, 0)
+        }
+    }
+
+    /// Hold for someone who needs an accessible seat: picking the best seats gives a block with
+    /// one, and chosen seats may include accessible seats, and companion seats beside them.
+    ///
+    /// ```no_run
+    /// # async fn example(reserved: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// let hold = laravel_ticketing::Tickets::hold(&reserved, 2).accessible().await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn accessible(mut self) -> Self {
+        self.accessible = true;
+        self
     }
 
     /// Hold for this user, counting against the ticket type's and the event's limits per user,
@@ -329,6 +381,8 @@ impl<'a> HoldRequest<'a> {
         let spec = Spec {
             ticket_type: ticket_type.clone(),
             quantity: self.quantity,
+            seats: self.seats,
+            accessible: self.accessible,
             user: self.user,
             seconds: i64::try_from(lasts.as_secs()).unwrap_or(i64::MAX),
             waitlist_entry: None,
@@ -370,6 +424,10 @@ pub(crate) fn check_quantity(ticket_type: &TicketType, quantity: i64) -> Result<
 pub(crate) struct Spec {
     pub ticket_type: TicketType,
     pub quantity: i64,
+    /// The seats it chose, or `None` for the best side by side, of a ticket type with seats.
+    pub seats: Option<Vec<i64>>,
+    /// Whether it's for someone who needs an accessible seat.
+    pub accessible: bool,
     pub user: Option<i64>,
     pub seconds: i64,
     pub waitlist_entry: Option<i64>,
@@ -390,9 +448,11 @@ pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
 /// SQLite the transaction's first statement takes the write lock. When there isn't that much, a
 /// hold alone is refused, and for several the rows are locked and read, and what's left is shared
 /// out first come, first served: each hold that fits gets its tickets, and one that doesn't is
-/// [`Error::SoldOut`] without stopping a smaller one behind it. Each hold is counted against its
-/// user's limits on its own, and one refused takes no stock. The holds and their [`TicketsHeld`]
-/// events are then one insert each. A whole batch fails only with [`Error::NotOnSale`], or a
+/// [`Error::SoldOut`] without stopping a smaller one behind it. A ticket type with seats then
+/// reads its seats, under its row lock, and each hold gets the seats it chose, or the best side by
+/// side, or a refusal. Each hold is counted against its user's limits on its own, and one refused
+/// takes no stock and no seat. The holds and their [`TicketsHeld`] events are then one insert
+/// each, and their seats one update. A whole batch fails only with [`Error::NotOnSale`], or a
 /// database error, which rolls the transaction back.
 pub(crate) async fn reserve_all(
     specs: &[Spec],
@@ -400,7 +460,8 @@ pub(crate) async fn reserve_all(
     let Some(first) = specs.first() else {
         return Ok(Vec::new());
     };
-    let stock = Stock::of(&first.ticket_type);
+    let ticket_type = &first.ticket_type;
+    let stock = Stock::of(ticket_type);
     // Saturating, so holds asking for absurd numbers are refused one by one below...
     let total = specs
         .iter()
@@ -411,13 +472,33 @@ pub(crate) async fn reserve_all(
     } else if let [spec] = specs {
         // A hold alone that doesn't fit has nothing to share, so it needs no lock, and what's
         // left is only for its refusal...
-        (0, stock.available(false).await?.min(spec.quantity - 1))
+        let left = stock.available(false).await?;
+        if left >= spec.quantity {
+            seated_since(ticket_type).await?;
+        }
+        (0, left.min(spec.quantity - 1))
     } else {
-        (0, stock.available(true).await?)
+        let left = stock.available(true).await?;
+        if left >= total {
+            seated_since(ticket_type).await?;
+        }
+        (0, left)
+    };
+    // Seats only for holds that may get stock, so a sold-out rush reads none...
+    let mut seating = if stock.seated && specs.iter().any(|spec| spec.quantity <= left) {
+        Some(Seating::read(ticket_type, specs).await?)
+    } else {
+        None
     };
     let mut outcomes = Vec::with_capacity(specs.len());
     for spec in specs {
-        let ticket_type = &spec.ticket_type;
+        if let (false, Some(seats)) = (stock.seated, &spec.seats) {
+            outcomes.push(Err(Error::SeatNotForSale {
+                ticket_type: ticket_type.name.clone(),
+                seat: seats.first().copied().unwrap_or(0),
+            }));
+            continue;
+        }
         if spec.quantity > left {
             outcomes.push(Err(Error::SoldOut {
                 ticket_type: ticket_type.name.clone(),
@@ -426,21 +507,34 @@ pub(crate) async fn reserve_all(
             }));
             continue;
         }
+        let places = match &mut seating {
+            Some(seating) => match seating.take(spec).await? {
+                Ok(places) => places,
+                Err(refusal) => {
+                    outcomes.push(Err(refusal));
+                    continue;
+                }
+            },
+            None => Vec::new(),
+        };
         if let Some(user) = spec.user
             && let Err(over) = stock::count_purchase(ticket_type, user, spec.quantity, true).await?
         {
+            if let Some(seating) = &mut seating {
+                seating.put_back(&places);
+            }
             outcomes.push(Err(over_limit(ticket_type, over).await?));
             continue;
         }
         left -= spec.quantity;
-        outcomes.push(Ok(spec));
+        outcomes.push(Ok((spec, places)));
     }
-    let granted: Vec<&Spec> = outcomes
+    let granted: Vec<&(&Spec, Vec<Place>)> = outcomes
         .iter()
-        .filter_map(|outcome| outcome.as_ref().ok().copied())
+        .filter_map(|outcome| outcome.as_ref().ok())
         .collect();
     // Give back what the batch took and doesn't hold, or take what it shared out...
-    let held: i64 = granted.iter().map(|spec| spec.quantity).sum();
+    let held: i64 = granted.iter().map(|(spec, _)| spec.quantity).sum();
     if held < taken {
         stock.release(taken - held).await?;
     } else if held > taken && !stock.hold(held - taken).await? {
@@ -460,10 +554,26 @@ pub(crate) async fn reserve_all(
         .collect())
 }
 
-/// Write the holds that got their stock, priced once for all of them, and their [`TicketsHeld`]
-/// events, and return their rows in the same order.
-async fn write_holds(specs: &[&Spec]) -> laravel::Result<Vec<HoldRecord>> {
-    let Some(first) = specs.first() else {
+/// Refuse holds made with a ticket type loaded before it had seats, whose stock update found it
+/// seated, where what's left would have been enough.
+async fn seated_since(ticket_type: &TicketType) -> laravel::Result<()> {
+    let seated: Option<bool> = db::table(TYPES)
+        .filter(col("id").eq(ticket_type.id))
+        .value("seated")
+        .await?;
+    if !ticket_type.seated && seated == Some(true) {
+        return Err(laravel::Error::msg(format!(
+            "{} was given seats after it was loaded; load it again and hold again",
+            ticket_type.name
+        )));
+    }
+    Ok(())
+}
+
+/// Write the holds that got their stock, priced once for all of them, their seats, and their
+/// [`TicketsHeld`] events, and return their rows in the same order.
+async fn write_holds(granted: &[&(&Spec, Vec<Place>)]) -> laravel::Result<Vec<HoldRecord>> {
+    let Some((first, _)) = granted.first() else {
         return Ok(Vec::new());
     };
     let ticket_type = &first.ticket_type;
@@ -474,9 +584,19 @@ async fn write_holds(specs: &[&Spec]) -> laravel::Result<Vec<HoldRecord>> {
         .into());
     };
     let now = clock::now()?;
-    let rows = specs
+    let rows = granted
         .iter()
-        .map(|spec| {
+        .map(|(spec, places)| {
+            let subtotal = if places.is_empty() {
+                price.times(spec.quantity)
+            } else {
+                price.with_amount(
+                    places
+                        .iter()
+                        .map(|place| place.price.unwrap_or(price.amount))
+                        .sum(),
+                )
+            };
             Ok(values! {
                 event_id: ticket_type.event_id,
                 ticket_type_id: ticket_type.id,
@@ -484,6 +604,8 @@ async fn write_holds(specs: &[&Spec]) -> laravel::Result<Vec<HoldRecord>> {
                 quantity: spec.quantity,
                 unit_price_amount: price.amount,
                 unit_price_currency: &price.currency,
+                subtotal_amount: subtotal.amount,
+                subtotal_currency: &price.currency,
                 status: HoldStatus::Active,
                 expires_at: clock::later(spec.seconds)?,
                 waitlist_entry_id: spec.waitlist_entry,
@@ -498,10 +620,16 @@ async fn write_holds(specs: &[&Spec]) -> laravel::Result<Vec<HoldRecord>> {
     let mut records = HoldRecord::query()
         .filter(HoldRecord::ticket_type_id.eq(ticket_type.id))
         .order_by(HoldRecord::id.desc())
-        .limit(specs.len() as u64)
+        .limit(granted.len() as u64)
         .get()
         .await?;
     records.reverse();
+    let seated: Vec<(i64, &[Place])> = records
+        .iter()
+        .zip(granted)
+        .map(|(record, (_, places))| (record.id, places.as_slice()))
+        .collect();
+    seats::claim(&seated, price.amount).await?;
     let events: Vec<TicketsHeld> = records
         .iter()
         .map(|record| TicketsHeld {
@@ -586,6 +714,9 @@ pub(crate) async fn end_in_transaction(id: i64, to: HoldStatus) -> laravel::Resu
     let hold = HoldRecord::find_or_fail(id).await?;
     let ticket_type = TicketType::find_or_fail(hold.ticket_type_id).await?;
     Stock::of(&ticket_type).release(hold.quantity).await?;
+    if ticket_type.seated {
+        seats::release(hold.id).await?;
+    }
     if let Some(user) = hold.user_id {
         stock::uncount_purchase(&ticket_type, user, hold.quantity).await?;
     }

@@ -4,8 +4,8 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::database::clock;
 use crate::database::stock::{self, Stock};
+use crate::database::{clock, seats};
 use crate::events::{OrderCancelled, outbox};
 use crate::{
     Error, HoldRecord, Money, Refund, RefundRequest, Ticket, TicketStatus, TicketType, Waitlist,
@@ -227,6 +227,10 @@ impl Order {
         if back > 0 {
             let ticket_type = TicketType::find_or_fail(self.ticket_type_id).await?;
             Stock::of(&ticket_type).restock(back).await?;
+            if ticket_type.seated {
+                let voided: Vec<i64> = tickets.iter().filter_map(|ticket| ticket.seat_id).collect();
+                seats::give_back(self.hold_id, &voided, all.then_some(self.id)).await?;
+            }
             if let Some(user) = self.user_id {
                 stock::uncount_purchase(&ticket_type, user, back).await?;
             }
@@ -268,7 +272,7 @@ impl Order {
         if let Some(order) = Self::first_where(Self::hold_id.eq(hold.id)).await? {
             return Ok(order);
         }
-        let subtotal = hold.subtotal();
+        let subtotal = hold.subtotal.clone();
         create(
             hold,
             None,

@@ -206,6 +206,60 @@ pub async fn concert(capacity: i64) -> (Event, TicketType) {
     (concert, ga)
 }
 
+/// A row's name: `A` to `Z`, then `R27` on.
+pub fn row_name(row: usize) -> String {
+    match u8::try_from(row).ok().filter(|row| *row < 26) {
+        Some(row) => char::from(b'A' + row).to_string(),
+        None => format!("R{}", row + 1),
+    }
+}
+
+/// An event at a hall with one section of `rows` rows of `seats` seats each, every seat on sale
+/// as one ticket type at $49.
+pub async fn seated(rows: usize, seats: usize) -> (Event, TicketType, Section) {
+    let hall = Venue::create().name("Town Hall").await.unwrap();
+    let stalls = hall.sections().create().name("Stalls").await.unwrap();
+    for row in 0..rows {
+        stalls.add_row(row_name(row), 1..=seats).await.unwrap();
+    }
+    let concert = Event::create()
+        .name("Rust Fest")
+        .venue(&hall)
+        .await
+        .unwrap();
+    let reserved = concert
+        .ticket_types()
+        .create()
+        .name("Reserved")
+        .capacity(0)
+        .price(Money::usd(4900))
+        .await
+        .unwrap();
+    reserved.add_seats(&stalls).await.unwrap();
+    (concert, fresh(&reserved).await, stalls)
+}
+
+/// The seat of `section` in `row` numbered `number`.
+pub async fn seat(section: &Section, row: &str, number: &str) -> Seat {
+    section
+        .seats()
+        .filter(Seat::row.eq(row) & Seat::number.eq(number))
+        .first()
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no seat {row}{number}"))
+}
+
+/// Each seat's labels a hold has, in order.
+pub async fn labels(hold: &Hold) -> Vec<String> {
+    hold.seats()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|seat| seat.label)
+        .collect()
+}
+
 /// The ticketing error inside a `laravel::Error`.
 pub fn error(error: &laravel::Error) -> Error {
     Error::from_laravel(error).unwrap_or_else(|| panic!("not a ticketing error: {error}"))

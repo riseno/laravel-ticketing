@@ -212,3 +212,94 @@ write is the same conditional SQL, in the same lock order (ticket type, pool, th
 | Stock running out in a batch | the share-out runs under the ticket type's and pool's row locks, read `FOR UPDATE` |
 | A batch's holds read back | holds of a ticket type are only inserted under its row lock, so the batch's are its newest |
 | One user's holds in a batch and on another server | each hold's own conditional count, as without the batcher |
+
+## Pass 2, step 3: reserved seating
+
+Drafted before the code.
+
+```rust
+// A venue is laid out once: sections, and rows of seats in them. Accessible seats (a wheelchair
+// space) and companion seats (beside one) are marked by number.
+let hall = Venue::create().name("Town Hall").await?;
+let stalls = hall.sections().create().name("Stalls").await?;
+stalls.add_row("A", 1..=20).accessible([1, 2]).companion([3]).await?;
+stalls.add_row("B", 1..=20).await?;
+
+// An event sells a venue's seats through ticket types: each seat is one ticket, and a ticket type
+// with seats has as many as it has seats. A seat may have its own price.
+let concert = Event::create().name("Rust Fest").venue(&hall).await?;
+let reserved = concert.ticket_types().create().name("Reserved").capacity(0).price(Money::usd(4900)).await?;
+reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the front row, at its own price
+reserved.add_seats(&stalls).await?;                                     // the rest, at the type's
+
+// The seat map, for the seat picker: sections, rows, seats with their place, price and status.
+let map = concert.seat_map().await?; // `Json(map)` from a handler
+
+// Hold seats the buyer picked, all of them or none, or let the database pick the best.
+let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).await?; // or Err(SeatTaken)
+let hold = Tickets::hold(&reserved, 2).for_user(&user).await?;                // the best 2 side by side
+let hold = Tickets::hold(&reserved, 2).accessible().await?;                   // with an accessible seat
+for seat in hold.seats().await? {
+    println!("{}", seat.label); // "Stalls, row A, seat 12"
+}
+
+// Tickets carry their seat, so the gate shows it.
+let ticket = Tickets::check_in(&scanned).at_gate("A").await?;
+println!("{}", ticket.seat_label.as_deref().unwrap_or("general admission"));
+```
+
+| Concept | Type | Table |
+| --- | --- | --- |
+| A place with seats | `Venue` (model) | `ticketing_venues` |
+| A part of it | `Section` (model), with `add_row(name, numbers)` | `ticketing_sections` |
+| A seat in a row | `Seat` (model): `row`, `number`, `label`, `x`, `y`, `rank`, `accessible`, `companion` | `ticketing_seats` |
+| A seat on sale for an event | `EventSeat` (model): its ticket type, own `price`, `rank` and `status` | `ticketing_event_seats` |
+
+Rows are a seat's `row` and `row_index`, not a table: a row is only ever its seats.
+
+- **One row per event and seat**: `ticketing_event_seats (event_id, seat_id)` is unique, so a seat
+  is sold once per event, by one ticket type. `add_seats` inserts with `insert_or_ignore`, so seats
+  on sale already are skipped (adding a section again adds the rest), and sets the type's
+  `capacity` to its number of seats. It refuses a type sold or held without seats, a section of
+  another venue, and a price in another currency.
+- **A seated hold is a hold**: it goes through `hold::reserve_all`, batched or not, as a batch of
+  one or 64, so it keeps the stock counters, the pool, the limits per user and per event, the price
+  tiers and the waitlist exactly as general admission does, and mixes with it in one pool. The
+  stock update first, then the seats, then the limits, then one insert of the holds.
+- **Seats are claimed by one conditional update** for the whole batch:
+  `UPDATE ticketing_event_seats SET status = 'held', hold_id = CASE id .. END WHERE id IN (..) AND
+  status = 'available'`, which must change every row it names, or the batch rolls back. A hold
+  gets all its seats or none: a seat taken is `Error::SeatTaken`, naming it.
+- **The seats are read under the ticket type's row lock**, which the stock update took, so the
+  batch's holds share them out in the order they came, like its stock: every change to a type's
+  seats (hold, expiry, payment, refund, adding seats) changes the type's row first. MySQL reads
+  them with `LOCK IN SHARE MODE`, as its plain read would see the transaction's snapshot.
+  PostgreSQL never locks the type's row with `FOR UPDATE`, as step 2 found.
+- **Best available**: the block of side-by-side seats in one row whose worst seat has the lowest
+  `rank`, then the lowest sum. `add_row` ranks seats from the front row and the middle of the row,
+  and `add_seats` copies each seat's rank for the event, so an event may re-rank its seats. Without
+  `.accessible()`, it never picks an accessible or companion seat; with it, the block includes an
+  accessible seat. No block that big is `Error::NoSeatsTogether`; picking seats from the map works.
+  It reads the best seats first (`ORDER BY rank LIMIT ..`), and all of them only when those hold no
+  block, so a rush reads a few rows per batch.
+- **Accessible and companion seats**: a hold of chosen seats takes an accessible seat only with
+  `.accessible()` (`Error::AccessibleSeat`), and a companion seat only with an accessible seat
+  (`Error::CompanionSeat`).
+- **Seat-level prices**: a seat's own price, else the ticket type's price now (its tier). The
+  hold keeps each seat's price (`held_price`) and its `subtotal`, which checkout charges.
+- **Tickets carry the seat**: `seat_id`, `seat_label` and `price`, issued in seat order. A ticket's
+  refund share is weighted by its price, so refunding the dearer seat refunds more, and the shares
+  still add up to the total.
+- **Seats come back** with their stock: a hold that expires or is released, a refund or a
+  cancellation puts its seats back on sale, in the same transaction, under the same row lock.
+  A payment that lands after its hold expired takes its seats back if nobody took them, or is
+  refunded.
+
+| Race | Guard |
+| --- | --- |
+| Buyers on several servers for the same seats | `UPDATE .. WHERE id IN (..) AND status = 'available'`, every row or the batch rolls back; `(event_id, seat_id)` unique |
+| Best available on several servers at once | read and claimed under the ticket type's row lock, which every change to its seats takes first |
+| Seated and general admission holds in one pool | the same `reserve_all`, stock update first, same lock order |
+| A seat released while another server holds it | the release and the hold both change the type's row first; the seat's status guards each |
+| A late payment and a new buyer for its seats | the seats are taken back with `WHERE hold_id = ? AND status = 'available'`, all or the payment is refunded |
+| Seats added on two servers at once | `insert_or_ignore` on `(event_id, seat_id)`, and the capacity counted from the rows |

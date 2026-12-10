@@ -4,9 +4,10 @@
 //! created with the framework's builders. [`Tickets::hold`] sets stock aside for a buyer in one
 //! conditional update, [`Hold::checkout`] opens a Stripe Checkout Session, Stripe's signed webhook
 //! settles the [`Order`] and issues [`Ticket`]s with HMAC-signed QR codes, and
-//! [`Tickets::check_in`] admits each ticket once. [`Refund`]s of whole orders, single tickets or
-//! some money, transfers, and a [`Waitlist`] that offers returned stock to the next in line
-//! complete the flow.
+//! [`Tickets::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
+//! [`Seat`]s sell reserved seats, chosen from a [`SeatMap`] or picked best first. [`Refund`]s of
+//! whole orders, single tickets or some money, transfers, and a [`Waitlist`] that offers returned
+//! stock to the next in line complete the flow.
 //!
 //! Every guarantee is the database's: conditional updates, unique constraints, and transitions
 //! guarded by the status they expect, timed by the database's clock. Any server can serve any
@@ -60,9 +61,10 @@ pub use events::{
 #[cfg(feature = "stripe")]
 pub use http::stripe_webhook;
 pub use models::{
-    CheckIn, Event, HasTickets, Hold, HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus,
-    Paid, Pool, PriceTier, PromoCode, Refund, RefundRequest, RefundStatus, Ticket, TicketStatus,
-    TicketType, Unpaid, WaitlistEntry, WaitlistStatus,
+    AddRow, AddSeats, CheckIn, Event, EventSeat, HasTickets, Hold, HoldRecord, HoldRequest,
+    HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode, Refund, RefundRequest,
+    RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus, TicketType, Unpaid, Venue,
+    WaitlistEntry, WaitlistStatus,
 };
 pub use money::Money;
 pub use payments::{
@@ -77,7 +79,10 @@ pub use payments::{
 pub use service_provider::TicketingServiceProvider;
 #[doc(hidden)]
 pub use services::tickets::consistent;
-pub use services::{Checkout, CheckoutSession, JoinWaitlist, Stats, Sweep, Tickets, Waitlist};
+pub use services::{
+    Checkout, CheckoutSession, JoinWaitlist, MapRow, MapSeat, MapSection, SeatMap, Stats, Sweep,
+    Tickets, Waitlist,
+};
 
 /// The types most code needs, in one import.
 ///
@@ -86,7 +91,7 @@ pub use services::{Checkout, CheckoutSession, JoinWaitlist, Stats, Sweep, Ticket
 /// ```
 pub mod prelude {
     pub use crate::{
-        Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode, Refund, Ticket,
-        TicketType, TicketingError, Tickets,
+        Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode, Refund, Seat,
+        Section, Ticket, TicketType, TicketingError, Tickets, Venue,
     };
 }

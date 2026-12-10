@@ -143,6 +143,42 @@ pub enum Error {
     #[error("order {order} can't be refunded like that: {message}")]
     #[status(422)]
     InvalidRefund { order: i64, message: String },
+    /// Another buyer holds or bought one of the seats.
+    #[error(
+        "{} already held or bought by someone else; choose other seats, or hold the best left with `Tickets::hold(&ticket_type, n)`", seats.join(" and ")
+    )]
+    #[status(409)]
+    SeatTaken { seats: Vec<String> },
+    /// The seat isn't one the ticket type sells for its event.
+    #[error("seat {seat} isn't on sale as {ticket_type}; choose a seat from the event's seat map")]
+    #[status(422)]
+    SeatNotForSale { ticket_type: String, seat: i64 },
+    /// No block of that many seats side by side is left.
+    #[error(
+        "no {requested} seats side by side{} are left in {ticket_type}; hold fewer, or choose seats from the seat map with `Tickets::hold_seats`", if *accessible { " with an accessible seat" } else { "" }
+    )]
+    #[status(409)]
+    NoSeatsTogether {
+        ticket_type: String,
+        requested: i64,
+        accessible: bool,
+    },
+    /// The seat is kept for someone who needs an accessible seat.
+    #[error(
+        "{seat} is kept for someone who needs an accessible seat; hold it with `.accessible()` if they do, or choose another"
+    )]
+    #[status(422)]
+    AccessibleSeat { seat: String },
+    /// The seat is for the companion of someone in an accessible seat.
+    #[error(
+        "{seat} is for the companion of someone in an accessible seat; hold it with the accessible seat beside it, or choose another"
+    )]
+    #[status(422)]
+    CompanionSeat { seat: String },
+    /// Seats can't be laid out or put on sale like that.
+    #[error("the seats can't be set up like that: {message}")]
+    #[status(422)]
+    InvalidSeats { message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error("the payment gateway failed: {0}; the sweeper retries what it can")]
     #[status(502)]
@@ -236,6 +272,12 @@ checks! {
     is_tickets_used => TicketsUsed,
     is_refund_too_large => RefundTooLarge,
     is_invalid_refund => InvalidRefund,
+    is_seat_taken => SeatTaken,
+    is_seat_not_for_sale => SeatNotForSale,
+    is_no_seats_together => NoSeatsTogether,
+    is_accessible_seat => AccessibleSeat,
+    is_companion_seat => CompanionSeat,
+    is_invalid_seats => InvalidSeats,
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,

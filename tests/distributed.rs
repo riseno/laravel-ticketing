@@ -13,8 +13,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    HoldStatus, Inbox, OrderStatus, Outbox, Received, RefundStatus, TicketIssued, TicketsHeld,
-    Webhooks, consistent,
+    EventSeat, HoldRecord, HoldStatus, Inbox, OrderStatus, Outbox, Received, RefundStatus,
+    TicketIssued, TicketsHeld, Webhooks, consistent,
 };
 
 /// Every result of `work`, run once for each of `n` buyers, spread over the cluster's servers,
@@ -1374,9 +1374,546 @@ async fn dashboard_refunds_reaching_servers_at_once_are_recorded_once() {
     }
 }
 
+/// Checks that no seat is in two of `holds`, that each has a seat per ticket, and that the seats
+/// held and the ticket type's counters agree.
+async fn each_seat_once(ticket_type: &TicketType, holds: &[Hold]) -> Vec<Vec<Seat>> {
+    let mut seats = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for hold in holds {
+        let mine = hold.seats().await.unwrap();
+        assert_eq!(mine.len() as i64, hold.quantity, "a seat for each ticket");
+        for seat in &mine {
+            assert!(seen.insert(seat.id), "{} is in two holds", seat.label);
+        }
+        seats.push(mine);
+    }
+    assert_eq!(consistent(ticket_type).await.unwrap(), Ok(()));
+    seats
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buyers_on_three_servers_choosing_the_same_seats_get_each_seat_once() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let (reserved, seats) = cluster
+        .on(0, async || {
+            let (_concert, reserved, stalls) = common::seated(2, 10).await;
+            let seats = stalls
+                .seats()
+                .order_by(Seat::row_index)
+                .order_by(Seat::position)
+                .get()
+                .await
+                .unwrap();
+            (reserved, seats)
+        })
+        .await;
+    let (reserved, seats) = (Arc::new(reserved), Arc::new(seats));
+    // Each buyer wants a pair, and the pairs overlap...
+    let pair = |i: usize| [10 * (i % 2) + i % 9, 10 * (i % 2) + i % 9 + 1];
+    let results = race(&cluster, 240, |i| {
+        let (reserved, seats) = (Arc::clone(&reserved), Arc::clone(&seats));
+        Box::pin(
+            async move { Tickets::hold_seats(&reserved, pair(i).map(|seat| seats[seat].id)).await },
+        )
+    })
+    .await;
+
+    let mut holds = Vec::new();
+    for (i, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(hold) => {
+                let wanted: Vec<i64> = pair(i).iter().map(|seat| seats[*seat].id).collect();
+                let got = cluster.on(0, async || hold.seats().await.unwrap()).await;
+                assert_eq!(got.iter().map(|seat| seat.id).collect::<Vec<_>>(), wanted);
+                holds.push(hold);
+            }
+            Err(error) => assert!(
+                error.is_seat_taken() || error.is_sold_out(),
+                "unexpected refusal: {error}"
+            ),
+        }
+    }
+    assert!(holds.len() >= 2 && holds.len() <= 10, "{}", holds.len());
+    cluster
+        .on(1, async || {
+            each_seat_once(&reserved, &holds).await;
+            assert_eq!(fresh(&reserved).await.held, 2 * holds.len() as i64);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_best_seats_rushed_on_three_servers_go_side_by_side_once_each() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let reserved = cluster.on(0, async || common::seated(6, 10).await.1).await;
+    let reserved = Arc::new(reserved);
+    let results = race(&cluster, 100, |_| {
+        let reserved = Arc::clone(&reserved);
+        Box::pin(async move { Tickets::hold(&reserved, 2).await })
+    })
+    .await;
+    let (holds, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    let holds: Vec<Hold> = holds.into_iter().map(Result::unwrap).collect();
+    // Pairs from the middle out leave no seat alone, so all 60 seats are held...
+    assert_eq!((holds.len(), refused.len()), (30, 70));
+    assert!(
+        refused
+            .into_iter()
+            .all(|refusal| refusal.unwrap_err().is_sold_out())
+    );
+    cluster
+        .on(2, async || {
+            for pair in each_seat_once(&reserved, &holds).await {
+                assert_eq!(pair[0].row, pair[1].row);
+                assert_eq!(pair[0].position + 1, pair[1].position, "side by side");
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seated_and_standing_holds_on_three_servers_share_a_pool_and_keep_every_limit() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let (types, pool, buyers) = cluster
+        .on(0, async || {
+            let hall = Venue::create().name("Town Hall").await.unwrap();
+            let stalls = hall.sections().create().name("Stalls").await.unwrap();
+            for row in 0..4 {
+                stalls.add_row(common::row_name(row), 1..=10).await.unwrap();
+            }
+            let concert = Event::create()
+                .name("Rust Fest")
+                .venue(&hall)
+                .max_per_user(4)
+                .await
+                .unwrap();
+            let pool = concert
+                .pools()
+                .create()
+                .name("Room")
+                .capacity(30)
+                .await
+                .unwrap();
+            let mut types = Vec::new();
+            for (name, capacity) in [("Reserved", 0), ("Standing", 40)] {
+                types.push(
+                    concert
+                        .ticket_types()
+                        .create()
+                        .name(name)
+                        .capacity(capacity)
+                        .price(Money::usd(4900))
+                        .pool(&pool)
+                        .max_per_user(3)
+                        .await
+                        .unwrap(),
+                );
+            }
+            types[0].add_seats(&stalls).await.unwrap();
+            types[0] = fresh(&types[0]).await;
+            let mut buyers = Vec::new();
+            for i in 0..15 {
+                buyers.push(user(&format!("Buyer{i}")).await);
+            }
+            (types, pool, buyers)
+        })
+        .await;
+    let (types, buyers) = (Arc::new(types), Arc::new(buyers));
+    let ask = |i: usize| {
+        (
+            i % 2,
+            1 + (i % 3) as i64,
+            (!i.is_multiple_of(7)).then_some(i % 15),
+        )
+    };
+    let results = race(&cluster, 200, |i| {
+        let (types, buyers) = (Arc::clone(&types), Arc::clone(&buyers));
+        let (ticket_type, quantity, buyer) = ask(i);
+        Box::pin(async move {
+            let hold = Tickets::hold(&types[ticket_type], quantity);
+            match buyer {
+                Some(buyer) => hold.for_user(&buyers[buyer]).await,
+                None => hold.await,
+            }
+        })
+    })
+    .await;
+    let mut seated = Vec::new();
+    for (i, result) in results.into_iter().enumerate() {
+        let (ticket_type, quantity, buyer) = ask(i);
+        match result {
+            Ok(hold) => {
+                assert_eq!(
+                    (hold.ticket_type_id, hold.user_id, hold.quantity),
+                    (
+                        types[ticket_type].id,
+                        buyer.map(|buyer| buyers[buyer].id),
+                        quantity
+                    )
+                );
+                if ticket_type == 0 {
+                    seated.push(hold);
+                }
+            }
+            Err(error) => assert!(
+                error.is_sold_out()
+                    || error.is_no_seats_together()
+                    || error.is_user_limit_exceeded()
+                    || error.is_event_limit_exceeded(),
+                "unexpected refusal: {error}"
+            ),
+        }
+    }
+    cluster
+        .on(1, async || {
+            for block in each_seat_once(&types[0], &seated).await {
+                assert!(
+                    block.windows(2).all(|pair| pair[0].row == pair[1].row
+                        && pair[0].position + 1 == pair[1].position)
+                );
+            }
+            assert_eq!(consistent(&types[1]).await.unwrap(), Ok(()));
+            let pool = pool.fresh().await.unwrap().unwrap();
+            let held = fresh(&types[0]).await.held + fresh(&types[1]).await.held;
+            assert_eq!(pool.held, held);
+            assert!(held <= 30);
+            for buyer in buyers.iter() {
+                let mut all = 0;
+                for ticket_type in types.iter() {
+                    let holding: i64 = db::table("ticketing_holds")
+                        .filter(col("ticket_type_id").eq(ticket_type.id))
+                        .filter(col("user_id").eq(buyer.id) & col("status").eq(HoldStatus::Active))
+                        .sum("quantity")
+                        .await
+                        .unwrap()
+                        .unwrap_or(0);
+                    assert!(holding <= 3);
+                    all += holding;
+                }
+                let counted: Option<i64> = db::table("ticketing_event_purchases")
+                    .filter(col("user_id").eq(buyer.id))
+                    .value("quantity")
+                    .await
+                    .unwrap();
+                assert_eq!(counted.unwrap_or(0), all);
+                assert!(all <= 4);
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seats_the_sweepers_release_on_every_server_are_held_again_once() {
+    let cluster = cluster(3).await;
+    let (reserved, old) = cluster
+        .on(0, async || {
+            let reserved = common::seated(2, 10).await.1;
+            let mut old = Vec::new();
+            for _ in 0..10 {
+                let hold = Tickets::hold(&reserved, 2).await.unwrap();
+                run_out(hold.id).await;
+                old.push(hold.id);
+            }
+            (reserved, old)
+        })
+        .await;
+    let reserved = Arc::new(reserved);
+    let results = race(&cluster, 33, |i| {
+        let reserved = Arc::clone(&reserved);
+        Box::pin(async move {
+            if i < 3 {
+                Tickets::sweep().await.unwrap();
+                return None;
+            }
+            for _ in 0..500 {
+                match Tickets::hold(&reserved, 1).await {
+                    Ok(hold) => return Some(hold),
+                    Err(error) if error.is_sold_out() => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(error) => panic!("unexpected refusal: {error}"),
+                }
+            }
+            None
+        })
+    })
+    .await;
+    let holds: Vec<Hold> = results.into_iter().flatten().collect();
+    assert_eq!(holds.len(), 20, "every seat came back and was held again");
+    cluster
+        .on(1, async || {
+            each_seat_once(&reserved, &holds).await;
+            assert_eq!(
+                outbox("HoldExpired").await,
+                10,
+                "each old hold expired once"
+            );
+            for id in old {
+                assert_eq!(
+                    HoldRecord::find_or_fail(id).await.unwrap().status,
+                    HoldStatus::Expired
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seats_released_on_every_server_go_to_the_waitlist_side_by_side_and_to_buyers_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let (reserved, holds, waiting) = cluster
+            .on(0, async || {
+                let (_concert, reserved, stalls) = common::seated(1, 10).await;
+                let mut holds = Vec::new();
+                for seat in stalls
+                    .seats()
+                    .order_by(Seat::position)
+                    .pluck(Seat::id)
+                    .await
+                    .unwrap()
+                {
+                    holds.push(Tickets::hold_seats(&reserved, [seat]).await.unwrap());
+                }
+                // Every other seat comes back, so none is beside another, and the line waits
+                // for pairs...
+                for hold in holds.iter().skip(1).step_by(2) {
+                    hold.clone().release().await.unwrap();
+                }
+                let mut waiting = Vec::new();
+                for i in 0..4 {
+                    let user = user(&format!("Waiting{i}")).await;
+                    reserved.waitlist().join(&user).quantity(2).await.unwrap();
+                    waiting.push(user);
+                }
+                (reserved, holds, waiting)
+            })
+            .await;
+        let (reserved, holds) = (Arc::new(reserved), Arc::new(holds));
+        // The other seats come back on every server, as buyers on every server take singles...
+        let results = race(&cluster, 15, |i| {
+            let (reserved, holds) = (Arc::clone(&reserved), Arc::clone(&holds));
+            Box::pin(async move {
+                if i < 5 {
+                    holds[2 * i].clone().release().await.unwrap();
+                    return None;
+                }
+                for _ in 0..20 {
+                    match Tickets::hold(&reserved, 1).await {
+                        Ok(hold) => return Some(hold),
+                        Err(error) if error.is_sold_out() => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(error) => panic!("unexpected refusal: {error}"),
+                    }
+                }
+                None
+            })
+        })
+        .await;
+        cluster
+            .on(1, async || {
+                let mut all: Vec<Hold> = results.into_iter().flatten().collect();
+                for user in &waiting {
+                    for offer in user.holds().await.unwrap() {
+                        let pair = offer.seats().await.unwrap();
+                        assert_eq!(pair[0].position + 1, pair[1].position, "side by side");
+                        all.push(offer);
+                    }
+                }
+                each_seat_once(&reserved, &all).await;
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_payment_and_a_new_buyer_racing_for_its_seats_sell_them_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..10 {
+        let (reserved, hold, session, seats) = cluster
+            .on(0, async || {
+                let (_concert, reserved, stalls) = common::seated(1, 2).await;
+                let seats: Vec<i64> = stalls.seats().pluck(Seat::id).await.unwrap();
+                let hold = Tickets::hold_seats(&reserved, seats.clone()).await.unwrap();
+                let session = hold.checkout().await.unwrap().session_id;
+                run_out(hold.id).await;
+                (reserved, hold, session, seats)
+            })
+            .await;
+        let gateway = cluster.gateway.clone();
+        let (_swept, paid, other) = tokio::join!(
+            cluster.on(0, async || Tickets::sweep().await.unwrap()),
+            cluster.on(1, async || gateway.pay(&session).await.unwrap()),
+            cluster.on(2, async || {
+                for _ in 0..50 {
+                    match Tickets::hold_seats(&reserved, seats.clone()).await {
+                        Ok(hold) => return Some(hold),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                    }
+                }
+                None
+            }),
+        );
+        assert_eq!(paid, Received::Handled);
+        cluster
+            .on(0, async || {
+                let order = Order::first_where(Order::hold_id.eq(hold.id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match &other {
+                    Some(theirs) => {
+                        assert_eq!(
+                            order.status,
+                            OrderStatus::Refunded,
+                            "the other buyer was first"
+                        );
+                        assert_eq!(common::labels(theirs).await.len(), 2);
+                        assert!(common::labels(&hold).await.is_empty());
+                    }
+                    None => {
+                        assert_eq!(order.status, OrderStatus::Paid);
+                        let tickets = order
+                            .tickets()
+                            .order_by(Ticket::number)
+                            .get()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            tickets
+                                .iter()
+                                .map(|ticket| ticket.seat_id)
+                                .collect::<Vec<_>>(),
+                            seats.iter().copied().map(Some).collect::<Vec<_>>()
+                        );
+                    }
+                }
+                assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_refunded_on_one_server_is_held_again_once_on_the_others() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let (reserved, ticket) = cluster
+            .on(0, async || {
+                let reserved = common::seated(1, 3).await.1;
+                let hold = Tickets::hold(&reserved, 3).await.unwrap();
+                let order = common::buy(&cluster, &hold).await.order;
+                let ticket = order
+                    .tickets()
+                    .order_by(Ticket::number)
+                    .first()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (reserved, ticket)
+            })
+            .await;
+        let seat = ticket.seat_id.unwrap();
+        let (reserved, ticket) = (Arc::new(reserved), Arc::new(ticket));
+        let results = race(&cluster, 7, |i| {
+            let (reserved, ticket) = (Arc::clone(&reserved), Arc::clone(&ticket));
+            Box::pin(async move {
+                if i == 0 {
+                    ticket.refund().await.unwrap();
+                    return None;
+                }
+                for _ in 0..50 {
+                    match Tickets::hold_seats(&reserved, [seat]).await {
+                        Ok(hold) => return Some(hold),
+                        Err(error) if error.is_seat_taken() || error.is_sold_out() => {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        Err(error) => panic!("unexpected refusal: {error}"),
+                    }
+                }
+                None
+            })
+        })
+        .await;
+        let holds: Vec<Hold> = results.into_iter().flatten().collect();
+        assert_eq!(holds.len(), 1, "one buyer got the seat back");
+        cluster
+            .on(1, async || {
+                each_seat_once(&reserved, &holds).await;
+                assert_eq!(
+                    (fresh(&reserved).await.sold, fresh(&reserved).await.held),
+                    (2, 1)
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seats_put_on_sale_on_two_servers_at_once_are_on_sale_once() {
+    let cluster = cluster(2).await;
+    let (types, stalls) = cluster
+        .on(0, async || {
+            let hall = Venue::create().name("Town Hall").await.unwrap();
+            let stalls = hall.sections().create().name("Stalls").await.unwrap();
+            for row in 0..5 {
+                stalls.add_row(common::row_name(row), 1..=10).await.unwrap();
+            }
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let mut types = Vec::new();
+            for name in ["Reserved", "Also reserved"] {
+                types.push(
+                    concert
+                        .ticket_types()
+                        .create()
+                        .name(name)
+                        .capacity(0)
+                        .price(Money::usd(4900))
+                        .await
+                        .unwrap(),
+                );
+            }
+            (types, stalls)
+        })
+        .await;
+    let (types, stalls) = (Arc::new(types), Arc::new(stalls));
+    let added = race(&cluster, 4, |i| {
+        let (types, stalls) = (Arc::clone(&types), Arc::clone(&stalls));
+        Box::pin(async move { types[i / 2].add_seats(&stalls).await.unwrap() })
+    })
+    .await;
+    assert_eq!(added.iter().sum::<u64>(), 50);
+    cluster
+        .on(1, async || {
+            let mut capacity = 0;
+            for ticket_type in types.iter() {
+                let fresh = fresh(ticket_type).await;
+                assert_eq!(
+                    fresh.capacity as u64,
+                    ticket_type.seats().count().await.unwrap()
+                );
+                assert_eq!(consistent(&fresh).await.unwrap(), Ok(()));
+                capacity += fresh.capacity;
+            }
+            assert_eq!(capacity, 50);
+            assert_eq!(EventSeat::query().count().await.unwrap(), 50);
+        })
+        .await;
+}
+
 /// The load test: run with `cargo test --release --test distributed load -- --ignored --nocapture`,
 /// against PostgreSQL through `TEST_DATABASE_URL`. It prints holds per second with batching off
-/// and on, and fails on any oversell.
+/// and on, for standing tickets and for seats picked best first, and fails on any oversell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "a load test: run it with --ignored"]
 async fn load() {
@@ -1388,14 +1925,29 @@ async fn load() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(10_000);
-    for batching in [false, true] {
+    for (seated, batching) in [(false, false), (false, true), (true, false), (true, true)] {
         let cluster = cluster_with(3, |builder, _| {
             builder
                 .with_env("TICKETING_BATCH_HOLDS", batching.to_string())
                 .with_env("DB_MAX_CONNECTIONS", "20")
         })
         .await;
-        let (_concert, ga) = cluster.on(0, async || concert(tickets).await).await;
+        // Seated, every buyer races for the best seat left, rows of 20 from the front...
+        let ga = cluster
+            .on(0, async || {
+                if seated {
+                    let rows = usize::try_from(tickets).unwrap().div_ceil(20);
+                    let reserved = common::seated(rows, 20).await.1;
+                    assert_eq!(
+                        reserved.capacity, tickets,
+                        "LOAD_TICKETS is a multiple of 20"
+                    );
+                    reserved
+                } else {
+                    concert(tickets).await.1
+                }
+            })
+            .await;
         let ga = Arc::new(ga);
         let started = Instant::now();
         let reports = race(&cluster, 3, |_| {
@@ -1408,7 +1960,8 @@ async fn load() {
         let failed: usize = reports.iter().map(|report| report.failed).sum();
         let attempts: usize = reports.iter().map(|report| report.attempts).sum();
         println!(
-            "load: 3 servers, batching {}: {attempts} holds tried for {tickets} tickets in {seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+            "load: 3 servers, {}, batching {}: {attempts} holds tried for {tickets} tickets in {seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+            if seated { "seated" } else { "standing" },
             if batching { "on" } else { "off" },
             attempts as f64 / seconds
         );

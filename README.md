@@ -7,6 +7,7 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 - [Install](#install)
 - [At a glance](#at-a-glance)
 - [Define what's for sale](#define-whats-for-sale)
+- [Sell reserved seats](#sell-reserved-seats)
 - [Hold tickets](#hold-tickets)
 - [Take payment](#take-payment)
 - [Deliver tickets](#deliver-tickets)
@@ -56,6 +57,8 @@ let ga = concert.ticket_types().create()
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
 
 let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
+let hold = Tickets::hold_seats(&reserved, seat_ids).for_user(&user).await?;       // or Err(SeatTaken)
+let map = concert.seat_map().await?;                           // JSON for a seat picker
 let checkout = hold.checkout().with_promo("EARLY").await?;    // a Stripe Checkout Session
 // Redirect to checkout.url. Stripe's webhook, at /stripe/webhook, issues the tickets.
 
@@ -94,6 +97,38 @@ let vip = concert.ticket_types().create()
 - **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
 - **Promo codes** take a percentage or an amount off, with optional `max_uses` and `expires_at`. Codes match without regard to case.
 - **Limits**: `max_per_order` caps one hold, `max_per_user` caps what one user holds and buys of the type, and the event's `max_per_user` caps it across all its types together, each counted in the database: `Event::create().name("Rust Fest").max_per_user(8)`.
+
+## Sell reserved seats
+
+A venue is laid out once, in sections and rows of seats, and each event sells its seats through ticket types: one ticket per seat, each seat sold once per event.
+
+```rust
+let hall = Venue::create().name("Town Hall").await?;
+let stalls = hall.sections().create().name("Stalls").await?;
+stalls.add_row("A", 1..=20).accessible([1, 2]).companion([3]).await?;
+stalls.add_row("B", 1..=20).await?;
+
+let concert = Event::create().name("Rust Fest").venue(&hall).await?;
+let reserved = concert.ticket_types().create()
+    .name("Reserved").capacity(0).price(Money::usd(4900)).await?;
+reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the front row, at its own price
+reserved.add_seats(&stalls).await?;                                     // the rest, at the type's
+
+let map = concert.seat_map().await?;                                    // return Json(map) to the seat picker
+let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).await?; // these seats, or Err(SeatTaken)
+let hold = Tickets::hold(&reserved, 2).for_user(&user).await?;                // the best 2 side by side
+let hold = Tickets::hold(&reserved, 2).accessible().await?;                   // with an accessible seat
+println!("{}", hold.seats().await?[0].label);                                 // "Stalls, row A, seat 12"
+```
+
+- **The seat map** has the venue's sections, rows from the front and seats from the left, each with its id, label, `x` and `y`, whether it's accessible or a companion seat, and for this event its ticket type, price and status.
+- **A hold of seats is a hold**: it takes the ticket type's and pool's stock, counts against the limits per user and per event, is checked out and paid like any other, and goes to the waitlist when it comes back. Seated and general admission types can share a pool.
+- **Chosen seats** are held all or none: a seat someone else has is `Error::SeatTaken`, naming it. A seat of another ticket type is `Error::SeatNotForSale`.
+- **The best seats** are the block side by side in one row whose worst seat ranks best: `add_row` ranks the front rows first and the middle of each row before its ends, and `rank` on a `Seat` or an event's `EventSeat` re-ranks them. No block that big is `Error::NoSeatsTogether`.
+- **Accessible and companion seats** go only to holds that say `.accessible()`; best-available picking leaves them alone otherwise, and a companion seat is held only with an accessible seat (`Error::AccessibleSeat`, `Error::CompanionSeat`).
+- **Seat prices**: a seat added with `.price(..)` costs that, and the others the ticket type's price, or its tier's. The hold keeps each seat's price, and `hold.subtotal` is their sum.
+- **Tickets carry their seat**: `ticket.seat_label` is what the gate shows after `Tickets::check_in(..)`, and a ticket's refund is its own seat's share of what was paid. A refund, a cancellation or a hold that ends puts its seats back on sale, and a payment after its hold ran out takes its seats back unless someone else has them.
+- **Adding seats** again adds those not on sale yet, sets the ticket type's `capacity` to its number of seats, and refuses a ticket type that sold or held tickets without seats (`Error::InvalidSeats`).
 
 ## Hold tickets
 
@@ -213,6 +248,7 @@ The database is the only thing servers share, so any of them can serve any reque
 | Race | What decides it |
 | --- | --- |
 | Buyers for the last tickets | `UPDATE ... WHERE capacity - sold - held >= n`, on the type and its pool, backed by `CHECK (sold + held <= capacity)` |
+| Buyers for the same seats | one row per event and seat; the seats read under the ticket type's row lock, which every change to its seats takes first, and claimed by `UPDATE ... WHERE id IN (..) AND status = 'available'`, every row or the transaction rolls back |
 | Stock running out in a batch of holds | what's left read under the type's and pool's row locks, and shared out in the order the holds came |
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
 | A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
@@ -228,7 +264,7 @@ The database is the only thing servers share, so any of them can serve any reque
 
 `ticketing:sweep` runs every minute in the scheduler. It's safe on every server at once, so it doesn't need `on_one_server`. A server that stops mid-checkout leaves its hold and order in the database: the buyer's retry on another server finds the order and the same Stripe session, and Stripe's webhook names the order even if the session's id was never saved.
 
-`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds and their events are one insert each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it, and each hold's limits per user are still its own. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
+`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds, their seats and their events are one statement each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it, and each hold's limits per user are still its own. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
@@ -275,7 +311,7 @@ Open `http://localhost:8000`, sign in with a name, hold tickets, pay with the co
 
 ## What isn't supported yet
 
-Reserved seating with seat maps, a waiting room for ticket rushes, and bundles.
+A waiting room for ticket rushes, bundles, and several prices for one seat, such as an adult's and a child's.
 
 ## License
 

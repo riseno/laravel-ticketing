@@ -1,7 +1,7 @@
-use laravel::model::{HasMany, model};
+use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
 
-use crate::{Pool, PromoCode, TicketType};
+use crate::{Pool, PromoCode, TicketType, Venue};
 
 /// Something people buy tickets to: a concert, a conference, a museum's day. Its ticket types,
 /// pools and promo codes are created through it.
@@ -30,8 +30,13 @@ pub struct Event {
     /// The most one user may hold and buy of the event's tickets, of every type together, beside
     /// each type's own `max_per_user`.
     pub max_per_user: Option<i64>,
+    /// Where it is, for an event with seats, which adding seats sets when it's unset.
+    pub venue_id: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub venue: BelongsTo<Option<Venue>>,
 
     /// What a ticket to the event is: general admission, VIP, a 10:00 slot.
     #[has_many]

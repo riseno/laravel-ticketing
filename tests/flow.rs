@@ -3,19 +3,21 @@
 mod common;
 
 use common::{
-    Cluster, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure, fresh, outbox,
-    refused, run_out, user,
+    Cluster, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure, fresh, labels, outbox,
+    refused, run_out, seat, user,
 };
 use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::http::client;
+use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment,
-    PaymentGateway, Received, RefundIssued, RefundStatus, Stripe, TicketCheckedIn, TicketIssued,
-    TicketStatus, TicketsHeld, WaitlistOffered, WaitlistStatus, Webhooks, sign_stripe_webhook,
+    EventSeat, FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox,
+    Payment, PaymentGateway, Received, RefundIssued, RefundStatus, SeatStatus, Stripe,
+    TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitlistOffered, WaitlistStatus,
+    Webhooks, consistent, sign_stripe_webhook,
 };
 use serde_json::json;
 
@@ -221,7 +223,7 @@ async fn price_tiers_price_holds_in_their_window_and_close_the_sale_outside_it()
                 .unwrap();
             assert_eq!(ga.current_price().await.unwrap(), Some(Money::usd(3900)));
             let hold = Tickets::hold(&ga, 2).await.unwrap();
-            assert_eq!(hold.subtotal(), Money::usd(7800));
+            assert_eq!(hold.subtotal, Money::usd(7800));
 
             let later = concert
                 .ticket_types()
@@ -1626,6 +1628,584 @@ async fn stripe_gets_the_amount_of_a_partial_refund_and_a_key_of_its_own() {
                         order.gateway_payment_id.as_deref().unwrap()
                     ))
             });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_venue_is_laid_out_once_and_each_event_sells_and_maps_its_seats() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let hall = Venue::create().name("Town Hall").await.unwrap();
+            let stalls = hall.sections().create().name("Stalls").await.unwrap();
+            let front = stalls
+                .add_row("A", 1..=4)
+                .accessible([1])
+                .companion([2])
+                .await
+                .unwrap();
+            stalls.add_row("B", 1..=4).await.unwrap();
+            let balcony = hall.sections().create().name("Balcony").await.unwrap();
+            balcony.add_row("A", ["L1", "L2", "R1"]).await.unwrap();
+            assert_eq!(
+                front
+                    .iter()
+                    .map(|seat| seat.label.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "Stalls, row A, seat 1",
+                    "Stalls, row A, seat 2",
+                    "Stalls, row A, seat 3",
+                    "Stalls, row A, seat 4"
+                ]
+            );
+            assert_eq!(
+                front
+                    .iter()
+                    .map(|seat| (seat.x, seat.y))
+                    .collect::<Vec<_>>(),
+                [(-1.5, 0.0), (-0.5, 0.0), (0.5, 0.0), (1.5, 0.0)]
+            );
+            assert!(front[0].accessible && front[1].companion && !front[2].accessible);
+            let b2 = seat(&stalls, "B", "2").await;
+            assert!(front[2].rank < front[3].rank && front[3].rank < b2.rank);
+            assert!(b2.rank < seat(&balcony, "A", "L2").await.rank);
+
+            for (row, refusal) in [
+                (stalls.add_row("A", 1..=2).await, "has a row A already"),
+                (
+                    stalls.add_row("C", 1..=2).accessible([3]).await,
+                    "has no seat 3",
+                ),
+                (
+                    stalls.add_row("C", Vec::<i64>::new()).await,
+                    "at least one seat",
+                ),
+            ] {
+                let error = refused(row);
+                assert!(
+                    matches!(&error, Error::InvalidSeats { message } if message.contains(refusal)),
+                    "{error}"
+                );
+            }
+
+            let concert = Event::create()
+                .name("Rust Fest")
+                .venue(&hall)
+                .await
+                .unwrap();
+            let reserved = concert
+                .ticket_types()
+                .create()
+                .name("Reserved")
+                .capacity(0)
+                .price(Money::usd(4900))
+                .await
+                .unwrap();
+            let front_row = reserved
+                .add_seats(&stalls)
+                .rows(["A"])
+                .price(Money::usd(7900))
+                .await
+                .unwrap();
+            assert_eq!(front_row, 4);
+            assert_eq!(reserved.add_seats(&stalls).await.unwrap(), 4, "the rest");
+            assert_eq!(reserved.add_seats(&stalls).await.unwrap(), 0);
+            let reserved = fresh(&reserved).await;
+            assert!(reserved.seated);
+            assert_eq!((reserved.capacity, reserved.available()), (8, 8));
+            assert_eq!(reserved.seats().count().await.unwrap(), 8);
+
+            for (added, refusal) in [
+                (
+                    reserved.add_seats(&balcony).price(Money::eur(100)).await,
+                    "priced in usd",
+                ),
+                (reserved.add_seats(&balcony).rows(["Z"]).await, "no row Z"),
+            ] {
+                let error = refused(added);
+                assert!(
+                    matches!(&error, Error::InvalidSeats { message } if message.contains(refusal)),
+                    "{error}"
+                );
+            }
+            let elsewhere = Venue::create().name("Elsewhere").await.unwrap();
+            let pit = elsewhere.sections().create().name("Pit").await.unwrap();
+            pit.add_row("A", 1..=2).await.unwrap();
+            assert!(
+                refused(reserved.add_seats(&pit).await)
+                    .to_string()
+                    .contains("another venue")
+            );
+            let (_other, ga) = concert_with_holds().await;
+            assert!(
+                refused(ga.add_seats(&stalls).await)
+                    .to_string()
+                    .contains("without seats")
+            );
+
+            let hold = Tickets::hold_seats(&reserved, [seat(&stalls, "B", "2").await.id])
+                .await
+                .unwrap();
+            let map = concert.seat_map().await.unwrap();
+            assert_eq!(map.venue_id, Some(hall.id));
+            assert_eq!(
+                map.sections
+                    .iter()
+                    .map(|section| (section.name.as_str(), section.rows.len()))
+                    .collect::<Vec<_>>(),
+                [("Stalls", 2), ("Balcony", 1)]
+            );
+            let (a, b) = (&map.sections[0].rows[0], &map.sections[0].rows[1]);
+            assert_eq!((a.name.as_str(), a.seats.len()), ("A", 4));
+            assert_eq!(a.seats[2].price, Some(Money::usd(7900)));
+            assert_eq!(b.seats[0].price, Some(Money::usd(4900)));
+            assert_eq!(b.seats[1].status, Some(SeatStatus::Held));
+            assert!(b.seats[0].is_available() && !b.seats[1].is_available());
+            assert!(a.seats[0].accessible && a.seats[1].companion);
+            let balcony = &map.sections[1].rows[0].seats[0];
+            assert_eq!((balcony.ticket_type_id, balcony.status), (None, None));
+            let json = serde_json::to_value(&map).unwrap();
+            assert_eq!(json["sections"][0]["rows"][1]["seats"][1]["status"], "held");
+            assert_eq!(
+                json["sections"][0]["rows"][0]["seats"][2]["price"],
+                json!({ "amount": 7900, "currency": "usd" })
+            );
+            hold.release().await.unwrap();
+            assert!(concert.seat_map().await.unwrap().sections[0].rows[1].seats[1].is_available());
+        })
+        .await;
+}
+
+/// An event with general admission that has a hold already.
+async fn concert_with_holds() -> (Event, TicketType) {
+    let (concert, ga) = concert(10).await;
+    let _hold = Tickets::hold(&ga, 1).await.unwrap();
+    (concert, ga)
+}
+
+/// An event at a hall whose stalls have two rows of four: row A at $79, with an accessible seat
+/// and a companion seat at its left end, and row B at the ticket type's $49.
+async fn priced_hall() -> (Event, TicketType, Section) {
+    let hall = Venue::create().name("Town Hall").await.unwrap();
+    let stalls = hall.sections().create().name("Stalls").await.unwrap();
+    stalls
+        .add_row("A", 1..=4)
+        .accessible([1])
+        .companion([2])
+        .await
+        .unwrap();
+    stalls.add_row("B", 1..=4).await.unwrap();
+    let concert = Event::create()
+        .name("Rust Fest")
+        .venue(&hall)
+        .await
+        .unwrap();
+    let reserved = concert
+        .ticket_types()
+        .create()
+        .name("Reserved")
+        .capacity(0)
+        .price(Money::usd(4900))
+        .await
+        .unwrap();
+    reserved
+        .add_seats(&stalls)
+        .rows(["A"])
+        .price(Money::usd(7900))
+        .await
+        .unwrap();
+    reserved.add_seats(&stalls).await.unwrap();
+    (concert, fresh(&reserved).await, stalls)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chosen_seats_are_held_all_or_none_each_at_its_own_price() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let (concert, reserved, stalls) = priced_hall().await;
+            let mut seats = Vec::new();
+            for (row, number) in [("A", "1"), ("A", "2"), ("A", "3"), ("A", "4")] {
+                seats.push(seat(&stalls, row, number).await.id);
+            }
+            let [a1, a2, a3, a4] = seats[..] else {
+                unreachable!()
+            };
+            let mut seats = Vec::new();
+            for number in ["1", "2", "3", "4"] {
+                seats.push(seat(&stalls, "B", number).await.id);
+            }
+            let [b1, b2, b3, b4] = seats[..] else {
+                unreachable!()
+            };
+
+            let hold = Tickets::hold_seats(&reserved, [b3, b2])
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            assert_eq!(hold.quantity, 2);
+            assert_eq!(
+                labels(&hold).await,
+                ["Stalls, row B, seat 2", "Stalls, row B, seat 3"]
+            );
+            assert_eq!(hold.subtotal, Money::usd(9800));
+            assert_eq!(fresh(&reserved).await.held, 2);
+
+            let taken = Tickets::hold_seats(&reserved, [b3, b4])
+                .for_user(&jess)
+                .await
+                .unwrap_err();
+            assert!(taken.is_seat_taken());
+            assert_eq!(
+                common::error(&taken),
+                Error::SeatTaken {
+                    seats: vec!["Stalls, row B, seat 3".into()]
+                }
+            );
+            let single = Tickets::hold_seats(&reserved, [b4])
+                .for_user(&jess)
+                .await
+                .unwrap();
+            assert_eq!(
+                labels(&single).await,
+                ["Stalls, row B, seat 4"],
+                "the refused hold took none"
+            );
+
+            let (_other, ga) = concert_with_holds().await;
+            assert!(
+                Tickets::hold_seats(&ga, [b1])
+                    .await
+                    .unwrap_err()
+                    .is_seat_not_for_sale()
+            );
+            assert!(
+                Tickets::hold_seats(&reserved, [999_999])
+                    .await
+                    .unwrap_err()
+                    .is_seat_not_for_sale()
+            );
+            assert!(
+                Tickets::hold_seats(&reserved, [])
+                    .await
+                    .unwrap_err()
+                    .is_invalid_quantity()
+            );
+            assert!(
+                Tickets::hold_seats(&reserved, [a1])
+                    .await
+                    .unwrap_err()
+                    .is_accessible_seat()
+            );
+            assert!(
+                Tickets::hold_seats(&reserved, [a2, a3])
+                    .await
+                    .unwrap_err()
+                    .is_companion_seat()
+            );
+            let wheelchair = Tickets::hold_seats(&reserved, [a1, a2])
+                .accessible()
+                .await
+                .unwrap();
+            assert_eq!(wheelchair.subtotal, Money::usd(15800));
+
+            let front = Tickets::hold_seats(&reserved, [a3, a4])
+                .for_user(&jess)
+                .await
+                .unwrap();
+            assert_eq!(front.subtotal, Money::usd(15800));
+            concert
+                .promo_codes()
+                .create()
+                .code("HALF")
+                .percent_off(50)
+                .await
+                .unwrap();
+            let checkout = front.checkout().with_promo("HALF").await.unwrap();
+            assert_eq!(
+                (
+                    checkout.order.subtotal.clone(),
+                    checkout.order.total.clone()
+                ),
+                (Money::usd(15800), Money::usd(7900))
+            );
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+
+            hold.clone().release().await.unwrap();
+            assert!(labels(&hold).await.is_empty());
+            let available = reserved
+                .seats()
+                .filter(EventSeat::status.eq(SeatStatus::Available))
+                .count()
+                .await
+                .unwrap();
+            assert_eq!(available, 3);
+            let _rest = Tickets::hold_seats(&reserved, [b1, b2, b3]).await.unwrap();
+            assert_eq!(fresh(&reserved).await.available(), 0);
+            assert!(
+                Tickets::hold_seats(&reserved, [b2])
+                    .await
+                    .unwrap_err()
+                    .is_sold_out()
+            );
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_best_seats_left_are_picked_side_by_side_from_the_front_and_the_middle() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, reserved, stalls) = common::seated(2, 6).await;
+            let mut a1 = seat(&stalls, "A", "1").await;
+            let mut a2 = seat(&stalls, "A", "2").await;
+            update!(a1 { accessible: true }).await.unwrap();
+            update!(a2 { companion: true }).await.unwrap();
+            let best = async |quantity: i64| {
+                let hold = Tickets::hold(&reserved, quantity).await.unwrap();
+                labels(&hold).await
+            };
+            let seats = |row: &str, numbers: &[i64]| -> Vec<String> {
+                numbers
+                    .iter()
+                    .map(|number| format!("Stalls, row {row}, seat {number}"))
+                    .collect()
+            };
+            assert_eq!(best(2).await, seats("A", &[3, 4]));
+            assert_eq!(best(2).await, seats("A", &[5, 6]));
+            assert_eq!(
+                best(3).await,
+                seats("B", &[2, 3, 4]),
+                "the first of two as good"
+            );
+            assert_eq!(best(1).await, seats("B", &[5]));
+
+            // B1 and B6 are left apart, and the accessible and companion seats...
+            let apart = Tickets::hold(&reserved, 2).await.unwrap_err();
+            assert!(apart.is_no_seats_together(), "{apart}");
+            assert!(
+                apart
+                    .to_string()
+                    .contains("no 2 seats side by side are left in Reserved")
+            );
+            assert!(matches!(
+                refused(Tickets::hold(&reserved, 3).await),
+                Error::SoldOut {
+                    requested: 3,
+                    available: 2,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                refused(Tickets::hold(&reserved, 3).accessible().await),
+                Error::NoSeatsTogether {
+                    requested: 3,
+                    accessible: true,
+                    ..
+                }
+            ));
+            let accessible = Tickets::hold(&reserved, 2).accessible().await.unwrap();
+            assert_eq!(labels(&accessible).await, seats("A", &[1, 2]));
+            assert_eq!(best(1).await, seats("B", &[1]));
+            assert_eq!(best(1).await, seats("B", &[6]));
+            assert!(Tickets::hold(&reserved, 1).await.unwrap_err().is_sold_out());
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_best_seats_far_back_are_found_past_the_seats_read_first() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, reserved, stalls) = common::seated(10, 10).await;
+            let mut back = seat(&stalls, "J", "5").await;
+            update!(back { accessible: true }).await.unwrap();
+            let hold = Tickets::hold(&reserved, 2).accessible().await.unwrap();
+            assert_eq!(
+                labels(&hold).await,
+                ["Stalls, row J, seat 5", "Stalls, row J, seat 6"]
+            );
+            let hold = Tickets::hold(&reserved, 10).await.unwrap();
+            assert_eq!(labels(&hold).await.len(), 10);
+            assert!(
+                labels(&hold)
+                    .await
+                    .iter()
+                    .all(|label| label.contains("row A,"))
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_carries_its_seat_to_the_gate_and_its_refund_is_its_own_price() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let (concert, reserved, stalls) = priced_hall().await;
+            concert
+                .promo_codes()
+                .create()
+                .code("FIFTH")
+                .percent_off(20)
+                .await
+                .unwrap();
+            let (a3, b3) = (seat(&stalls, "A", "3").await, seat(&stalls, "B", "3").await);
+            let hold = Tickets::hold_seats(&reserved, [b3.id, a3.id])
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            hold.checkout().with_promo("FIFTH").await.unwrap();
+            let (order, tickets, _session) = bought(&cluster, &hold).await;
+            assert_eq!(order.total, Money::usd(10240));
+            assert_eq!(
+                tickets
+                    .iter()
+                    .map(|ticket| (
+                        ticket.seat_id,
+                        ticket.seat_label.clone(),
+                        ticket.price.clone()
+                    ))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some(a3.id), Some(a3.label.clone()), Money::usd(7900)),
+                    (Some(b3.id), Some(b3.label.clone()), Money::usd(4900)),
+                ]
+            );
+            assert_eq!(labels(&hold).await, [a3.label.clone(), b3.label.clone()]);
+
+            let scanned = Tickets::check_in(&tickets[0].qr_code().unwrap())
+                .at_gate("North")
+                .await
+                .unwrap();
+            assert_eq!(scanned.seat_label.as_deref(), Some("Stalls, row A, seat 3"));
+
+            let refund = tickets[1].refund().await.unwrap();
+            assert_eq!(refund.amount, Money::usd(3920), "its $49 of $128, less 20%");
+            let map = concert.seat_map().await.unwrap();
+            let row = |index: usize| &map.sections[0].rows[index].seats[2];
+            assert_eq!(
+                (row(0).status, row(1).status),
+                (Some(SeatStatus::Sold), Some(SeatStatus::Available))
+            );
+            assert!(order.refund().await.unwrap_err().is_tickets_used());
+            let again = Tickets::hold_seats(&reserved, [b3.id])
+                .for_user(&jess)
+                .await
+                .unwrap();
+            assert_eq!(labels(&again).await, [b3.label]);
+            assert!(
+                Tickets::hold_seats(&reserved, [a3.id])
+                    .await
+                    .unwrap_err()
+                    .is_seat_taken()
+            );
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_payment_takes_its_seats_back_unless_someone_has_held_them() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess, abigail) = (
+                user("Taylor").await,
+                user("Jess").await,
+                user("Abigail").await,
+            );
+            let (_concert, reserved, stalls) = common::seated(1, 4).await;
+            let (a3, a4) = (seat(&stalls, "A", "3").await, seat(&stalls, "A", "4").await);
+
+            let hold = Tickets::hold_seats(&reserved, [a3.id])
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            run_out(hold.id).await;
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 1);
+            assert!(labels(&hold).await.is_empty());
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            let tickets = order.tickets().get().await.unwrap();
+            assert_eq!(tickets[0].seat_label, Some(a3.label.clone()));
+            assert_eq!(labels(&hold).await, std::slice::from_ref(&a3.label));
+
+            let hold = Tickets::hold_seats(&reserved, [a4.id])
+                .for_user(&jess)
+                .await
+                .unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            let theirs = Tickets::hold_seats(&reserved, [a4.id])
+                .for_user(&abigail)
+                .await
+                .unwrap();
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.refund_reason.as_deref()),
+                (OrderStatus::Refunded, Some("payment_after_expiry"))
+            );
+            assert_eq!(labels(&theirs).await, [a4.label]);
+            assert_eq!(
+                (fresh(&reserved).await.sold, fresh(&reserved).await.held),
+                (1, 1)
+            );
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seats_that_come_back_are_offered_to_the_waitlist_as_the_best_left() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let (_concert, reserved, _stalls) = common::seated(1, 3).await;
+            let hold = Tickets::hold(&reserved, 3).for_user(&taylor).await.unwrap();
+            reserved.waitlist().join(&jess).quantity(2).await.unwrap();
+            hold.release().await.unwrap();
+            let offer = jess.holds().await.unwrap();
+            assert_eq!(offer.len(), 1);
+            assert_eq!(
+                labels(&offer[0]).await,
+                ["Stalls, row A, seat 1", "Stalls, row A, seat 2"]
+            );
+            assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_of_a_ticket_type_loaded_before_it_had_seats_takes_none() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hall = Venue::create().name("Town Hall").await.unwrap();
+            let stalls = hall.sections().create().name("Stalls").await.unwrap();
+            stalls.add_row("A", 1..=4).await.unwrap();
+            assert_eq!(ga.add_seats(&stalls).await.unwrap(), 4);
+            let stale = Tickets::hold(&ga, 1).await.unwrap_err();
+            assert!(stale.to_string().contains("load it again"), "{stale}");
+            let seated = fresh(&ga).await;
+            assert_eq!(seated.capacity, 4);
+            let hold = Tickets::hold(&seated, 1).await.unwrap();
+            assert_eq!(labels(&hold).await.len(), 1);
+            assert_eq!(consistent(&seated).await.unwrap(), Ok(()));
         })
         .await;
 }

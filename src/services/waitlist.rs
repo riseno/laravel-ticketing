@@ -166,6 +166,8 @@ impl<'a> Waitlist<'a> {
             let spec = Spec {
                 ticket_type: ticket_type.clone(),
                 quantity: entry.quantity,
+                seats: None,
+                accessible: false,
                 user: Some(entry.user_id),
                 seconds: i64::try_from(lasts.as_secs()).unwrap_or(i64::MAX),
                 waitlist_entry: Some(entry.id),
@@ -197,7 +199,11 @@ impl<'a> Waitlist<'a> {
                         )
                         .await?;
                     }
-                    Some(Error::SoldOut { .. } | Error::NotOnSale { .. }) => {
+                    Some(
+                        Error::SoldOut { .. }
+                        | Error::NotOnSale { .. }
+                        | Error::NoSeatsTogether { .. },
+                    ) => {
                         WaitlistEntry::transition(
                             entry.id,
                             WaitlistStatus::Offered,

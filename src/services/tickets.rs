@@ -4,7 +4,8 @@ use serde::Serialize;
 use crate::models::hold::{self, HoldRecord, HoldRequest, HoldStatus};
 use crate::models::ticket;
 use crate::{
-    CheckIn, Event, Order, Pool, Ticket, TicketType, WaitlistEntry, WaitlistStatus, payments,
+    CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, WaitlistEntry,
+    WaitlistStatus, payments,
 };
 
 /// Where ticketing starts: holds, check-ins, the sweeper and stats.
@@ -32,6 +33,23 @@ impl Tickets {
     /// ```
     pub const fn hold(ticket_type: &TicketType, quantity: i64) -> HoldRequest<'_> {
         HoldRequest::new(ticket_type, quantity)
+    }
+
+    /// Start holding these seats of a ticket type with seats, by their ids, as the seat map gives
+    /// them: one ticket each. Awaiting it holds every one of them or none, and fails with
+    /// [`Error::SeatTaken`](crate::Error::SeatTaken), naming the seats another buyer has, on any
+    /// number of servers.
+    ///
+    /// ```no_run
+    /// # async fn example(reserved: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = laravel_ticketing::Tickets::hold_seats(&reserved, [12, 13]).for_user(&user).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn hold_seats(
+        ticket_type: &TicketType,
+        seats: impl IntoIterator<Item = i64>,
+    ) -> HoldRequest<'_> {
+        HoldRequest::of_seats(ticket_type, seats)
     }
 
     /// Start checking in the ticket in a scanned QR payload. Awaiting it admits the ticket once:
@@ -197,7 +215,8 @@ pub struct Stats {
 }
 
 /// Whether the ticket type's counters agree with its rows: `held` is what its active holds
-/// hold, and `sold` and `held` together don't pass capacity. A load test's check.
+/// hold, `sold` and `held` together don't pass capacity, and with seats, its seats held, sold and
+/// on sale are its `held`, `sold` and `capacity`. A load test's check.
 #[doc(hidden)]
 pub async fn consistent(ticket_type: &TicketType) -> laravel::Result<Result<(), String>> {
     let fresh = TicketType::find_or_fail(ticket_type.id).await?;
@@ -211,6 +230,21 @@ pub async fn consistent(ticket_type: &TicketType) -> laravel::Result<Result<(), 
             "{}: held {} (its holds say {held}), sold {}, capacity {}",
             fresh.name, fresh.held, fresh.sold, fresh.capacity
         )));
+    }
+    if fresh.seated {
+        let seats = fresh.seats();
+        let count = |status| seats.clone().filter(EventSeat::status.eq(status)).count();
+        let (held, sold) = (
+            count(SeatStatus::Held).await?,
+            count(SeatStatus::Sold).await?,
+        );
+        let seats = seats.count().await?;
+        if (held, sold, seats) != (fresh.held as u64, fresh.sold as u64, fresh.capacity as u64) {
+            return Ok(Err(format!(
+                "{}: held {}, sold {} and capacity {}, but its seats say {held}, {sold} and {seats}",
+                fresh.name, fresh.held, fresh.sold, fresh.capacity
+            )));
+        }
     }
     Ok(Ok(()))
 }

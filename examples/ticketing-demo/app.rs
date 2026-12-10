@@ -226,7 +226,7 @@ pub async fn show_hold(
 ) -> laravel::Result<View> {
     let hold = their_hold(&user, id).await?;
     let ticket_type = TicketType::find_or_fail(hold.ticket_type_id).await?;
-    let subtotal = hold.subtotal().to_string();
+    let subtotal = hold.subtotal.to_string();
     Ok(view("demo::hold", data! { hold, ticket_type, subtotal }))
 }
 

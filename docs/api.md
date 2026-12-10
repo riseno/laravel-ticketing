@@ -1,6 +1,6 @@
 # API reference
 
-Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Ticket`, `TicketType`, `TicketingError` and `Tickets`. Each item's doc comment has an example.
+Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Seat`, `Section`, `Ticket`, `TicketType`, `TicketingError`, `Tickets` and `Venue`. Each item's doc comment has an example.
 
 ## Setup
 
@@ -17,18 +17,22 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`; `max_per_user` caps a user across its types |
-| `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()` |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `venue()`, `seat_map()`; `max_per_user` caps a user across its types |
+| `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`; codes are stored in capitals |
-| `HoldRecord` | `ticketing_holds` | `subtotal()`; `Hold` wraps it |
+| `HoldRecord` | `ticketing_holds` | `seats()`; `subtotal`, what checkout charges, each seat at its own price; `Hold` wraps it |
 | `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back |
-| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()` |
+| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()`; `seat_id` and `seat_label` for a seat, `price`, which weighs its refund share |
 | `Refund` | `ticketing_refunds` | `tickets()`, `order()`; `amount`, `quantity`, `reason`, `status`, `last_error` |
 | `WaitlistEntry` | `ticketing_waitlist_entries` | `hold()` |
+| `Venue` | `ticketing_venues` | `sections()` |
+| `Section` | `ticketing_sections` | `seats()`, `add_row(name, numbers)`: an `AddRow` with `.accessible(numbers)`, `.companion(numbers)`, awaited for the row's `Seat`s |
+| `Seat` | `ticketing_seats` | `row`, `number`, `label`, `row_index`, `position`, `rank` (lower is better), `accessible`, `companion`, `x` and `y` in its section |
+| `EventSeat` | `ticketing_event_seats` | One per event and seat on sale: `ticket_type_id`, its own `price`, `rank`, `status`, `hold_id`, `held_price` |
 
-Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`).
+Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`), `SeatStatus` (`Available`, `Held`, `Sold`).
 
 `Money { amount, currency }`: `Money::new(amount, currency)`, `Money::usd(cents)`, `Money::eur(cents)`, `with_amount(n)`, `times(n)`, and `Display` as `49.00 USD`. A model field `price: Money` is the columns `price_amount` and `price_currency`.
 
@@ -36,7 +40,10 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 
 | Item | What it does |
 | --- | --- |
-| `Tickets::hold(&ticket_type, quantity)` | A `HoldRequest`: `.for_user(&user)`, `.expires_in(span)`, then await for a `Hold` |
+| `Tickets::hold(&ticket_type, quantity)` | A `HoldRequest`: `.for_user(&user)`, `.expires_in(span)`, `.accessible()`, then await for a `Hold`. For a ticket type with seats, the best side by side |
+| `Tickets::hold_seats(&ticket_type, seat_ids)` | A `HoldRequest` for these seats, one ticket each: all of them, or a refusal |
+| `ticket_type.add_seats(&section)` | An `AddSeats`: `.rows(names)`, `.price(money)`, then await for how many went on sale; those on sale already are left as they are |
+| `event.seat_map()` | A `SeatMap { event_id, venue_id, sections }` of `MapSection { id, name, rows }`, `MapRow { name, seats }` and `MapSeat { id, number, label, x, y, accessible, companion, ticket_type_id, price, status }`, with `is_available()`; it serializes to JSON |
 | `Hold<Unpaid>` | `checkout()`, `release()`, `pay(payment)`, `Hold::find_active(id)`; dereferences to `HoldRecord` |
 | `Hold<Paid>` | `order()`, `issue()`, which returns the tickets once |
 | `Unpaid`, `Paid` | The hold's states |
@@ -112,6 +119,12 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `TicketsUsed { order, action }` | 409 | A refund or cancellation with a checked-in ticket |
 | `RefundTooLarge { order, requested, refundable }` | 422 | An amount past what the order has left to refund |
 | `InvalidRefund { order, message }` | 422 | No tickets named, a ticket of another order, or an amount of nothing or in another currency |
+| `SeatTaken { seats }` | 409 | Chosen seats another buyer holds or bought, by label |
+| `SeatNotForSale { ticket_type, seat }` | 422 | A seat the ticket type doesn't sell for its event, or a seat for a type without seats |
+| `NoSeatsTogether { ticket_type, requested, accessible }` | 409 | No block of that many side by side is left, with an accessible seat when asked |
+| `AccessibleSeat { seat }` | 422 | A chosen accessible seat, without `.accessible()` |
+| `CompanionSeat { seat }` | 422 | A chosen companion seat, without an accessible seat |
+| `InvalidSeats { message }` | 422 | A row without seats or named twice, seats of another venue, a price in another currency, or seats for a ticket type that sold without them |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |
@@ -143,4 +156,4 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ## Tables
 
-`ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`.
+`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`.

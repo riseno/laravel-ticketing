@@ -210,7 +210,7 @@ impl<'a> Checkout<'a> {
             Some(order) => order,
             None => {
                 hold::live(hold.id).await??;
-                let subtotal = hold.subtotal();
+                let subtotal = hold.subtotal.clone();
                 let (discount, promo) = match &self.promo {
                     Some(code) => {
                         let promo = PromoCode::claim(hold.event_id, code).await?;
