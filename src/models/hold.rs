@@ -9,7 +9,7 @@ use laravel::time::{ExactDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::database::clock;
-use crate::database::stock::{self, OverLimit, Short, Stock};
+use crate::database::stock::{self, OverLimit, Stock};
 use crate::events::{HoldExpired, HoldReleased, TicketsHeld, outbox};
 use crate::services::batcher;
 use crate::{
@@ -375,20 +375,98 @@ pub(crate) struct Spec {
     pub waitlist_entry: Option<i64>,
 }
 
-/// Make a hold in the caller's transaction: take the stock from the ticket type and its pool,
-/// count it against the user's limit, price it, and record [`TicketsHeld`]. The stock comes
-/// first, so on SQLite the transaction's first statement takes the write lock.
+/// Make a hold in the caller's transaction, as a batch of one: see [`reserve_all`].
 pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
-    let ticket_type = &spec.ticket_type;
-    let stock = Stock::of(ticket_type);
-    if let Err(short) = stock.hold(spec.quantity).await? {
-        return Err(sold_out(ticket_type, spec.quantity, short).await?.into());
+    let mut results = reserve_all(std::slice::from_ref(spec)).await?;
+    results
+        .pop()
+        .unwrap_or_else(|| Err(laravel::Error::msg("the hold wasn't made; hold again")))
+}
+
+/// Make holds of one ticket type's stock in the caller's transaction, each as it would be made
+/// alone, one after another in the order given, and return each hold or its refusal.
+///
+/// First, one conditional update takes the stock for all of them, ticket type then pool, so on
+/// SQLite the transaction's first statement takes the write lock. When there isn't that much, a
+/// hold alone is refused, and for several the rows are locked and read, and what's left is shared
+/// out first come, first served: each hold that fits gets its tickets, and one that doesn't is
+/// [`Error::SoldOut`] without stopping a smaller one behind it. Each hold is counted against its
+/// user's limits on its own, and one refused takes no stock. The holds and their [`TicketsHeld`]
+/// events are then one insert each. A whole batch fails only with [`Error::NotOnSale`], or a
+/// database error, which rolls the transaction back.
+pub(crate) async fn reserve_all(
+    specs: &[Spec],
+) -> laravel::Result<Vec<laravel::Result<HoldRecord>>> {
+    let Some(first) = specs.first() else {
+        return Ok(Vec::new());
+    };
+    let stock = Stock::of(&first.ticket_type);
+    // Saturating, so holds asking for absurd numbers are refused one by one below...
+    let total = specs
+        .iter()
+        .map(|spec| spec.quantity)
+        .fold(0, i64::saturating_add);
+    let (taken, mut left) = if stock.hold(total).await? {
+        (total, total)
+    } else if let [spec] = specs {
+        // A hold alone that doesn't fit has nothing to share, so it needs no lock, and what's
+        // left is only for its refusal...
+        (0, stock.available(false).await?.min(spec.quantity - 1))
+    } else {
+        (0, stock.available(true).await?)
+    };
+    let mut outcomes = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let ticket_type = &spec.ticket_type;
+        if spec.quantity > left {
+            outcomes.push(Err(Error::SoldOut {
+                ticket_type: ticket_type.name.clone(),
+                requested: spec.quantity,
+                available: left,
+            }));
+            continue;
+        }
+        if let Some(user) = spec.user
+            && let Err(over) = stock::count_purchase(ticket_type, user, spec.quantity, true).await?
+        {
+            outcomes.push(Err(over_limit(ticket_type, over).await?));
+            continue;
+        }
+        left -= spec.quantity;
+        outcomes.push(Ok(spec));
     }
-    if let Some(user) = spec.user
-        && let Err(over) = stock::count_purchase(ticket_type, user, spec.quantity, true).await?
-    {
-        return Err(over_limit(ticket_type, over).await?.into());
+    let granted: Vec<&Spec> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok().copied())
+        .collect();
+    // Give back what the batch took and doesn't hold, or take what it shared out...
+    let held: i64 = granted.iter().map(|spec| spec.quantity).sum();
+    if held < taken {
+        stock.release(taken - held).await?;
+    } else if held > taken && !stock.hold(held - taken).await? {
+        return Err(laravel::Error::msg(
+            "the stock changed while its rows were locked; hold again",
+        ));
     }
+    let mut records = write_holds(&granted).await?.into_iter();
+    Ok(outcomes
+        .into_iter()
+        .map(|outcome| match outcome {
+            Ok(_) => records
+                .next()
+                .ok_or_else(|| laravel::Error::msg("a hold wasn't written; hold again")),
+            Err(refusal) => Err(refusal.into()),
+        })
+        .collect())
+}
+
+/// Write the holds that got their stock, priced once for all of them, and their [`TicketsHeld`]
+/// events, and return their rows in the same order.
+async fn write_holds(specs: &[&Spec]) -> laravel::Result<Vec<HoldRecord>> {
+    let Some(first) = specs.first() else {
+        return Ok(Vec::new());
+    };
+    let ticket_type = &first.ticket_type;
     let Some(price) = ticket_type.current_price().await? else {
         return Err(Error::NotOnSale {
             ticket_type: ticket_type.name.clone(),
@@ -396,9 +474,10 @@ pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
         .into());
     };
     let now = clock::now()?;
-    let id = db::table(HOLDS)
-        .insert_get_id(
-            values! {
+    let rows = specs
+        .iter()
+        .map(|spec| {
+            Ok(values! {
                 event_id: ticket_type.event_id,
                 ticket_type_id: ticket_type.id,
                 user_id: spec.user,
@@ -409,21 +488,32 @@ pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
                 expires_at: clock::later(spec.seconds)?,
                 waitlist_entry_id: spec.waitlist_entry,
                 created_at: now.clone(),
-                updated_at: now,
-            },
-            "id",
-        )
+                updated_at: now.clone(),
+            })
+        })
+        .collect::<laravel::Result<Vec<_>>>()?;
+    db::table(HOLDS).insert(rows).await?;
+    // A ticket type's holds are only written after its stock is taken, under its row lock, so
+    // these are its newest, numbered in the order they were inserted...
+    let mut records = HoldRecord::query()
+        .filter(HoldRecord::ticket_type_id.eq(ticket_type.id))
+        .order_by(HoldRecord::id.desc())
+        .limit(specs.len() as u64)
+        .get()
         .await?;
-    let record = HoldRecord::find_or_fail(id).await?;
-    outbox::record(&TicketsHeld {
-        id: outbox::id(),
-        hold_id: record.id,
-        ticket_type_id: record.ticket_type_id,
-        user_id: record.user_id,
-        quantity: record.quantity,
-    })
-    .await?;
-    Ok(record)
+    records.reverse();
+    let events: Vec<TicketsHeld> = records
+        .iter()
+        .map(|record| TicketsHeld {
+            id: outbox::id(),
+            hold_id: record.id,
+            ticket_type_id: record.ticket_type_id,
+            user_id: record.user_id,
+            quantity: record.quantity,
+        })
+        .collect();
+    outbox::record_all(&events).await?;
+    Ok(records)
 }
 
 /// The refusal for a limit the hold would pass, with what the user had.
@@ -442,28 +532,6 @@ async fn over_limit(ticket_type: &TicketType, over: OverLimit) -> laravel::Resul
                 already,
             }
         }
-    })
-}
-
-/// The refusal for stock that ran short, with what's left.
-async fn sold_out(
-    ticket_type: &TicketType,
-    requested: i64,
-    short: Short,
-) -> laravel::Result<Error> {
-    let available = match short {
-        Short::TicketType => ticket_type
-            .fresh()
-            .await?
-            .map_or(0, |fresh| fresh.available()),
-        Short::Pool(pool) => crate::Pool::find(pool)
-            .await?
-            .map_or(0, |pool| pool.available()),
-    };
-    Ok(Error::SoldOut {
-        ticket_type: ticket_type.name.clone(),
-        requested,
-        available: available.max(0),
     })
 }
 

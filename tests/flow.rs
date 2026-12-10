@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    Cluster, WEBHOOK_SECRET, buy, cluster, concert, configure, fresh, outbox, refused, run_out,
-    user,
+    Cluster, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure, fresh, outbox,
+    refused, run_out, user,
 };
 use laravel::db::{self, col, values};
 use laravel::event;
@@ -246,6 +246,135 @@ async fn price_tiers_price_holds_in_their_window_and_close_the_sale_outside_it()
                 }
             );
             assert_eq!(fresh(&later).await.held, 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt() {
+    let cluster = cluster_with(1, |builder, _| {
+        builder.with_env("TICKETING_BATCH_HOLDS", "true")
+    })
+    .await;
+    cluster
+        .on(0, async || {
+            let (taylor, abigail) = (user("Taylor").await, user("Abigail").await);
+            let concert = Event::create()
+                .name("Rust Fest")
+                .max_per_user(3)
+                .await
+                .unwrap();
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("GA")
+                .capacity(4)
+                .price(Money::usd(4900))
+                .max_per_user(2)
+                .await
+                .unwrap();
+            let vip = concert
+                .ticket_types()
+                .create()
+                .name("VIP")
+                .capacity(10)
+                .price(Money::usd(14900))
+                .await
+                .unwrap();
+
+            let hold = Tickets::hold(&ga, 2).for_user(&taylor).await.unwrap();
+            assert_eq!((hold.user_id, hold.quantity), (Some(taylor.id), 2));
+            assert_eq!(hold.unit_price, Money::usd(4900));
+            assert!(hold.expires_at > laravel::now().plus(9.minutes()).timestamp());
+            assert_eq!(
+                refused(Tickets::hold(&ga, 1).for_user(&taylor).await),
+                Error::UserLimitExceeded {
+                    ticket_type: "GA".into(),
+                    max: 2,
+                    already: 2
+                }
+            );
+            assert_eq!(
+                refused(Tickets::hold(&vip, 2).for_user(&taylor).await),
+                Error::EventLimitExceeded {
+                    event: "Rust Fest".into(),
+                    max: 3,
+                    already: 2
+                }
+            );
+            assert_eq!(
+                refused(Tickets::hold(&ga, 3).for_user(&abigail).await),
+                Error::SoldOut {
+                    ticket_type: "GA".into(),
+                    requested: 3,
+                    available: 2
+                }
+            );
+            vip.price_tiers()
+                .create()
+                .name("Later")
+                .price(Money::usd(9900))
+                .starts_at(hours(5))
+                .await
+                .unwrap();
+            assert!(Tickets::hold(&vip, 1).await.unwrap_err().is_not_on_sale());
+
+            // A refusal took nothing, though the batch it was in was committed...
+            assert_eq!((fresh(&ga).await.held, fresh(&vip).await.held), (2, 0));
+            let counted: Vec<i64> = db::table("ticketing_purchases")
+                .filter(col("user_id").eq(taylor.id))
+                .order_by("ticket_type_id")
+                .pluck("quantity")
+                .await
+                .unwrap();
+            assert_eq!(counted, [2, 0]);
+            assert_eq!(outbox("TicketsHeld").await, 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_payment_whose_pool_sold_out_is_refunded_and_takes_nothing_from_its_ticket_type() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let venue = concert
+                .pools()
+                .create()
+                .name("Venue")
+                .capacity(2)
+                .await
+                .unwrap();
+            let mut types = Vec::new();
+            for name in ["GA", "VIP"] {
+                types.push(
+                    concert
+                        .ticket_types()
+                        .create()
+                        .name(name)
+                        .capacity(2)
+                        .price(Money::usd(4900))
+                        .pool(&venue)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let late = Tickets::hold(&types[0], 2).await.unwrap();
+            let checkout = late.checkout().await.unwrap();
+            run_out(late.id).await;
+            Tickets::sweep().await.unwrap();
+            let _someone_else = Tickets::hold(&types[1], 2).await.unwrap();
+
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Refunded);
+            assert_eq!(
+                (fresh(&types[0]).await.sold, fresh(&types[0]).await.held),
+                (0, 0)
+            );
+            let venue = venue.fresh().await.unwrap().unwrap();
+            assert_eq!((venue.sold, venue.held), (0, 2));
         })
         .await;
 }

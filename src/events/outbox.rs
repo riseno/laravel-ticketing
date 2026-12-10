@@ -16,14 +16,23 @@ const LEASE: i64 = 60;
 
 /// Write `event` to the outbox, in the caller's transaction.
 pub(crate) async fn record<E: TicketingEvent>(event: &E) -> laravel::Result<()> {
-    db::table(OUTBOX)
-        .insert(values! {
-            event_id: event.id(),
-            name: E::NAME,
-            payload: serde_json::to_string(event)?,
-            created_at: clock::now()?,
+    record_all(std::slice::from_ref(event)).await
+}
+
+/// Write `events` to the outbox in one insert, in the caller's transaction.
+pub(crate) async fn record_all<E: TicketingEvent>(events: &[E]) -> laravel::Result<()> {
+    let rows = events
+        .iter()
+        .map(|event| {
+            Ok(values! {
+                event_id: event.id(),
+                name: E::NAME,
+                payload: serde_json::to_string(event)?,
+                created_at: clock::now()?,
+            })
         })
-        .await?;
+        .collect::<laravel::Result<Vec<_>>>()?;
+    db::table(OUTBOX).insert(rows).await?;
     Ok(())
 }
 

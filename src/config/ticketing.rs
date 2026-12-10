@@ -19,8 +19,8 @@ pub struct TicketingConfig {
     #[env("TICKETING_WAITLIST_HOLD_MINUTES", minutes, default = 15)]
     pub waitlist_hold_for: ExactDuration,
     /// Whether each server funnels its holds of a ticket type through one task that writes them
-    /// in batches, read from `TICKETING_BATCH_HOLDS`. It cuts contention in a rush; the database
-    /// enforces every limit either way.
+    /// in batches, one stock update per batch, read from `TICKETING_BATCH_HOLDS`. It cuts the time
+    /// a rush waits on the ticket type's row; the database enforces every limit either way.
     #[env("TICKETING_BATCH_HOLDS", default = false)]
     pub batch_holds: bool,
     /// The key that signs QR codes, read from `TICKETING_QR_KEY`. Without it, the key comes from

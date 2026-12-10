@@ -1,10 +1,12 @@
 //! The optional single writer per ticket type, which `TICKETING_BATCH_HOLDS` turns on. Each
 //! server funnels its holds of a ticket type through one task, which writes the holds waiting for
-//! it in one transaction, each in a savepoint of its own. The ticket type's row is locked once
-//! and committed once per batch instead of once per hold, so a rush waits less on that row.
+//! it in one transaction with [`hold::reserve_all`]: one conditional update takes the stock for
+//! the whole batch, the holds and their events are one insert each, and when the stock runs out
+//! in the batch, what's left goes to its holds first come, first served. The ticket type's row is
+//! locked for one short transaction per batch instead of one per hold, so a rush waits less on it.
 //!
-//! It's a speed-up only: every hold still runs the same conditional updates, so the database
-//! enforces every limit, across servers, whether it's on or off.
+//! It's a speed-up only: a hold made without it is a batch of one, through the same function, so
+//! the database enforces every limit, across servers, whether it's on or off.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,6 +14,7 @@ use std::sync::Mutex;
 use laravel::db;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::database::stock::Stock;
 use crate::models::hold::{self, HoldRecord, Spec};
 
 /// The most holds one transaction writes.
@@ -19,10 +22,11 @@ const BATCH: usize = 64;
 
 type Reply = oneshot::Sender<laravel::Result<HoldRecord>>;
 
-/// The server's writers, one per ticket type, each started on the first hold of its ticket type.
+/// The server's writers, one per ticket type and pool, each started on the first hold of its
+/// stock.
 #[derive(Default)]
 pub(crate) struct Batcher {
-    lanes: Mutex<HashMap<i64, mpsc::UnboundedSender<(Spec, Reply)>>>,
+    lanes: Mutex<HashMap<Stock, mpsc::UnboundedSender<(Spec, Reply)>>>,
 }
 
 /// Make the hold through this server's writer for its ticket type.
@@ -32,8 +36,8 @@ pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
     let mut request = (spec, reply);
     // A writer whose runtime ended is replaced...
     for _ in 0..2 {
-        let lane = batcher.lane(request.0.ticket_type.id);
-        match lane.send(request) {
+        let stock = Stock::of(&request.0.ticket_type);
+        match batcher.lane(stock).send(request) {
             Ok(()) => {
                 return answer.await.unwrap_or_else(|_| {
                     Err(laravel::Error::msg(
@@ -42,7 +46,7 @@ pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
                 });
             }
             Err(mpsc::error::SendError(returned)) => {
-                batcher.forget(returned.0.ticket_type.id);
+                batcher.forget(stock);
                 request = returned;
             }
         }
@@ -53,13 +57,13 @@ pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
 }
 
 impl Batcher {
-    fn lane(&self, ticket_type: i64) -> mpsc::UnboundedSender<(Spec, Reply)> {
+    fn lane(&self, stock: Stock) -> mpsc::UnboundedSender<(Spec, Reply)> {
         let mut lanes = self
             .lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         lanes
-            .entry(ticket_type)
+            .entry(stock)
             .or_insert_with(|| {
                 let (sender, receiver) = mpsc::unbounded_channel();
                 drop(laravel::task::spawn(write(receiver)));
@@ -68,11 +72,11 @@ impl Batcher {
             .clone()
     }
 
-    fn forget(&self, ticket_type: i64) {
+    fn forget(&self, stock: Stock) {
         self.lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&ticket_type);
+            .remove(&stock);
     }
 }
 
@@ -81,30 +85,20 @@ async fn write(mut receiver: mpsc::UnboundedReceiver<(Spec, Reply)>) {
     let mut batch = Vec::with_capacity(BATCH);
     while receiver.recv_many(&mut batch, BATCH).await > 0 {
         let (specs, replies): (Vec<Spec>, Vec<Reply>) = batch.drain(..).unzip();
-        let written = db::transaction_with_attempts(5, async |_| {
-            let mut results = Vec::with_capacity(specs.len());
-            for spec in &specs {
-                match db::transaction(async |_| hold::reserve(spec).await).await {
-                    // A refusal stays this hold's; a database error fails the batch, to retry...
-                    Err(error) if crate::Error::from_laravel(&error).is_none() => {
-                        return Err(error);
-                    }
-                    result => results.push(result),
-                }
-            }
-            Ok(results)
-        })
-        .await;
-        match written {
+        match db::transaction_with_attempts(5, async |_| hold::reserve_all(&specs).await).await {
             Ok(results) => {
                 for (reply, result) in replies.into_iter().zip(results) {
                     let _ = reply.send(result);
                 }
             }
+            // A refusal of the whole batch, such as `NotOnSale`, is each hold's...
             Err(error) => {
-                let message = error.to_string();
+                let refusal = crate::Error::from_laravel(&error);
                 for reply in replies {
-                    let _ = reply.send(Err(laravel::Error::msg(message.clone())));
+                    let _ = reply.send(Err(refusal.clone().map_or_else(
+                        || laravel::Error::msg(error.to_string()),
+                        laravel::Error::from,
+                    )));
                 }
             }
         }

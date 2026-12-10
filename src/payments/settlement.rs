@@ -47,7 +47,7 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         }
         HoldStatus::Paid => return Ok(Settled::Already(order)),
         HoldStatus::Expired | HoldStatus::Released => {
-            if stock.sell(hold.quantity).await?.is_err() {
+            if !stock.sell(hold.quantity).await? {
                 db::table(order::ORDERS)
                     .filter(col("id").eq(order.id) & col("status").eq(from))
                     .update(values! {

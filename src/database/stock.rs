@@ -12,17 +12,10 @@ const PURCHASES: &str = "ticketing_purchases";
 const EVENT_PURCHASES: &str = "ticketing_event_purchases";
 
 /// Where a hold's stock comes from: a ticket type, and the pool it shares, if any.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stock {
     pub ticket_type: i64,
     pub pool: Option<i64>,
-}
-
-/// Which counter ran short when stock couldn't be taken.
-#[derive(Debug)]
-pub(crate) enum Short {
-    TicketType,
-    Pool(i64),
 }
 
 impl Stock {
@@ -34,38 +27,58 @@ impl Stock {
         }
     }
 
-    /// Move `quantity` from available to held, if that many are available on both.
-    pub(crate) async fn hold(self, quantity: i64) -> laravel::Result<Result<(), Short>> {
+    /// Move `quantity` from available to held, if that many are available on both. Says whether
+    /// it did; when it didn't, neither counter changed.
+    pub(crate) async fn hold(self, quantity: i64) -> laravel::Result<bool> {
         self.take(quantity, "held").await
     }
 
     /// Move `quantity` from available to sold, for a payment whose hold had already given its
-    /// stock back.
-    pub(crate) async fn sell(self, quantity: i64) -> laravel::Result<Result<(), Short>> {
+    /// stock back. Says whether it did, as [`Stock::hold`] does.
+    pub(crate) async fn sell(self, quantity: i64) -> laravel::Result<bool> {
         self.take(quantity, "sold").await
     }
 
-    async fn take(self, quantity: i64, column: &'static str) -> laravel::Result<Result<(), Short>> {
+    async fn take(self, quantity: i64, column: &'static str) -> laravel::Result<bool> {
         let available = db::raw!("capacity - sold - held >= {quantity}");
-        let taken = db::table(TYPES)
-            .filter(col("id").eq(self.ticket_type))
-            .filter(available.clone())
-            .increment(column, quantity)
-            .await?;
-        if taken == 0 {
-            return Ok(Err(Short::TicketType));
-        }
-        if let Some(pool) = self.pool {
-            let taken = db::table(POOLS)
-                .filter(col("id").eq(pool))
-                .filter(available)
+        for (table, id) in self.rows() {
+            let taken = db::table(table)
+                .filter(col("id").eq(id))
+                .filter(available.clone())
                 .increment(column, quantity)
                 .await?;
             if taken == 0 {
-                return Ok(Err(Short::Pool(pool)));
+                // The pool ran short after the ticket type gave: the ticket type takes it back...
+                if table == POOLS {
+                    db::table(TYPES)
+                        .filter(col("id").eq(self.ticket_type))
+                        .decrement(column, quantity)
+                        .await?;
+                }
+                return Ok(false);
             }
         }
-        Ok(Ok(()))
+        Ok(true)
+    }
+
+    /// What's left to take: the ticket type's, or its pool's if that's less. With `lock`, both
+    /// rows stay locked until the transaction ends, taken by a write as every other change to them
+    /// takes them: PostgreSQL's `FOR UPDATE` would also wait on the key-share locks its foreign key
+    /// checks put on the pool, and two transactions waiting on each other's would deadlock.
+    pub(crate) async fn available(self, lock: bool) -> laravel::Result<i64> {
+        let mut left = i64::MAX;
+        for (table, id) in self.rows() {
+            let mut row = db::table(table).filter(col("id").eq(id));
+            if lock {
+                row.clone().update(values! { held: col("held") }).await?;
+                // A locking read sees what's committed, where MySQL's plain read would see the
+                // transaction's snapshot...
+                row = row.shared_lock();
+            }
+            let available: Option<i64> = row.value(db::raw!("capacity - sold - held")).await?;
+            left = left.min(available.unwrap_or(0));
+        }
+        Ok(left.max(0))
     }
 
     /// Give `quantity` held back to available, as a hold expires or is released.
@@ -126,7 +139,7 @@ pub(crate) enum OverLimit {
 
 /// Count `quantity` more against a user's limits, the ticket type's and then its event's, unless
 /// `limited` and it would pass one. Each count is a row of its own, unique per user, and one
-/// conditional update.
+/// conditional update. A refusal counts nothing, so a batch can carry on past it.
 pub(crate) async fn count_purchase(
     ticket_type: &TicketType,
     user: i64,
@@ -136,19 +149,19 @@ pub(crate) async fn count_purchase(
     db::table(PURCHASES)
         .insert_or_ignore(values! { ticket_type_id: ticket_type.id, user_id: user, quantity: 0 })
         .await?;
-    let mine = db::table(PURCHASES)
+    let of_type = db::table(PURCHASES)
         .filter(col("ticket_type_id").eq(ticket_type.id) & col("user_id").eq(user));
     let within = (ticket_type.max_per_user)
         .filter(|_| limited)
         .map(|max| col("quantity").le(max - quantity));
-    if mine
+    if of_type
         .clone()
         .filter(within)
         .increment("quantity", quantity)
         .await?
         == 0
     {
-        let already: Option<i64> = mine.value("quantity").await?;
+        let already: Option<i64> = of_type.value("quantity").await?;
         return Ok(Err(OverLimit::TicketType {
             already: already.unwrap_or(0),
         }));
@@ -157,7 +170,7 @@ pub(crate) async fn count_purchase(
     db::table(EVENT_PURCHASES)
         .insert_or_ignore(values! { event_id: event, user_id: user, quantity: 0 })
         .await?;
-    let mine =
+    let of_event =
         db::table(EVENT_PURCHASES).filter(col("event_id").eq(event) & col("user_id").eq(user));
     // The event's limit as the database has it now, so one set after sales began counts too...
     let within = limited.then(|| {
@@ -165,14 +178,15 @@ pub(crate) async fn count_purchase(
             "quantity + {quantity} <= COALESCE((SELECT max_per_user FROM ticketing_events WHERE id = {event}), quantity + {quantity})"
         )
     });
-    if mine
+    if of_event
         .clone()
         .filter(within)
         .increment("quantity", quantity)
         .await?
         == 0
     {
-        let already: Option<i64> = mine.value("quantity").await?;
+        let already: Option<i64> = of_event.value("quantity").await?;
+        of_type.decrement("quantity", quantity).await?;
         return Ok(Err(OverLimit::Event {
             already: already.unwrap_or(0),
         }));

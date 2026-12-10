@@ -175,3 +175,40 @@ order.refunds().get().await?;                                  // every refund o
 - **Per-event limits** count in `ticketing_event_purchases (event_id, user_id)` unique, with
   `UPDATE .. SET quantity = quantity + n WHERE quantity + n <= (the event's max_per_user)`, in the
   hold's transaction after the type's count. A refusal is `Error::EventLimitExceeded`.
+
+## Pass 2, step 2: one statement per batch
+
+Drafted before the code. Nothing changes for the caller: `TICKETING_BATCH_HOLDS=true` still turns
+the batcher on, it's still off by default, and `Tickets::hold(..)` reads the same either way.
+
+```shell
+TICKETING_BATCH_HOLDS=true   # each server writes its holds of a ticket type in batches
+```
+
+What changes is what a batch costs. Each server's writer for a ticket type takes the holds
+waiting for it, up to 64, and writes them in one transaction:
+
+1. **One conditional update takes the stock for the whole batch**: `UPDATE ticketing_ticket_types
+   SET held = held + {total} WHERE id = ? AND capacity - sold - held >= {total}`, then the same on
+   the pool. In a rush that isn't the last of the stock, that's all the stock costs.
+2. **When stock runs out in the batch**, the update takes nothing, the writer reads what's left
+   with the rows locked (`FOR UPDATE`), and shares it out first come, first served: each hold, in
+   the order it reached the server, gets its tickets if they fit in what's left, and is
+   `SoldOut { available }` with what was left at its turn if not. A hold that doesn't fit doesn't
+   stop a smaller one behind it, so the batch ends as if its holds had been made one by one.
+3. **Each hold's limits are still its own**: the per-type and per-event counts for its user are
+   the same conditional updates as before, per hold, and a hold refused by its limit takes no
+   stock, so the next in the batch can have it.
+4. **The holds and their `TicketsHeld` events are one insert each**, and read back in one query.
+
+So a batch of 64 costs about six statements instead of six per hold, and the ticket type's row
+lock is held for one short transaction instead of 64. A hold made without the batcher is a batch
+of one, through the same function, so servers with it on and off share a database safely: every
+write is the same conditional SQL, in the same lock order (ticket type, pool, the user's counts).
+
+| Race | Guard |
+| --- | --- |
+| Batches on several servers, and unbatched holds, for the last tickets | the same `capacity - sold - held >= n` update for every batch, of one or 64, backed by `CHECK (sold + held <= capacity)` |
+| Stock running out in a batch | the share-out runs under the ticket type's and pool's row locks, read `FOR UPDATE` |
+| A batch's holds read back | holds of a ticket type are only inserted under its row lock, so the batch's are its newest |
+| One user's holds in a batch and on another server | each hold's own conditional count, as without the batcher |

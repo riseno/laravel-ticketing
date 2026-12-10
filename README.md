@@ -213,6 +213,7 @@ The database is the only thing servers share, so any of them can serve any reque
 | Race | What decides it |
 | --- | --- |
 | Buyers for the last tickets | `UPDATE ... WHERE capacity - sold - held >= n`, on the type and its pool, backed by `CHECK (sold + held <= capacity)` |
+| Stock running out in a batch of holds | what's left read under the type's and pool's row locks, and shared out in the order the holds came |
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
 | A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
 | A payment as its hold expires | both move the hold with `WHERE status = 'active'`, the hold's row locked first |
@@ -227,7 +228,7 @@ The database is the only thing servers share, so any of them can serve any reque
 
 `ticketing:sweep` runs every minute in the scheduler. It's safe on every server at once, so it doesn't need `on_one_server`. A server that stops mid-checkout leaves its hold and order in the database: the buyer's retry on another server finds the order and the same Stripe session, and Stripe's webhook names the order even if the session's id was never saved.
 
-`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes them in batches, a transaction with a savepoint per hold. The database still enforces every limit, so servers with it on and off can share a database.
+`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds and their events are one insert each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it, and each hold's limits per user are still its own. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
@@ -237,8 +238,6 @@ The load test runs three instances in one process on PostgreSQL 16, in CI's `loa
 | --- | --- | --- | --- | --- |
 | off | 4.22 s | 2,369 | 2,000 | 0 |
 | on | 4.14 s | 2,417 | 2,000 | 0 |
-
-The database is the limit here, so the batcher gains little: each hold still costs its own savepoint.
 
 ## Test your application
 
