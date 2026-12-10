@@ -177,7 +177,7 @@ impl PaymentGateway for Stripe {
         let form = vec![
             field("payment_intent", payment),
             field("amount", amount.amount),
-            field("metadata[order_id]", order.id),
+            field(&format!("metadata[{ORDER}]"), order.id),
         ];
         let refund = self.post("/v1/refunds", idempotency_key, form).await?;
         refund["id"]
@@ -284,6 +284,11 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
     let order_id = (object["metadata"][ORDER].as_str()).and_then(|id| id.parse::<i64>().ok());
     let opened = order_id.is_some() && event["account"].is_null();
     let session = || text("id").unwrap_or_default();
+    let money = |amount: &str| {
+        (object[amount].as_i64())
+            .zip(text("currency"))
+            .map(|(amount, currency)| Money::new(amount, currency))
+    };
     let paid = |object: &Value| {
         matches!(
             object["payment_status"].as_str(),
@@ -295,11 +300,13 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
+            amount: money("amount_total"),
         }),
         "checkout.session.async_payment_succeeded" if opened => Some(PaymentEvent::Paid {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
+            amount: money("amount_total"),
         }),
         "checkout.session.expired" if opened => Some(PaymentEvent::Expired {
             session_id: session(),
@@ -308,11 +315,11 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
         "charge.refunded" if opened => {
             text("payment_intent").map(|payment_id| PaymentEvent::Refunded {
                 payment_id,
-                amount_refunded: object["amount_refunded"]
-                    .as_i64()
-                    .zip(text("currency"))
-                    .map(|(amount, currency)| Money::new(amount, currency)),
+                amount_refunded: money("amount_refunded"),
             })
+        }
+        "refund.failed" if opened => {
+            text("id").map(|refund_id| PaymentEvent::RefundFailed { refund_id })
         }
         _ => None,
     };
@@ -366,14 +373,15 @@ mod tests {
 
     #[test]
     fn reads_the_events_it_handles() {
-        let completed = br#"{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_intent":"pi_1","payment_status":"paid","client_reference_id":"42","metadata":{"ticketing_order_id":"42"}}}}"#;
+        let completed = br#"{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_intent":"pi_1","payment_status":"paid","amount_total":9800,"currency":"usd","client_reference_id":"42","metadata":{"ticketing_order_id":"42"}}}}"#;
         let webhook = parse(completed).unwrap();
         assert_eq!(
             webhook.event,
             Some(PaymentEvent::Paid {
                 session_id: "cs_1".into(),
                 payment_id: Some("pi_1".into()),
-                order_id: Some(42)
+                order_id: Some(42),
+                amount: Some(Money::usd(9800)),
             })
         );
         let unpaid = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"unpaid","metadata":{"ticketing_order_id":"42"}}}}"#;
@@ -393,5 +401,12 @@ mod tests {
         );
         let theirs = br#"{"id":"evt_6","type":"charge.refunded","data":{"object":{"id":"ch_2","payment_intent":"pi_2","amount_refunded":1500,"currency":"usd"}}}"#;
         assert_eq!(parse(theirs).unwrap().event, None);
+        let failed = br#"{"id":"evt_7","type":"refund.failed","data":{"object":{"id":"re_1","object":"refund","status":"failed","metadata":{"ticketing_order_id":"42"}}}}"#;
+        assert_eq!(
+            parse(failed).unwrap().event,
+            Some(PaymentEvent::RefundFailed {
+                refund_id: "re_1".into()
+            })
+        );
     }
 }

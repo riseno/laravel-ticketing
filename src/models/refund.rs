@@ -8,7 +8,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::database::clock;
-use crate::events::{OrderRefunded, RefundIssued, outbox};
+use crate::events::{OrderRefunded, RefundFailed, RefundIssued, outbox};
 use crate::models::order::{self, ORDERS};
 use crate::models::ticket::TICKETS;
 use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, payments};
@@ -18,12 +18,17 @@ pub(crate) const REFUNDS: &str = "ticketing_refunds";
 /// Where a refund is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RefundStatus {
     /// Its tickets are void and their stock back on sale, and its money is on its way to the
     /// gateway, which the sweeper retries.
     Pending,
     /// The gateway took it, or it needed none.
     Refunded,
+    /// The gateway took it, then couldn't pay it back, as when the buyer's card was closed, so
+    /// the money went back to the merchant: [`RefundFailed`] says so, and the buyer is to be paid
+    /// another way. Its amount no longer counts in the order's `refunded`.
+    Failed,
 }
 
 /// Some or all of an order given back: its tickets voided and their stock back on sale, then its
@@ -308,6 +313,38 @@ pub(crate) async fn complete(
     issued(refund).await?;
     finish(refund.order_id).await?;
     Ok(true)
+}
+
+/// Record that the gateway couldn't pay back a refund it took, in the caller's transaction: it's
+/// [`RefundStatus::Failed`], its amount comes off the order's `refunded`, and [`RefundFailed`]
+/// tells the application. A repeat does nothing.
+pub(crate) async fn failed(refund: &Refund) -> laravel::Result<()> {
+    order::lock(refund.order_id).await?;
+    let marked = db::table(REFUNDS)
+        .filter(col("id").eq(refund.id) & col("status").eq(RefundStatus::Refunded))
+        .update(values! {
+            status: RefundStatus::Failed,
+            last_error: "the gateway couldn't pay it back; pay the buyer another way",
+            updated_at: clock::now()?,
+        })
+        .await?;
+    if marked == 0 {
+        return Ok(());
+    }
+    let amount = refund.amount.amount;
+    db::table(ORDERS)
+        .filter(col("id").eq(refund.order_id) & col("refunded_amount").ge(amount))
+        .decrement("refunded_amount", amount)
+        .await?;
+    let order = Order::find_or_fail(refund.order_id).await?;
+    outbox::record(&RefundFailed {
+        id: outbox::id(),
+        refund_id: refund.id,
+        order_id: order.id,
+        user_id: order.user_id,
+        amount: refund.amount.clone(),
+    })
+    .await
 }
 
 /// Move a refunding order to refunded once none of its refunds is pending, and record

@@ -15,6 +15,7 @@ pub(crate) const ORDERS: &str = "ticketing_orders";
 /// Where an order is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OrderStatus {
     /// Waiting for the buyer to pay.
     Pending,

@@ -4,19 +4,20 @@ use serde::Serialize;
 use crate::models::hold::{self, HoldRecord, HoldRequest, HoldStatus};
 use crate::models::ticket;
 use crate::{
-    Bundle, CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError,
+    Bundle, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError,
     WaitlistEntry, WaitlistStatus, payments,
 };
 
-/// Where ticketing starts: holds, check-ins, the sweeper and stats.
+/// Where ticketing starts: holds, the sweeper and stats. A check-in starts at its event, with
+/// [`Event::check_in`].
 ///
 /// ```no_run
 /// use laravel::prelude::*;
 /// use laravel_ticketing::Tickets;
 ///
-/// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets, scanned: &str) -> laravel::Result<()> {
+/// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
 /// let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
-/// let ticket = Tickets::check_in(scanned).at_gate("A").await?;
+/// let sweep = Tickets::sweep().await?;
 /// # Ok(()) }
 /// ```
 pub struct Tickets;
@@ -67,19 +68,6 @@ impl Tickets {
     /// ```
     pub const fn hold_bundle(bundle: &Bundle, quantity: i64) -> HoldRequest<'_> {
         HoldRequest::of_bundle(bundle, quantity)
-    }
-
-    /// Start checking in the ticket in a scanned QR payload. Awaiting it admits the ticket once:
-    /// a second scan, at any gate on any server, fails with
-    /// [`Error::AlreadyCheckedIn`](crate::Error::AlreadyCheckedIn), saying when and where.
-    ///
-    /// ```no_run
-    /// # async fn example(scanned: &str) -> laravel::Result<()> {
-    /// let ticket = laravel_ticketing::Tickets::check_in(scanned).at_gate("A").await?;
-    /// # Ok(()) }
-    /// ```
-    pub const fn check_in(payload: &str) -> CheckIn<'_> {
-        CheckIn::new(payload)
     }
 
     /// Do the work that time and failures leave: expire holds whose time is up, handle webhooks

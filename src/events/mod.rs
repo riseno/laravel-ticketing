@@ -220,6 +220,31 @@ events! {
         pub reason: String,
     }
 
+    /// A refund the gateway took has failed since, as when the buyer's card was closed: its
+    /// money went back to the merchant, so pay the buyer back another way. Its tickets stay void,
+    /// and its amount came off the order's `refunded`.
+    ///
+    /// ```no_run
+    /// use laravel::event::{Event, listener};
+    /// use laravel_ticketing::{Inbox, RefundFailed};
+    ///
+    /// #[listener(queued)]
+    /// async fn pay_back_another_way(failed: Event<RefundFailed>) -> laravel::Result<()> {
+    ///     Inbox::once("refund-failed", &failed.id, async || {
+    ///         // Ask the buyer of failed.order_id how to send them failed.amount...
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    RefundFailed {
+        pub refund_id: i64,
+        pub order_id: i64,
+        pub user_id: Option<i64>,
+        pub amount: Money,
+    }
+
     /// An order's payment went back to the buyer in full, and its tickets stopped working: the
     /// last of its refunds reached the gateway. A [`RefundIssued`] comes with each refund.
     ///

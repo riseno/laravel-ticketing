@@ -22,6 +22,7 @@ const PREFIX: &str = "T1";
 /// Whether a ticket admits someone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TicketStatus {
     /// Admits its holder once.
     Valid,
@@ -221,14 +222,34 @@ fn verify(payload: &str) -> laravel::Result<Option<(i64, String)>> {
     Ok(id.parse().ok().map(|id| (id, code.to_owned())))
 }
 
-/// A scan at the door: [`Tickets::check_in`](crate::Tickets::check_in) starts it, and awaiting it
-/// admits the ticket once, by one conditional update, however many gates and servers scan it.
+impl Event {
+    /// Start checking in the ticket in a QR payload scanned at this event's door. Awaiting it
+    /// admits the ticket once: a second scan, at any gate on any server, fails with
+    /// [`Error::AlreadyCheckedIn`], saying when and where, and a ticket for another event with
+    /// [`Error::WrongEvent`].
+    ///
+    /// ```no_run
+    /// # async fn example(concert: laravel_ticketing::Event, scanned: &str) -> laravel::Result<()> {
+    /// let ticket = concert.check_in(scanned).at_gate("A").await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn check_in<'a>(&'a self, payload: &'a str) -> CheckIn<'a> {
+        CheckIn {
+            payload,
+            event: self.id,
+            gate: None,
+        }
+    }
+}
+
+/// A scan at an event's door: [`Event::check_in`] starts it, and awaiting it admits the ticket
+/// once, by one conditional update, however many gates and servers scan it.
 ///
 /// ```no_run
-/// use laravel_ticketing::{Error, Tickets};
+/// use laravel_ticketing::Error;
 ///
 /// # async fn example(scanned: &str, concert: laravel_ticketing::Event) -> laravel::Result<()> {
-/// match Tickets::check_in(scanned).at_gate("A").for_event(&concert).await {
+/// match concert.check_in(scanned).at_gate("A").await {
 ///     Ok(ticket) => println!("welcome, ticket {}", ticket.id),
 ///     Err(error) => match Error::from_laravel(&error) {
 ///         Some(Error::AlreadyCheckedIn { at, gate }) => println!("used at {at} at {gate:?}"),
@@ -240,24 +261,16 @@ fn verify(payload: &str) -> laravel::Result<Option<(i64, String)>> {
 #[must_use = "a check-in does nothing until it's awaited"]
 pub struct CheckIn<'a> {
     payload: &'a str,
+    event: i64,
     gate: Option<String>,
-    event: Option<i64>,
 }
 
-impl<'a> CheckIn<'a> {
-    pub(crate) const fn new(payload: &'a str) -> Self {
-        Self {
-            payload,
-            gate: None,
-            event: None,
-        }
-    }
-
+impl CheckIn<'_> {
     /// The gate scanning, which the ticket keeps and a second scan reports.
     ///
     /// ```no_run
-    /// # async fn example(scanned: &str) -> laravel::Result<()> {
-    /// let ticket = laravel_ticketing::Tickets::check_in(scanned).at_gate("North").await?;
+    /// # async fn example(concert: laravel_ticketing::Event, scanned: &str) -> laravel::Result<()> {
+    /// let ticket = concert.check_in(scanned).at_gate("North").await?;
     /// # Ok(()) }
     /// ```
     pub fn at_gate(mut self, gate: impl Into<String>) -> Self {
@@ -265,33 +278,16 @@ impl<'a> CheckIn<'a> {
         self
     }
 
-    /// Admit only tickets to this event, and refuse others with [`Error::WrongEvent`].
-    ///
-    /// ```no_run
-    /// # async fn example(scanned: &str, concert: laravel_ticketing::Event) -> laravel::Result<()> {
-    /// let ticket = laravel_ticketing::Tickets::check_in(scanned).for_event(&concert).await?;
-    /// # Ok(()) }
-    /// ```
-    pub fn for_event(mut self, event: &Event) -> Self {
-        self.event = Some(event.id);
-        self
-    }
-
     async fn run(self) -> laravel::Result<Ticket> {
         let Some((id, code)) = verify(self.payload)? else {
             return Err(Error::InvalidTicket.into());
         };
-        let gate = self.gate.as_deref();
-        let event = self.event;
+        let (gate, event) = (self.gate.as_deref(), self.event);
         db::transaction_with_attempts(5, async |_| {
-            let mut scan = db::table(TICKETS)
-                .filter(col("id").eq(id) & col("code").eq(&code))
-                .filter(col("status").eq(TicketStatus::Valid) & col("checked_in_at").is_null());
-            if let Some(event) = event {
-                scan = scan.filter(col("event_id").eq(event));
-            }
             let now = clock::now()?;
-            let admitted = scan
+            let admitted = db::table(TICKETS)
+                .filter(col("id").eq(id) & col("code").eq(&code) & col("event_id").eq(event))
+                .filter(col("status").eq(TicketStatus::Valid) & col("checked_in_at").is_null())
                 .update(
                     values! { checked_in_at: now.clone(), checked_in_gate: gate, updated_at: now },
                 )
@@ -300,10 +296,10 @@ impl<'a> CheckIn<'a> {
             if admitted == 0 {
                 let error = if ticket.code != code {
                     Error::InvalidTicket
-                } else if let Some(error) = refusal(&ticket) {
-                    error
-                } else {
+                } else if ticket.event_id != event {
                     Error::WrongEvent { ticket: id }
+                } else {
+                    refusal(&ticket).unwrap_or(Error::InvalidTicket)
                 };
                 return Err(error.into());
             }

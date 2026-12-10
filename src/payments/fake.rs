@@ -128,13 +128,14 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn paid(&self, session_id: &str) -> Webhook {
-        let order_id = self.order_of(session_id);
+        let session = self.session(session_id);
         self.webhook(
             "checkout.session.completed",
             PaymentEvent::Paid {
                 session_id: session_id.to_owned(),
                 payment_id: Some(format!("pi_fake_{session_id}")),
-                order_id,
+                order_id: session.as_ref().map(|session| session.order_id),
+                amount: session.map(|session| session.amount),
             },
         )
     }
@@ -148,7 +149,7 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn expired_webhook(&self, session_id: &str) -> Webhook {
-        let order_id = self.order_of(session_id);
+        let order_id = self.session(session_id).map(|session| session.order_id);
         self.webhook(
             "checkout.session.expired",
             PaymentEvent::Expired {
@@ -218,12 +219,12 @@ impl FakeGateway {
         Webhooks::receive(self.paid(session_id)).await
     }
 
-    fn order_of(&self, session_id: &str) -> Option<i64> {
+    fn session(&self, session_id: &str) -> Option<FakeSession> {
         self.state()
             .sessions
             .iter()
             .find(|session| session.id == session_id)
-            .map(|session| session.order_id)
+            .cloned()
     }
 
     /// A webhook of `kind` with a new event id.

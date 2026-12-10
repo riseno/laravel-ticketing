@@ -12,6 +12,7 @@ pub(crate) const ENTRIES: &str = "ticketing_waitlist_entries";
 /// Where a waitlist entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WaitlistStatus {
     /// In line.
     Waiting,

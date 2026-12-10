@@ -31,6 +31,7 @@ pub(crate) fn firsts() -> db::Raw {
 /// Where a hold is in its life. Only `Active` holds stock aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HoldStatus {
     /// Holding stock until it's paid for, released, or expires.
     Active,
@@ -268,7 +269,8 @@ impl Hold {
     /// Record that the hold was paid for outside a gateway, such as at a box office, and return
     /// the paid hold to [`issue`](Hold::issue). Its order is created, or the pending one is marked
     /// paid. A payment that lands after the hold expired keeps its tickets while the stock is
-    /// still there, and fails with [`Error::SoldOut`] when it isn't.
+    /// still there and the buyer's limits and admission allow them, and fails with
+    /// [`Error::SoldOut`], or the limit it would pass, when not.
     ///
     /// ```no_run
     /// use laravel_ticketing::Payment;
@@ -280,7 +282,8 @@ impl Hold {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::SoldOut`] as above, or when the database can't be written.
+    /// Fails with [`Error::SoldOut`], [`Error::UserLimitExceeded`], [`Error::EventLimitExceeded`]
+    /// or [`Error::AdmissionUsedUp`] as above, or when the database can't be written.
     pub async fn pay(self, payment: Payment) -> laravel::Result<Hold<Paid>> {
         let id = self.id;
         let paid = db::transaction_with_attempts(5, async |_| {
@@ -298,20 +301,11 @@ impl Hold {
                 })
             }
             // Its order is recorded as refunded, as a late gateway payment's would be...
-            payments::Settled::Refund(order) => {
+            payments::Settled::Refund(order, refusal) => {
                 payments::refund_pending(order.id).await?;
-                Err(Error::SoldOut {
-                    ticket_type: self.ticket_type_name().await?,
-                    requested: self.quantity,
-                    available: 0,
-                }
-                .into())
+                Err(refusal.into())
             }
         }
-    }
-
-    async fn ticket_type_name(&self) -> laravel::Result<String> {
-        Ok(TicketType::find_or_fail(self.ticket_type_id).await?.name)
     }
 }
 
@@ -1060,7 +1054,10 @@ fn bundle_share(bundle: &InBundle, parts: &[Granted], prices: &[Money], part: us
 }
 
 /// The refusal for a limit the hold would pass, with what the user had.
-async fn over_limit(ticket_type: &TicketType, over: OverLimit) -> laravel::Result<Error> {
+pub(crate) async fn over_limit(
+    ticket_type: &TicketType,
+    over: OverLimit,
+) -> laravel::Result<Error> {
     Ok(match over {
         OverLimit::TicketType { already } => Error::UserLimitExceeded {
             ticket_type: ticket_type.name.clone(),
@@ -1094,19 +1091,25 @@ pub(crate) struct Ended {
 
 /// End the active hold `id` as `Expired` or `Released`, in a transaction of its own, then
 /// expire its checkout session at the gateway. Says whether this call ended it: ending a hold
-/// that isn't active, or that another server is ending, does nothing.
-pub(crate) async fn end(id: i64, to: HoldStatus) -> laravel::Result<bool> {
-    let ended =
-        db::transaction_with_attempts(5, async |_| end_in_transaction(id, to).await).await?;
-    let Some(Ended { session }) = ended else {
-        return Ok(false);
-    };
-    if let Some(order) = session
-        && let Err(error) = payments::gateway().await?.expire_checkout(&order).await
-    {
-        tracing::warn!(order = order.id, %error, "A checkout session couldn't be expired");
-    }
-    Ok(true)
+/// that isn't active, or that another server is ending, does nothing. Boxed, as a webhook's
+/// handling is, so the requests and sweeps waiting on it keep their stack small in debug builds.
+pub(crate) fn end(
+    id: i64,
+    to: HoldStatus,
+) -> Pin<Box<dyn Future<Output = laravel::Result<bool>> + Send>> {
+    Box::pin(async move {
+        let ended =
+            db::transaction_with_attempts(5, async |_| end_in_transaction(id, to).await).await?;
+        let Some(Ended { session }) = ended else {
+            return Ok(false);
+        };
+        if let Some(order) = session
+            && let Err(error) = payments::gateway().await?.expire_checkout(&order).await
+        {
+            tracing::warn!(order = order.id, %error, "A checkout session couldn't be expired");
+        }
+        Ok(true)
+    })
 }
 
 /// End the hold in the caller's transaction: give its stock back, close its unpaid order and

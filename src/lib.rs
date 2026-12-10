@@ -4,7 +4,7 @@
 //! created with the framework's builders. [`Tickets::hold`] sets stock aside for a buyer in one
 //! conditional update, [`Hold::checkout`] opens a Stripe Checkout Session, Stripe's signed webhook
 //! settles the [`Order`] and issues [`Ticket`]s with HMAC-signed QR codes, and
-//! [`Tickets::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
+//! [`Event::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
 //! [`Seat`]s sell reserved seats, chosen from a [`SeatMap`] or picked best first, and [`Bundle`]s
 //! sell several ticket types together at a price of their own, held all or none. [`Refund`]s of
 //! whole orders, single tickets or some money, transfers, and a [`Waitlist`] that offers returned
@@ -57,8 +57,8 @@ pub use console::{BenchReport, bench};
 pub use error::{Error, TicketingError};
 pub use events::{
     HoldExpired, HoldReleased, Inbox, OrderCancelled, OrderPaid, OrderRefunded, Outbox,
-    RefundIssued, TicketCheckedIn, TicketIssued, TicketTransferred, TicketingEvent, TicketsHeld,
-    WaitingRoomAdmitted, WaitlistOffered,
+    RefundFailed, RefundIssued, TicketCheckedIn, TicketIssued, TicketTransferred, TicketingEvent,
+    TicketsHeld, WaitingRoomAdmitted, WaitlistOffered,
 };
 #[cfg(feature = "stripe")]
 pub use http::stripe_webhook;

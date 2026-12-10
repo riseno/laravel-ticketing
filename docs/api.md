@@ -17,7 +17,7 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `bundles()`, `venue()`, `seat_map()`, `waiting_room()`; `max_per_user` caps a user across its types |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `bundles()`, `venue()`, `seat_map()`, `waiting_room()`, `check_in(payload)`; `max_per_user` caps a user across its types |
 | `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
@@ -33,7 +33,7 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 | `Seat` | `ticketing_seats` | `row`, `number`, `label`, `row_index`, `position`, `rank` (lower is better), `accessible`, `companion`, `x` and `y` in its section |
 | `EventSeat` | `ticketing_event_seats` | One per event and seat on sale: `ticket_type_id`, its own `price`, `rank`, `status`, `hold_id`, `held_price` |
 
-Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`), `SeatStatus` (`Available`, `Held`, `Sold`).
+Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`, `Failed`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`), `SeatStatus` (`Available`, `Held`, `Sold`). These, `Admission`, `PaymentEvent`, `Received` and `Error` are `#[non_exhaustive]`: a later version may add a variant, so a `match` needs a `_` arm.
 
 `Money { amount, currency }`: `Money::new(amount, currency)`, `Money::usd(cents)`, `Money::eur(cents)`, `with_amount(n)`, `times(n)`, and `Display` as `49.00 USD`. A model field `price: Money` is the columns `price_amount` and `price_currency`.
 
@@ -56,7 +56,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `Checkout` | From `hold.checkout()`: `.with_promo(code)`, `.email(address)`, `.idempotency_key(key)`, `.success_url(url)`, `.cancel_url(url)`, then await for a `CheckoutSession { order, session_id, url }` |
 | `Payment::offline(reference)` | A payment taken outside a gateway, for `hold.pay` |
 | `order.refund()`, `ticket.refund()` | A `RefundRequest`: `.tickets(&tickets)`, `.amount(money)`, then await for a `Refund`. Without either, everything left of the order; `.amount` alone is money only, with the tickets kept. A ticket of a bundle is refunded with the others of its bundle |
-| `Tickets::check_in(payload)` | A `CheckIn`: `.at_gate(gate)`, `.for_event(&event)`, then await for the `Ticket` |
+| `event.check_in(payload)` | A `CheckIn` at the event's door: `.at_gate(gate)`, then await for the `Ticket`; another event's ticket is `WrongEvent` |
 | `Waitlist` | From `ticket_type.waitlist()`: `join(&user)` (a `JoinWaitlist` with `.quantity(n)` and `.admission(token)`, which a sale with a waiting room needs), `leave(&user)`, `position(&user)`, `waiting()` |
 | `Tickets::sweep()` | Expires holds, retries webhooks and refunds, issues missing tickets; returns a `Sweep` |
 | `Tickets::stats(&event)` | Each ticket type's and pool's `Stats` |
@@ -70,7 +70,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `GatewaySession` | `id`, `url` |
 | `Stripe::new(secret)` | The Stripe gateway (feature `stripe`) |
 | `FakeGateway` | `new()`, `sessions()`, `refunds()`, `expired()`, `fail(bool)`, `pay(session)`, `paid(session)`, `expired_webhook(session)`, `refunded_webhook(session)`, `partly_refunded_webhook(session, amount_refunded)`; `FakeSession`, `FakeRefund` |
-| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid`, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
+| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid { session_id, payment_id, order_id, amount }`, left unsettled when `amount` isn't the order's total, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far, and `RefundFailed { refund_id }`, the gateway's id of a refund it took and couldn't pay back); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
 | `stripe_webhook` | The `POST` handler the provider routes at `STRIPE_WEBHOOK_PATH` |
 | `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook`: checkout events only of sessions the package opened, and none of a connected account's |
 
@@ -88,6 +88,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `TicketTransferred` | `ticket_id`, `from_user_id`, `to_user_id` | A ticket changed hands |
 | `TicketCheckedIn` | `ticket_id`, `event_id`, `gate` | A ticket was admitted |
 | `RefundIssued` | `refund_id`, `order_id`, `user_id`, `amount`, `ticket_ids`, `reason` | A refund of some or all of an order reached the gateway, or was made in its dashboard |
+| `RefundFailed` | `refund_id`, `order_id`, `user_id`, `amount` | A refund the gateway took failed since, so the buyer is to be paid back another way |
 | `OrderRefunded` | `order_id`, `user_id`, `amount`, `reason` | Every ticket of the order was refunded, and the last refund reached the gateway |
 | `OrderCancelled` | `order_id`, `user_id` | A paid order was cancelled without a refund |
 | `WaitlistOffered` | `waitlist_entry_id`, `hold_id`, `ticket_type_id`, `user_id`, `quantity` | Returned stock was held for the next in line |
@@ -120,9 +121,9 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `AlreadyCheckedIn { at, gate }` | 409 | A second scan, or a transfer of a used ticket |
 | `InvalidTicket` | 422 | A forged, misread or replaced payload |
 | `TicketVoid { ticket, status }` | 409 | A refunded or cancelled ticket, scanned or refunded again |
-| `WrongEvent { ticket }` | 409 | A ticket for another event than `for_event` |
+| `WrongEvent { ticket }` | 409 | A ticket for another event than the one checking it in |
 | `NotTheHolder { ticket }` | 409 | A transfer of a ticket that moved since it was loaded |
-| `OrderNotPaid { order, status, action }` | 409 | A refund or cancellation of an unpaid order, or of one refunded in full |
+| `OrderNotPaid { order, status, action }` | 409 | A refund or cancellation of an unpaid order, or of one refunded in full, or tickets issued for one refunded or cancelled since it was paid |
 | `TicketsUsed { order, action }` | 409 | A refund or cancellation with a checked-in ticket |
 | `RefundTooLarge { order, requested, refundable }` | 422 | An amount past what the order has left to refund |
 | `InvalidRefund { order, message }` | 422 | No tickets named, a ticket of another order, or an amount of nothing or in another currency |
@@ -136,7 +137,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `AdmissionRequired { event }` | 403 | A hold or a waitlist join without an admission token, of a sale with a waiting room |
 | `InvalidAdmission { message }` | 403 | A forged token, another event's or another buyer's, or one given up by leaving or joining again |
 | `AdmissionExpired { expired_at }` | 410 | A hold with an admission whose time ran out |
-| `AdmissionUsedUp { quantity, used }` | 422 | A hold past what the admission's holds may have |
+| `AdmissionUsedUp { quantity, used }` | 422 | A hold past what the admission's holds may have, or a late box-office payment past it |
 | `InvalidWaitingRoom { message }` | 422 | A waiting room that lets nobody in, or for no time |
 | `InvalidBundle { bundle, message }` | 422 | A bundle with no ticket types, a ticket type of another event or in another currency, or a quantity under one in it |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable |

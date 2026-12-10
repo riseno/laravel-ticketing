@@ -49,7 +49,8 @@ pub struct WaitingRoom<'a> {
     event: &'a Event,
 }
 
-/// Where a buyer is in a waiting room. It serializes with a `status`, for a page that asks.
+/// Where a buyer is in a waiting room. It serializes with a `status`, for a page that asks. More
+/// states may come, so a `match` needs a `_` arm.
 ///
 /// ```no_run
 /// use laravel_ticketing::Admission;
@@ -60,11 +61,13 @@ pub struct WaitingRoom<'a> {
 ///     Admission::Waiting { position, expected_at } => { /* "you're number {position}" */ }
 ///     Admission::Admitted { token, quantity, expires_at } => { /* send them to the shop */ }
 ///     Admission::Expired => { /* join again, at the back */ }
+///     _ => { /* a state a later version adds */ }
 /// }
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Admission {
     /// In line before the sale opens. Everyone who joins before then gets a place at random,
     /// shown once it opens.
@@ -551,14 +554,25 @@ pub(crate) async fn give_back(entry: i64, n: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Count `n` tickets against the admission again, past its quantity if need be, as a payment
-/// lands after its hold ended.
-pub(crate) async fn recount(entry: i64, n: i64) -> laravel::Result<()> {
-    db::table(ENTRIES)
+/// Count `n` tickets against the admission again, as a payment lands after its hold ended, while
+/// its holds stay within its quantity, however long ago it ran out. A refusal counts nothing; an
+/// admission given up since, or of a room closed since, counts nothing and refuses nothing.
+pub(crate) async fn recount(entry: i64, n: i64) -> laravel::Result<Result<(), Error>> {
+    let counted = db::table(ENTRIES)
         .filter(col("id").eq(entry))
+        .filter(db::raw!("used + {n} <= quantity"))
         .increment("used", n)
         .await?;
-    Ok(())
+    if counted > 0 {
+        return Ok(Ok(()));
+    }
+    Ok(match Entry::find(entry).await? {
+        Some(admission) => Err(Error::AdmissionUsedUp {
+            quantity: admission.quantity,
+            used: admission.used,
+        }),
+        None => Ok(()),
+    })
 }
 
 /// A waiting room being set up: [`WaitingRoom::create`] starts it, and awaiting it puts the

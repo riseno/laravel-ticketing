@@ -329,23 +329,11 @@ pub(crate) async fn sell(hold: i64) -> laravel::Result<()> {
         .map(drop)
 }
 
-/// Sell the seats of a hold that ended before its payment came, if every one of its `quantity`
-/// is still on sale and nobody held it since. Says whether it did; when it didn't, nothing
-/// changed.
+/// Sell the seats of a hold that ended before its payment came, and say whether every one of its
+/// `quantity` was still on sale with nobody holding it since; when not, the caller rolls it back.
 pub(crate) async fn resell(hold: i64, quantity: i64) -> laravel::Result<bool> {
     let sold = mark(hold, SeatStatus::Available, SeatStatus::Sold).await?;
-    if i64::try_from(sold).is_ok_and(|sold| sold == quantity) {
-        return Ok(true);
-    }
-    unsell(hold).await?;
-    Ok(false)
-}
-
-/// Put back on sale the seats [`resell`] sold, as another part of the hold couldn't be.
-pub(crate) async fn unsell(hold: i64) -> laravel::Result<()> {
-    mark(hold, SeatStatus::Sold, SeatStatus::Available)
-        .await
-        .map(drop)
+    Ok(i64::try_from(sold).is_ok_and(|sold| sold == quantity))
 }
 
 /// Put an order's sold seats back on sale: those of `seats`, and with `unissued`, the order, those

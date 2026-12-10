@@ -1,7 +1,6 @@
 use laravel::db::{self, col, values};
 
 use super::{LEASE, OFFLINE, Payment, backoff, gateway};
-use crate::Money;
 use crate::database::stock::{self, Stock};
 use crate::database::{clock, seats};
 use crate::events::{OrderPaid, outbox};
@@ -10,6 +9,7 @@ use crate::models::{
     TicketType, WaitlistEntry, WaitlistStatus, hold, order, refund, ticket,
 };
 use crate::services::waiting_room;
+use crate::{Error, Money};
 
 /// What settling a payment did.
 #[derive(Debug, Clone)]
@@ -18,15 +18,17 @@ pub(crate) enum Settled {
     Paid(Order),
     /// Paid before.
     Already(Order),
-    /// The payment came after its hold expired and its stock was sold: refund it.
-    Refund(Order),
+    /// The payment came after its hold expired, and its stock was sold or it would pass a limit,
+    /// as the refusal says: refund it.
+    Refund(Order, Error),
 }
 
 /// Settle a payment for `order`, in the caller's transaction. The hold, then the order, are
 /// locked first, as everything else that changes both locks them.
 ///
 /// An active hold's stock moves from held to sold. A hold that already expired or was released
-/// takes its stock again while there's enough, or its order is marked for an automatic refund.
+/// takes its stock again while there's enough and its buyer's limits and admission allow it, or
+/// its order is marked for an automatic refund.
 pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<Settled> {
     hold::lock(order.hold_id).await?;
     order::lock(order.id).await?;
@@ -54,7 +56,13 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         }
         HoldStatus::Paid => return Ok(Settled::Already(order)),
         HoldStatus::Expired | HoldStatus::Released => {
-            if !resell(&parts, &ticket_types).await? {
+            // In a transaction of its own, so a refusal takes nothing back, and boxed...
+            let retaken =
+                db::transaction(async |_| Box::pin(retake(&parts, &ticket_types)).await).await;
+            if let Err(error) = retaken {
+                let Some(refusal) = Error::from_laravel(&error) else {
+                    return Err(error);
+                };
                 db::table(order::ORDERS)
                     .filter(col("id").eq(order.id) & col("status").eq(from))
                     .update(values! {
@@ -72,16 +80,10 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                     RefundStatus::Pending,
                 )
                 .await?;
-                return Ok(Settled::Refund(Order::find_or_fail(order.id).await?));
-            }
-            for (part, ticket_type) in parts.iter().zip(&ticket_types) {
-                if let Some(user) = part.user_id {
-                    // They paid, so they keep them, past their limits if need be...
-                    let _ = stock::count_purchase(ticket_type, user, part.quantity, false).await?;
-                }
-                if let Some(admission) = part.admission_id {
-                    waiting_room::recount(admission, part.quantity).await?;
-                }
+                return Ok(Settled::Refund(
+                    Order::find_or_fail(order.id).await?,
+                    refusal,
+                ));
             }
             if from != OrderStatus::Pending
                 && let Some(code) = order.promo_code_id
@@ -125,35 +127,39 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
     Ok(Settled::Paid(Order::find_or_fail(order.id).await?))
 }
 
-/// Take the stock of a hold's parts again, with their seats, for a payment that came after the
-/// hold ended: every part's, or none, as someone may have held some of it since. Says whether it
-/// did.
-async fn resell(parts: &[HoldRecord], ticket_types: &[TicketType]) -> laravel::Result<bool> {
-    for (resold, (part, ticket_type)) in parts.iter().zip(ticket_types).enumerate() {
-        let stock = Stock::of(ticket_type);
-        let mut sold = stock.sell(part.quantity).await?;
-        // The seats it paid for, unless someone has held them since...
-        if sold && ticket_type.seated && !seats::resell(part.id, part.quantity).await? {
-            stock.restock(part.quantity).await?;
-            sold = false;
-        }
+/// Take again what a hold's parts had, for a payment that came after the hold ended, as a hold
+/// would now: their stock, and their seats unless someone has held them since, then their counts
+/// against the buyer's limits and admission. Fails with the first refusal, for the caller to roll
+/// back.
+async fn retake(parts: &[HoldRecord], ticket_types: &[TicketType]) -> laravel::Result<()> {
+    for (part, ticket_type) in parts.iter().zip(ticket_types) {
+        let sold = Stock::of(ticket_type).sell(part.quantity).await?
+            && (!ticket_type.seated || seats::resell(part.id, part.quantity).await?);
         if !sold {
-            for (part, ticket_type) in parts.iter().zip(ticket_types).take(resold) {
-                Stock::of(ticket_type).restock(part.quantity).await?;
-                if ticket_type.seated {
-                    seats::unsell(part.id).await?;
-                }
+            return Err(Error::SoldOut {
+                ticket_type: ticket_type.name.clone(),
+                requested: part.quantity,
+                available: 0,
             }
-            return Ok(false);
+            .into());
+        }
+        if let Some(user) = part.user_id
+            && let Err(over) = stock::count_purchase(ticket_type, user, part.quantity, true).await?
+        {
+            return Err(hold::over_limit(ticket_type, over).await?.into());
+        }
+        if let Some(admission) = part.admission_id {
+            waiting_room::recount(admission, part.quantity).await??;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Settle the payment and issue the tickets in one transaction of their own.
 pub(crate) async fn settle_and_issue(order: &Order, payment: &Payment) -> laravel::Result<Settled> {
     db::transaction_with_attempts(5, async |_| {
-        let settled = settle(order.clone(), payment).await?;
+        // Boxed, as a debug build keeps room on the stack for each future a future awaits...
+        let settled = Box::pin(settle(order.clone(), payment)).await?;
         if let Settled::Paid(order) = &settled {
             ticket::issue(order).await?;
         }

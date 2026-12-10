@@ -339,7 +339,8 @@ pub struct Scan {
 
 /// `POST /check-in`: admit the ticket once, and say why not the second time.
 pub async fn check_in(Valid(scan): Valid<Scan>) -> laravel::Result<Redirect> {
-    match Tickets::check_in(&scan.payload).at_gate(&scan.gate).await {
+    let concert = rust_fest().await?;
+    match concert.check_in(&scan.payload).at_gate(&scan.gate).await {
         Ok(ticket) => Ok(Redirect::back().with(
             "status",
             format!(

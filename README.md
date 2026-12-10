@@ -72,7 +72,7 @@ let checkout = hold.checkout().with_promo("EARLY").await?;    // a Stripe Checko
 let tickets = user.tickets().await?;
 let payload = tickets[0].qr_code()?;                            // HMAC-signed
 tickets[0].transfer_to(&friend).await?;
-Tickets::check_in(&scanned).at_gate("A").await?;               // Err(AlreadyCheckedIn) the second time
+concert.check_in(&scanned).at_gate("A").await?;               // Err(AlreadyCheckedIn) the second time
 tickets[1].refund().await?;                                     // one ticket, at its share
 order.refund().await?;                                          // everything left
 ga.waitlist().join(&user).await?;
@@ -134,7 +134,7 @@ println!("{}", hold.seats().await?[0].label);                                 //
 - **The best seats** are the block side by side in one row whose worst seat ranks best: `add_row` ranks the front rows first and the middle of each row before its ends, and `rank` on a `Seat` or an event's `EventSeat` re-ranks them. No block that big is `Error::NoSeatsTogether`.
 - **Accessible and companion seats** go only to holds that say `.accessible()`; best-available picking leaves them alone otherwise, and a companion seat is held only with an accessible seat (`Error::AccessibleSeat`, `Error::CompanionSeat`).
 - **Seat prices**: a seat added with `.price(..)` costs that, and the others the ticket type's price, or its tier's. The hold keeps each seat's price, and `hold.subtotal` is their sum.
-- **Tickets carry their seat**: `ticket.seat_label` is what the gate shows after `Tickets::check_in(..)`, and a ticket's refund is its own seat's share of what was paid. A refund, a cancellation or a hold that ends puts its seats back on sale, and a payment after its hold ran out takes its seats back unless someone else has them.
+- **Tickets carry their seat**: `ticket.seat_label` is what the gate shows after `event.check_in(..)`, and a ticket's refund is its own seat's share of what was paid. A refund, a cancellation or a hold that ends puts its seats back on sale, and a payment after its hold ran out takes its seats back unless someone else has them.
 - **Adding seats** again adds those not on sale yet, sets the ticket type's `capacity` to its number of seats, and refuses a ticket type that sold or held tickets without seats (`Error::InvalidSeats`).
 
 ## Sell bundles
@@ -186,6 +186,7 @@ match concert.waiting_room().join(&user).await? {               // and again, as
     Admission::Waiting { position, expected_at } => { /* "you're number 1,234" */ }
     Admission::Admitted { token, .. } => { /* send them to the shop with the token */ }
     Admission::Expired => { /* their time ran out: joining again goes to the back */ }
+    _ => {}                                                     // a state a later version adds
 }
 let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?;
 concert.waiting_room().close().await?;                          // the rush is over
@@ -207,10 +208,11 @@ let checkout = hold.checkout().with_promo("EARLY").email(&user.email).await?;
 return Ok(Redirect::to(checkout.url));
 ```
 
-- **Stripe** is the gateway when `STRIPE_SECRET` is set. Set `STRIPE_WEBHOOK_SECRET` and point an endpoint at `/stripe/webhook` (or `STRIPE_WEBHOOK_PATH`) for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired` and `charge.refunded`. In test mode, `stripe listen --forward-to localhost:8000/stripe/webhook` prints the secret.
+- **Stripe** is the gateway when `STRIPE_SECRET` is set. Set `STRIPE_WEBHOOK_SECRET` and point an endpoint at `/stripe/webhook` (or `STRIPE_WEBHOOK_PATH`) for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `charge.refunded` and `refund.failed`. In test mode, `stripe listen --forward-to localhost:8000/stripe/webhook` prints the secret.
 - **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. A signed-in buyer's keys are their own, so another buyer can't take one from them. Each webhook is stored once under Stripe's event id, so a repeat does nothing.
 - **Only its own sessions**: the webhook settles a session only when the package opened it, which names its order in the session's metadata. A Payment Link's `client_reference_id`, which a buyer can set in its URL, pays nothing, and an event of an account connected to the platform is ignored. Give each application its own Stripe account, as two that share one would each see the other's sessions.
-- **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there, and is refunded automatically, with `refund_reason = "payment_after_expiry"`, when it isn't.
+- **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there and the buyer's limits and admission allow them, as a hold would now. When they don't, it's refunded automatically, with `refund_reason = "payment_after_expiry"`. Stripe's delayed methods, such as SEPA and ACH debits, pay late as a rule.
+- **The amount it charged**: a payment of another amount than the order's total is left unsettled, and logged as an error, for you to look into.
 - **A free order**, such as with a 100% code, is paid at checkout without the gateway.
 - **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`.
 - **Another gateway**: implement `PaymentGateway`, register it with `TicketingServiceProvider::new().gateway(..)`, and send its webhooks to `Webhooks::receive`.
@@ -230,10 +232,10 @@ The payload is signed with HMAC-SHA256, keyed from `TICKETING_QR_KEY`, or else `
 
 ## Check tickets in
 
-A scan admits a ticket once, however many gates and servers scan it.
+A scan at an event's door admits a ticket to it once, however many gates and servers scan it.
 
 ```rust
-match Tickets::check_in(&scanned).at_gate("North").for_event(&concert).await {
+match concert.check_in(&scanned).at_gate("North").await {
     Ok(ticket) => { /* welcome */ }
     Err(error) => match Error::from_laravel(&error) {
         Some(Error::AlreadyCheckedIn { at, gate }) => { /* used at `at`, at `gate` */ }
@@ -242,7 +244,7 @@ match Tickets::check_in(&scanned).at_gate("North").for_event(&concert).await {
 }
 ```
 
-The check-in is one `UPDATE ... WHERE id = ? AND code = ? AND checked_in_at IS NULL`, stamped with the database's time. A forged, misread or replaced payload is `Error::InvalidTicket`, and a refunded one `Error::TicketVoid`.
+The check-in is one `UPDATE ... WHERE id = ? AND code = ? AND event_id = ? AND checked_in_at IS NULL`, stamped with the database's time. A forged, misread or replaced payload is `Error::InvalidTicket`, another event's ticket `Error::WrongEvent`, and a refunded one `Error::TicketVoid`.
 
 ## Refund and cancel
 
@@ -263,6 +265,7 @@ let order = order.cancel().await?;                            // a comp, or a re
 - **Stripe gets a partial refund** of each refund's amount, with an idempotency key of its own, `ticketing-refund-{id}`. A refund the gateway refuses keeps its error, and the sweeper sends it again with the same key.
 - **A ticket checked in** isn't refunded or cancelled (`Error::TicketsUsed`); `order.refund().tickets(..)` refunds the others.
 - **A refund made in Stripe's dashboard** arrives as `charge.refunded`, which says how much has been refunded in all. What's beyond the package's own refunds is recorded as a refund of money, and a payment refunded in full voids the tickets left.
+- **A refund that fails** after Stripe took it, as when the buyer's card was closed, arrives as `refund.failed`: Stripe keeps the money, so the refund becomes `Failed` and comes off `order.refunded`, and `RefundFailed` tells you to pay the buyer back another way. Its tickets stay void.
 
 ## Run a waitlist
 
@@ -292,7 +295,7 @@ async fn email_ticket(issued: Event<TicketIssued>) -> laravel::Result<()> {
 }
 ```
 
-`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `OrderRefunded`, `OrderCancelled`, `WaitlistOffered` and `WaitingRoomAdmitted` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
+`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `RefundFailed`, `OrderRefunded`, `OrderCancelled`, `WaitlistOffered` and `WaitingRoomAdmitted` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
 
 ## Run on many servers
 
@@ -351,14 +354,13 @@ The package decides what's true of a sale: stock, limits, statuses and signature
 | `ticket.qr_code()`, `ticket.transfer_to(&friend)` | `ticket.user_id == Some(user.id)` |
 | `entry.hold()` of a waitlist entry | `entry.user_id == user.id` |
 | A buyer's own `order.refund()` or `ticket.refund()` | `order.user_id == Some(user.id)`, and leave out tickets they gave away: a refund voids a transferred ticket and pays its buyer back |
-| `hold.pay(..)`, `order.cancel()`, refunds for others, `Tickets::check_in(..)`, `Tickets::stats(..)` and the `ticketing:*` commands | Staff only |
+| `hold.pay(..)`, `order.cancel()`, refunds for others, `event.check_in(..)`, `Tickets::stats(..)` and the `ticketing:*` commands | Staff only |
 | `.for_user(&user)`, `waiting_room().join(&user)`, `waitlist().join(&user)` | The signed-in user, never an id the request names |
 | `.expires_in(..)`, `.success_url(..)`, `.cancel_url(..)` | Your own values, never the request's: a buyer would hold for a year, or be sent elsewhere after paying |
 
 A few more things are yours to decide:
 
 - **Limits count accounts.** `max_per_user` and an admission are each account's, so a guest has no limits, and one person with many accounts has many. Put a sale that bots will rush behind a waiting room, which only signed-in buyers get through, and make accounts cost something to open.
-- **Check in with the gate's event.** `Tickets::check_in(..).for_event(&event)` refuses another event's ticket; without it, any valid ticket of yours admits.
 - **Rate-limit checkout**, since a promo code is a guess away.
 
 ## Test your application

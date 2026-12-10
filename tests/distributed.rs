@@ -654,27 +654,19 @@ async fn an_expired_session_and_its_payment_arriving_together_end_paid() {
 async fn two_gates_on_two_servers_scanning_one_ticket_admit_it_once() {
     let cluster = cluster(2).await;
     for _ in 0..10 {
-        let payload = cluster
+        let scan = cluster
             .on(0, async || {
-                let (_concert, ga) = concert(10).await;
+                let (concert, ga) = concert(10).await;
                 let hold = Tickets::hold(&ga, 1).await.unwrap();
                 let order = common::buy(&cluster, &hold).await.order;
-                Arc::new(
-                    order
-                        .tickets()
-                        .first()
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .qr_code()
-                        .unwrap(),
-                )
+                let ticket = order.tickets().first().await.unwrap().unwrap();
+                Arc::new((concert, ticket.qr_code().unwrap()))
             })
             .await;
         let results = race(&cluster, 2, |i| {
-            let payload = Arc::clone(&payload);
+            let scan = Arc::clone(&scan);
             let gate = ["North", "South"][i];
-            Box::pin(async move { Tickets::check_in(&payload).at_gate(gate).await })
+            Box::pin(async move { scan.0.check_in(&scan.1).at_gate(gate).await })
         })
         .await;
         let admitted: Vec<_> = results
@@ -1326,10 +1318,15 @@ async fn a_ticket_refunded_and_scanned_at_once_is_one_or_the_other() {
     for _ in 0..10 {
         let (ga, _order, tickets) = paid_order(&cluster, 10, 1).await;
         let ticket = tickets[0].clone();
-        let payload = cluster.on(0, async || ticket.qr_code().unwrap()).await;
+        let (concert, payload) = cluster
+            .on(0, async || {
+                let concert = Event::find_or_fail(ticket.event_id).await.unwrap();
+                (concert, ticket.qr_code().unwrap())
+            })
+            .await;
         let (refunded, scanned) = tokio::join!(
             cluster.on(0, async || ticket.refund().await),
-            cluster.on(1, async || Tickets::check_in(&payload).await),
+            cluster.on(1, async || concert.check_in(&payload).await),
         );
         match (&refunded, &scanned) {
             (Ok(_), Err(error)) => assert!(error.is_ticket_void(), "{error:?}"),
