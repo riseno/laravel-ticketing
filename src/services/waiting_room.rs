@@ -339,8 +339,13 @@ async fn let_in(room: &Room, now: Timestamp) -> laravel::Result<Option<(u64, Tim
     } else {
         now + every
     };
+    // A turn lets someone in, so a room catching up on its turns takes none once nobody waits...
+    let (event, waiting) = (room.event_id, EntryStatus::Waiting);
     let taken = db::table(ROOMS)
         .filter(col("id").eq(room.id) & col("batches").eq(room.batches))
+        .filter(db::raw!(
+            "EXISTS (SELECT 1 FROM ticketing_waiting_room_entries e WHERE e.event_id = {event} AND e.status = {waiting})"
+        ))
         .update(
             values! { batches: room.batches + 1, next_batch_at: next, updated_at: clock::now()? },
         )

@@ -3099,3 +3099,36 @@ async fn a_bundle_with_seats_gets_the_best_side_by_side_and_behind_a_waiting_roo
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_room_catching_up_on_its_turns_takes_none_once_nobody_waits() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, _ga) = concert(10).await;
+            concert
+                .waiting_room()
+                .create()
+                .admit(2)
+                .every(10.milliseconds())
+                .await
+                .unwrap();
+            for name in ["Taylor", "Abigail", "Jess"] {
+                concert
+                    .waiting_room()
+                    .join(&user(name).await)
+                    .await
+                    .unwrap();
+            }
+            // Half a second behind, it catches up on about 50 turns, but only two let anyone in...
+            let behind = laravel::now().minus(500.milliseconds()).timestamp();
+            let room = db::table("ticketing_waiting_rooms").filter(col("event_id").eq(concert.id));
+            room.clone()
+                .update(values! { next_batch_at: behind })
+                .await
+                .unwrap();
+            assert_eq!(WaitingRoom::admit().await.unwrap(), 3);
+            assert_eq!(room.value::<i64>("batches").await.unwrap(), Some(2));
+        })
+        .await;
+}
