@@ -1,6 +1,8 @@
 //! Stripe: Checkout Sessions, refunds, and the signed webhook, through Laravel's HTTP client, so
 //! `client::fake()` answers it in tests.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::http::client;
@@ -10,18 +12,31 @@ use sha2::Sha256;
 use super::{CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Webhook};
 use crate::{Error, Money, Order, StripeConfig};
 
+/// The metadata key that names the order of a session the package opened. A buyer can't set
+/// metadata, as they can a Payment Link's `client_reference_id`, so only it is trusted.
+const ORDER: &str = "ticketing_order_id";
+
 /// The Stripe gateway: a Checkout Session per order, refunds, and session expiry, each sent
-/// with an idempotency key of the order's.
+/// with an idempotency key of the order's. Its `Debug` output never includes the secret key.
 ///
 /// ```no_run
 /// use laravel_ticketing::{Stripe, TicketingServiceProvider};
 ///
 /// let provider = TicketingServiceProvider::new().gateway(Stripe::new("sk_test_..."));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Stripe {
     secret: String,
     api_base: String,
+}
+
+impl fmt::Debug for Stripe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stripe")
+            .field("secret", &"[redacted]")
+            .field("api_base", &self.api_base)
+            .finish()
+    }
 }
 
 impl Stripe {
@@ -81,19 +96,24 @@ impl PaymentGateway for Stripe {
 
     async fn create_checkout(&self, request: &CheckoutRequest) -> laravel::Result<GatewaySession> {
         let order = &request.order;
-        // Without a discount, the line shows the quantity at the unit price...
-        let (quantity, unit_amount) = if order.discount.amount == 0 && order.quantity > 0 {
-            (order.quantity, order.subtotal.amount / order.quantity)
-        } else {
-            (1, order.total.amount)
+        // Without a discount, the line shows the quantity at the unit price, when the tickets
+        // cost the same to the cent; otherwise, and for a bundle, one line of the total...
+        let unit = (order.subtotal.amount)
+            .checked_div(order.quantity)
+            .filter(|unit| unit * order.quantity == order.subtotal.amount);
+        let (quantity, unit_amount) = match unit {
+            Some(unit) if order.discount.amount == 0 && order.bundle_id.is_none() => {
+                (order.quantity, unit)
+            }
+            _ => (1, order.total.amount),
         };
         let mut form = vec![
             field("mode", "payment"),
             field("success_url", &request.success_url),
             field("cancel_url", &request.cancel_url),
             field("client_reference_id", order.id),
-            field("metadata[order_id]", order.id),
-            field("payment_intent_data[metadata][order_id]", order.id),
+            field(&format!("metadata[{ORDER}]"), order.id),
+            field(&format!("payment_intent_data[metadata][{ORDER}]"), order.id),
             field("line_items[0][quantity]", quantity),
             field("line_items[0][price_data][currency]", &order.total.currency),
             field("line_items[0][price_data][unit_amount]", unit_amount),
@@ -201,10 +221,10 @@ pub fn verify(
     }
     let timestamp =
         timestamp.ok_or_else(|| Error::InvalidSignature("the header has no timestamp".into()))?;
-    if (now - timestamp).abs() > tolerance {
+    if now.abs_diff(timestamp) > tolerance.unsigned_abs() {
         return Err(Error::InvalidSignature(format!(
             "it was signed {}s from now, more than the {tolerance}s allowed",
-            now - timestamp
+            now.saturating_sub(timestamp)
         )));
     }
     let signed = mac(secret, timestamp, body);
@@ -241,7 +261,10 @@ fn mac(secret: &str, timestamp: i64, body: &[u8]) -> Hmac<Sha256> {
 }
 
 /// Read a Stripe event into a [`Webhook`]: the checkout and refund events the package handles,
-/// and `None` for the rest.
+/// and `None` for the rest. An event is the package's only for a session it opened, or that
+/// session's payment, which name their order in metadata: a session of a Payment Link or another
+/// integration on the account pays or releases nothing, whatever its `client_reference_id`, and an
+/// event of an account connected to the platform is that account's.
 ///
 /// ```
 /// let webhook = laravel_ticketing::parse_stripe_event(br#"{"id":"evt_1","type":"customer.created","data":{"object":{}}}"#).unwrap();
@@ -258,7 +281,8 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
     };
     let object = &event["data"]["object"];
     let text = |key: &str| object[key].as_str().map(str::to_owned);
-    let order_id = text("client_reference_id").and_then(|id| id.parse().ok());
+    let order_id = (object["metadata"][ORDER].as_str()).and_then(|id| id.parse::<i64>().ok());
+    let opened = order_id.is_some() && event["account"].is_null();
     let session = || text("id").unwrap_or_default();
     let paid = |object: &Value| {
         matches!(
@@ -267,27 +291,29 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
         )
     };
     let payment = match kind {
-        "checkout.session.completed" if paid(object) => Some(PaymentEvent::Paid {
+        "checkout.session.completed" if opened && paid(object) => Some(PaymentEvent::Paid {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
         }),
-        "checkout.session.async_payment_succeeded" => Some(PaymentEvent::Paid {
+        "checkout.session.async_payment_succeeded" if opened => Some(PaymentEvent::Paid {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
         }),
-        "checkout.session.expired" => Some(PaymentEvent::Expired {
+        "checkout.session.expired" if opened => Some(PaymentEvent::Expired {
             session_id: session(),
             order_id,
         }),
-        "charge.refunded" => text("payment_intent").map(|payment_id| PaymentEvent::Refunded {
-            payment_id,
-            amount_refunded: object["amount_refunded"]
-                .as_i64()
-                .zip(text("currency"))
-                .map(|(amount, currency)| Money::new(amount, currency)),
-        }),
+        "charge.refunded" if opened => {
+            text("payment_intent").map(|payment_id| PaymentEvent::Refunded {
+                payment_id,
+                amount_refunded: object["amount_refunded"]
+                    .as_i64()
+                    .zip(text("currency"))
+                    .map(|(amount, currency)| Money::new(amount, currency)),
+            })
+        }
         _ => None,
     };
     Ok(Webhook {
@@ -314,8 +340,33 @@ mod tests {
     }
 
     #[test]
+    fn refuses_timestamps_at_the_ends_of_time() {
+        for t in [i64::MIN, i64::MIN + 100, i64::MAX] {
+            let header = format!("t={t},v1=00");
+            assert!(verify(b"body", &header, "secret", 100, 300).is_err());
+        }
+    }
+
+    #[test]
+    fn keeps_its_secret_out_of_debug_output() {
+        let stripe = format!("{:?}", Stripe::new("sk_live_secret"));
+        assert!(!stripe.contains("sk_live_secret"), "{stripe}");
+        let config = format!(
+            "{:?}",
+            StripeConfig {
+                secret: Some("sk_live_secret".into()),
+                webhook_secret: Some("whsec_secret".into()),
+                webhook_path: "/stripe/webhook".into(),
+                webhook_tolerance: std::time::Duration::from_secs(300).into(),
+                api_base: "https://api.stripe.com".into(),
+            }
+        );
+        assert!(!config.contains("secret\""), "{config}");
+    }
+
+    #[test]
     fn reads_the_events_it_handles() {
-        let completed = br#"{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_intent":"pi_1","payment_status":"paid","client_reference_id":"42"}}}"#;
+        let completed = br#"{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_intent":"pi_1","payment_status":"paid","client_reference_id":"42","metadata":{"ticketing_order_id":"42"}}}}"#;
         let webhook = parse(completed).unwrap();
         assert_eq!(
             webhook.event,
@@ -325,9 +376,14 @@ mod tests {
                 order_id: Some(42)
             })
         );
-        let unpaid = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"unpaid"}}}"#;
+        let unpaid = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"unpaid","metadata":{"ticketing_order_id":"42"}}}}"#;
         assert_eq!(parse(unpaid).unwrap().event, None);
-        let refunded = br#"{"id":"evt_3","type":"charge.refunded","data":{"object":{"id":"ch_1","payment_intent":"pi_1","amount_refunded":1500,"currency":"usd"}}}"#;
+        // A session it didn't open, or another account's, is none of its business...
+        let link = br#"{"id":"evt_4","type":"checkout.session.completed","data":{"object":{"id":"cs_2","payment_status":"paid","client_reference_id":"42"}}}"#;
+        assert_eq!(parse(link).unwrap().event, None);
+        let connected = br#"{"id":"evt_5","type":"checkout.session.completed","account":"acct_1","data":{"object":{"id":"cs_3","payment_status":"paid","metadata":{"ticketing_order_id":"42"}}}}"#;
+        assert_eq!(parse(connected).unwrap().event, None);
+        let refunded = br#"{"id":"evt_3","type":"charge.refunded","data":{"object":{"id":"ch_1","payment_intent":"pi_1","amount_refunded":1500,"currency":"usd","metadata":{"ticketing_order_id":"42"}}}}"#;
         assert_eq!(
             parse(refunded).unwrap().event,
             Some(PaymentEvent::Refunded {
@@ -335,5 +391,7 @@ mod tests {
                 amount_refunded: Some(Money::usd(1500))
             })
         );
+        let theirs = br#"{"id":"evt_6","type":"charge.refunded","data":{"object":{"id":"ch_2","payment_intent":"pi_2","amount_refunded":1500,"currency":"usd"}}}"#;
+        assert_eq!(parse(theirs).unwrap().event, None);
     }
 }

@@ -13,7 +13,7 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    EventSeat, HoldRecord, HoldStatus, Inbox, OrderStatus, Outbox, Received, RefundStatus,
+    EventSeat, HoldRecord, HoldStatus, Inbox, OrderStatus, Outbox, Payment, Received, RefundStatus,
     TicketIssued, TicketsHeld, WaitingRoom, Webhooks, consistent,
 };
 
@@ -807,6 +807,54 @@ async fn a_session_opened_by_a_server_that_died_before_saving_it_is_still_paid()
                 Some(checkout.session_id.as_str())
             );
             assert_eq!(fresh(&ga).await.sold, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweeper_issuing_an_order_another_server_is_refunding_issues_no_tickets() {
+    let cluster = cluster(2).await;
+    let (ga, order) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            // Paid at the box office, its tickets not issued yet...
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let paid = hold.pay(Payment::offline("cash")).await.unwrap();
+            (ga, paid.order().clone())
+        })
+        .await;
+    // Server 0 refunds it, and before that commits, server 1's sweeper finds it paid without
+    // tickets and waits for its row...
+    let refunded = Arc::new(tokio::sync::Notify::new());
+    let refunding = {
+        let (app, refunded, order) = (
+            cluster.apps[0].clone(),
+            Arc::clone(&refunded),
+            order.clone(),
+        );
+        tokio::spawn(async move {
+            app.scope(async || {
+                db::transaction(async |_| {
+                    order.refund().await?;
+                    refunded.notify_one();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+        })
+    };
+    refunded.notified().await;
+    let sweep = cluster
+        .on(1, async || Tickets::sweep().await.unwrap())
+        .await;
+    refunding.await.unwrap().unwrap();
+    assert_eq!(sweep.reissued, 0);
+    cluster
+        .on(1, async || {
+            assert_eq!(order.tickets().count().await.unwrap(), 0);
+            assert_eq!(fresh(&ga).await.sold, 0);
         })
         .await;
 }

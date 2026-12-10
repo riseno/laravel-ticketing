@@ -88,8 +88,9 @@ impl<'a> Checkout<'a> {
     }
 
     /// The client's key for this checkout, such as an `Idempotency-Key` header. A repeat with
-    /// the key gives the same order; the key with another hold fails with
-    /// [`Error::IdempotencyKeyReused`]. Without one, the hold is the key.
+    /// the key gives the same order; the key with another of the buyer's holds fails with
+    /// [`Error::IdempotencyKeyReused`]. A signed-in buyer's keys are their own, so another buyer
+    /// can't take one from them. Without one, the hold is the key.
     ///
     /// ```no_run
     /// # async fn example(hold: laravel_ticketing::Hold, key: &str) -> laravel::Result<()> {
@@ -128,14 +129,10 @@ impl<'a> Checkout<'a> {
     async fn run(self) -> laravel::Result<CheckoutSession> {
         let hold = self.hold;
         let gateway = payments::gateway().await?;
-        let key = self
-            .key
-            .clone()
-            .unwrap_or_else(|| format!("hold-{}", hold.id));
         // Two holds checked out with one key at once both find no order for it, and the second's
         // insert of the key fails: once more, it finds the first's...
         let attempt = async || {
-            db::transaction_with_attempts(5, async |_| self.order(&key, gateway.name()).await).await
+            db::transaction_with_attempts(5, async |_| self.order(gateway.name()).await).await
         };
         let order = match attempt().await {
             Err(error) if db::is_unique_violation(&error) => attempt().await?,
@@ -195,18 +192,29 @@ impl<'a> Checkout<'a> {
     /// The order for this checkout: the key's, the hold's, or a new one, in a transaction. The
     /// hold is locked first, so its checkouts take turns, and SQLite's write lock is taken before
     /// anything is read.
-    async fn order(&self, key: &str, gateway: &str) -> laravel::Result<Order> {
+    async fn order(&self, gateway: &str) -> laravel::Result<Order> {
         let hold = self.hold;
         hold::lock(hold.id).await?;
-        let existing: Option<i64> = db::table(KEYS)
-            .filter(col("key").eq(key))
-            .value("order_id")
-            .await?;
+        // The hold has one order, so only a client's key needs a row: stored as its buyer's, so
+        // nobody else's key, nor a hold's id, can be taken from them...
+        let key = self.key.as_ref().map(|key| match hold.user_id {
+            Some(user) => format!("user-{user}:{key}"),
+            None => format!("guest:{key}"),
+        });
+        let existing: Option<i64> = match &key {
+            Some(key) => {
+                db::table(KEYS)
+                    .filter(col("key").eq(key))
+                    .value("order_id")
+                    .await?
+            }
+            None => None,
+        };
         if let Some(order) = existing {
             let order = Order::find_or_fail(order).await?;
             if order.hold_id != hold.id {
                 return Err(Error::IdempotencyKeyReused {
-                    key: key.to_owned(),
+                    key: self.key.clone().unwrap_or_default(),
                 }
                 .into());
             }
@@ -236,9 +244,11 @@ impl<'a> Checkout<'a> {
                 .await?
             }
         };
-        db::table(KEYS)
-            .insert(values! { key: key, order_id: order.id, created_at: clock::now()? })
-            .await?;
+        if let Some(key) = key {
+            db::table(KEYS)
+                .insert(values! { key: key, order_id: order.id, created_at: clock::now()? })
+                .await?;
+        }
         Ok(order)
     }
 }

@@ -340,7 +340,8 @@ impl Hold<Paid> {
     ///
     /// # Errors
     ///
-    /// Fails when the database can't be written.
+    /// Fails with [`Error::OrderNotPaid`] when the order was refunded or cancelled since it was
+    /// paid, or when the database can't be written.
     pub async fn issue(self) -> laravel::Result<Vec<crate::Ticket>> {
         let order = self.state.order;
         db::transaction_with_attempts(5, async |_| crate::models::ticket::issue(&order).await).await

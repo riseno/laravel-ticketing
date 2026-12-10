@@ -6,6 +6,7 @@ use common::{
     Cluster, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure, fresh, labels, outbox,
     refused, run_out, seat, user,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::http::client;
@@ -14,12 +15,14 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    EventSeat, FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox,
-    Payment, PaymentGateway, Received, RefundIssued, RefundStatus, SeatStatus, Stripe,
-    TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted,
-    WaitlistOffered, WaitlistStatus, Webhooks, consistent, sign_stripe_webhook,
+    CheckoutRequest, EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, OrderPaid,
+    OrderRefunded, OrderStatus, Outbox, Payment, PaymentGateway, Received, RefundIssued,
+    RefundStatus, SeatStatus, Stripe, TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld,
+    WaitingRoom, WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus, Webhooks, consistent,
+    sign_stripe_webhook,
 };
 use serde_json::json;
+use sha2::Sha256;
 
 fn hours(n: i64) -> Timestamp {
     laravel::now().plus(n.hours()).timestamp()
@@ -3129,6 +3132,281 @@ async fn a_waiting_room_catching_up_on_its_turns_takes_none_once_nobody_waits() 
                 .unwrap();
             assert_eq!(WaitingRoom::admit().await.unwrap(), 3);
             assert_eq!(room.value::<i64>("batches").await.unwrap(), Some(2));
+        })
+        .await;
+}
+
+/// The body signed as Stripe signs a webhook it sends now.
+fn signed_now(body: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    sign_stripe_webhook(body.as_bytes(), WEBHOOK_SECRET, now)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_session_the_package_didnt_open_pays_and_releases_nothing() {
+    let cluster = one().await;
+    let app = cluster.app();
+    let orders = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            // Stripe refused their sessions, as it refuses an address it doesn't take, so neither
+            // order has one...
+            cluster.gateway.fail(true);
+            let mut orders = Vec::new();
+            for _ in 0..2 {
+                let hold = Tickets::hold(&ga, 2).await.unwrap();
+                assert!(hold.checkout().await.unwrap_err().is_gateway());
+                orders.push(
+                    Order::first_where(Order::hold_id.eq(hold.id))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            cluster.gateway.fail(false);
+            orders
+        })
+        .await;
+    // A Payment Link of the same Stripe account takes `client_reference_id` from its URL, so a
+    // buyer pays $1 naming the first order, or lets such a session expire; an account connected
+    // to the platform opens sessions with any metadata, naming the second...
+    let session = |id: &str, order: i64, metadata: serde_json::Value| {
+        json!({
+            "id": id, "client_reference_id": order.to_string(), "payment_intent": format!("pi_{id}"),
+            "payment_status": "paid", "amount_total": 100, "currency": "usd", "metadata": metadata,
+        })
+    };
+    let events = [
+        json!({
+            "id": "evt_link_paid", "type": "checkout.session.completed",
+            "data": { "object": session("cs_link_paid", orders[0].id, json!({})) },
+        }),
+        json!({
+            "id": "evt_link_expired", "type": "checkout.session.expired",
+            "data": { "object": session("cs_link_expired", orders[0].id, json!({})) },
+        }),
+        json!({
+            "id": "evt_connected", "type": "checkout.session.completed", "account": "acct_mallory",
+            "data": { "object": session(
+                "cs_connected",
+                orders[1].id,
+                json!({ "ticketing_order_id": orders[1].id.to_string() }),
+            ) },
+        }),
+        // ...and a refund of another integration's charge would wait for its order forever.
+        json!({
+            "id": "evt_their_refund", "type": "charge.refunded",
+            "data": { "object": {
+                "id": "ch_theirs", "payment_intent": "pi_theirs", "amount_refunded": 100,
+                "currency": "usd", "metadata": {},
+            } },
+        }),
+    ];
+    for event in events {
+        let body = event.to_string();
+        app.post("/stripe/webhook")
+            .header("content-type", "application/json")
+            .header("stripe-signature", signed_now(&body))
+            .body(body)
+            .await
+            .assert_ok()
+            .assert_see("Ignored");
+    }
+    cluster
+        .on(0, async || {
+            for order in &orders {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                assert_eq!(
+                    (order.status, order.gateway_session_id.as_deref()),
+                    (OrderStatus::Pending, None)
+                );
+                assert_eq!(order.tickets().count().await.unwrap(), 0);
+                let hold = HoldRecord::find_or_fail(order.hold_id).await.unwrap();
+                assert_eq!(hold.status, HoldStatus::Active);
+            }
+        })
+        .await;
+}
+
+/// A form a request sent, by field.
+fn form(request: &laravel::http::client::Request) -> std::collections::HashMap<String, String> {
+    String::from_utf8_lossy(request.body())
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| {
+            (
+                key.replace("%5B", "[").replace("%5D", "]"),
+                value.to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stripe_charges_exactly_the_orders_total() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            // A seat at $79 and one at $49.99, and a bundle of three at $100: neither total is a
+            // whole number of cents per ticket...
+            let (concert, reserved, stalls) = priced_hall().await;
+            let (a3, b1) = (seat(&stalls, "A", "3").await, seat(&stalls, "B", "1").await);
+            db::table("ticketing_event_seats")
+                .filter(col("seat_id").eq(b1.id))
+                .update(values! { price: 4999 })
+                .await
+                .unwrap();
+            let seats = Tickets::hold_seats(&reserved, [a3.id, b1.id])
+                .await
+                .unwrap();
+            let mut days = Vec::new();
+            for name in ["Saturday", "Sunday", "Parking"] {
+                let day = concert
+                    .ticket_types()
+                    .create()
+                    .name(name)
+                    .capacity(10)
+                    .price(Money::usd(4000))
+                    .await
+                    .unwrap();
+                days.push(day);
+            }
+            let weekend = concert
+                .bundles()
+                .create()
+                .name("Weekend")
+                .price(Money::usd(10000))
+                .await
+                .unwrap();
+            for day in &days {
+                weekend.add(day).await.unwrap();
+            }
+            let bundle = Tickets::hold_bundle(&weekend, 1).await.unwrap();
+
+            let http = client::fake().with(
+                "api.stripe.com/v1/checkout/sessions",
+                json!({ "id": "cs_1", "url": "https://checkout.stripe.com/c/pay/cs_1" }),
+            );
+            let stripe = Stripe::new("sk_test_123");
+            for (hold, total) in [(&seats, 12_899), (&bundle, 10_000)] {
+                let order = hold.checkout().await.unwrap().order;
+                assert_eq!(order.total, Money::usd(total));
+                stripe
+                    .create_checkout(&CheckoutRequest {
+                        description: "Rust Fest".into(),
+                        success_url: "http://tickets.test/tickets".into(),
+                        cancel_url: "http://tickets.test".into(),
+                        idempotency_key: format!("ticketing-order-{}-checkout", order.id),
+                        order: order.clone(),
+                    })
+                    .await
+                    .unwrap();
+                let sent = http.sent();
+                let form = form(sent.last().unwrap());
+                let field = |name: &str| form[name].parse::<i64>().unwrap();
+                assert_eq!(
+                    field("line_items[0][quantity]")
+                        * field("line_items[0][price_data][unit_amount]"),
+                    total,
+                    "{form:?}"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_key_one_buyer_chose_blocks_no_other_buyers_checkout() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let (taylor, mallory) = (user("Taylor").await, user("Mallory").await);
+            let theirs = Tickets::hold(&ga, 1).for_user(&taylor).await.unwrap();
+            let mine = Tickets::hold(&ga, 1).for_user(&mallory).await.unwrap();
+            // Mallory checks out with the key Taylor's checkout without one has, and with the key
+            // Taylor's app will send...
+            for key in [format!("hold-{}", theirs.id), "checkout-1".to_owned()] {
+                mine.checkout().idempotency_key(key).await.unwrap();
+            }
+            let checkout = theirs.checkout().await.unwrap();
+            assert_eq!(checkout.order.hold_id, theirs.id);
+            let again = theirs
+                .checkout()
+                .idempotency_key("checkout-1")
+                .await
+                .unwrap();
+            assert_eq!(again.order.id, checkout.order.id);
+            // ...and a buyer's key with another of their holds is still refused.
+            let another = Tickets::hold(&ga, 1).for_user(&taylor).await.unwrap();
+            assert_eq!(
+                refused(another.checkout().idempotency_key("checkout-1").await),
+                Error::IdempotencyKeyReused {
+                    key: "checkout-1".into()
+                }
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_refunded_or_cancelled_before_its_tickets_were_issued_issues_none() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            for cancel in [false, true] {
+                // Paid at the box office, then refunded or cancelled before its tickets were
+                // printed...
+                let hold = Tickets::hold(&ga, 2).await.unwrap();
+                let paid = hold.pay(Payment::offline("cash")).await.unwrap();
+                if cancel {
+                    paid.order().cancel().await.unwrap();
+                } else {
+                    paid.order().refund().await.unwrap();
+                }
+                assert!(paid.issue().await.unwrap_err().is_order_not_paid());
+                assert_eq!(Tickets::sweep().await.unwrap().reissued, 0);
+            }
+            assert_eq!(Ticket::query().count().await.unwrap(), 0);
+            let ga = fresh(&ga).await;
+            assert_eq!((ga.sold, ga.held), (0, 0));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_hmac_the_application_makes_with_its_app_key_is_no_admission_token() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            concert.waiting_room().create().await.unwrap();
+            let (taylor, mallory) = (user("Taylor").await, user("Mallory").await);
+            concert.waiting_room().join(&taylor).await.unwrap();
+            WaitingRoom::admit().await.unwrap();
+            let token = common::token(&concert, &taylor).await;
+            // An application that signs what its users send with its APP_KEY, as many do, signs
+            // Mallory a token for Taylor's admission...
+            let entry = token.split('.').nth(1).unwrap();
+            let body = format!("A1.{entry}.{}.{}", mallory.id, concert.id);
+            let mut mac = Hmac::<Sha256>::new_from_slice(common::APP_KEY.as_bytes()).unwrap();
+            mac.update(body.as_bytes());
+            let forged = format!("{body}.{}", hex::encode(mac.finalize().into_bytes()));
+            let refused = Tickets::hold(&ga, 1)
+                .for_user(&mallory)
+                .admission(&forged)
+                .await
+                .unwrap_err();
+            assert!(refused.is_invalid_admission(), "{refused}");
+            let _hold = Tickets::hold(&ga, 1)
+                .for_user(&taylor)
+                .admission(&token)
+                .await
+                .unwrap();
         })
         .await;
 }

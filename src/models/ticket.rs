@@ -159,7 +159,7 @@ fn refusal(ticket: &Ticket) -> Option<Error> {
     })
 }
 
-/// `body`, followed by its signature: HMAC-SHA256 keyed with `TICKETING_QR_KEY`, or else
+/// `body`, followed by its signature: HMAC-SHA256 keyed from `TICKETING_QR_KEY`, or else
 /// `APP_KEY`, as QR payloads and admission tokens are signed.
 pub(crate) fn sign(body: &str) -> laravel::Result<String> {
     let signature = hex::encode(
@@ -186,7 +186,9 @@ pub(crate) fn signed(payload: &str) -> laravel::Result<Option<&str>> {
     Ok(right.then_some(body))
 }
 
-/// The HMAC that signs, keyed with `TICKETING_QR_KEY`, or else `APP_KEY`.
+/// The HMAC that signs, keyed with a key drawn from `TICKETING_QR_KEY`, or else `APP_KEY`, never
+/// with the key itself: an HMAC the application makes with its key of what a user sends would
+/// otherwise be a ticket or an admission token.
 fn signer() -> laravel::Result<Hmac<Sha256>> {
     let config = laravel::config();
     let key = config
@@ -198,7 +200,13 @@ fn signer() -> laravel::Result<Hmac<Sha256>> {
         .ok_or(Error::NotConfigured(
             "set TICKETING_QR_KEY, or APP_KEY, to the same value on every server to sign QR codes",
         ))?;
-    Hmac::new_from_slice(key.as_bytes()).map_err(|error| laravel::Error::msg(error.to_string()))
+    // The key as the message and a label as the HMAC's key, as HKDF extracts a key...
+    let drawn = Hmac::<Sha256>::new_from_slice(b"laravel-ticketing")
+        .expect("HMAC takes a key of any length")
+        .chain_update(key.as_bytes())
+        .finalize()
+        .into_bytes();
+    Ok(Hmac::new_from_slice(&drawn).expect("HMAC takes a key of any length"))
 }
 
 /// The ticket id and code in a QR payload whose signature is right.
@@ -323,8 +331,11 @@ impl<'a> IntoFuture for CheckIn<'a> {
 
 /// Issue `order`'s tickets in the caller's transaction, once: each has its place in the order,
 /// which is unique, so issuing again adds none, and its seat, in seat order, those of each part
-/// of a bundle's hold in turn. Records [`TicketIssued`] for each new one.
+/// of a bundle's hold in turn. Records [`TicketIssued`] for each new one. The order's row is
+/// locked and read first, and an order refunded or cancelled since it was paid is refused with
+/// [`Error::OrderNotPaid`], as its stock is back on sale.
 pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
+    let order = &crate::models::order::paid(order.id, "issued").await?;
     let parts = HoldRecord::find_or_fail(order.hold_id)
         .await?
         .parts()

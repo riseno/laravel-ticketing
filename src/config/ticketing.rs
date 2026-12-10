@@ -1,15 +1,17 @@
+use std::fmt;
+
 use laravel::config::Section;
 use laravel::time::ExactDuration;
 
 /// How ticketing behaves, read from the environment. Every server must read the same values,
-/// above all the key that signs QR codes.
+/// above all the key that signs QR codes. The `Debug` output never includes the key.
 ///
 /// ```no_run
 /// use laravel_ticketing::TicketingConfig;
 ///
 /// let hold_for = laravel::config().section::<TicketingConfig>().hold_for;
 /// ```
-#[derive(Debug, Clone, Section)]
+#[derive(Clone, Section)]
 pub struct TicketingConfig {
     /// How long a hold lasts when it doesn't say, read in minutes from `TICKETING_HOLD_MINUTES`.
     #[env("TICKETING_HOLD_MINUTES", minutes, default = 10)]
@@ -35,4 +37,17 @@ pub struct TicketingConfig {
     /// it, `APP_URL`.
     #[env("TICKETING_CANCEL_URL")]
     pub cancel_url: Option<String>,
+}
+
+impl fmt::Debug for TicketingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketingConfig")
+            .field("hold_for", &self.hold_for)
+            .field("waitlist_hold_for", &self.waitlist_hold_for)
+            .field("batch_holds", &self.batch_holds)
+            .field("qr_key", &self.qr_key.as_ref().map(|_| "[redacted]"))
+            .field("success_url", &self.success_url)
+            .field("cancel_url", &self.cancel_url)
+            .finish()
+    }
 }

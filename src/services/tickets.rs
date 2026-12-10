@@ -4,8 +4,8 @@ use serde::Serialize;
 use crate::models::hold::{self, HoldRecord, HoldRequest, HoldStatus};
 use crate::models::ticket;
 use crate::{
-    Bundle, CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, WaitlistEntry,
-    WaitlistStatus, payments,
+    Bundle, CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError,
+    WaitlistEntry, WaitlistStatus, payments,
 };
 
 /// Where ticketing starts: holds, check-ins, the sweeper and stats.
@@ -126,12 +126,12 @@ impl Tickets {
         }
         for id in ticket::unissued(BATCH).await? {
             let order = Order::find_or_fail(id).await?;
-            db::transaction_with_attempts(5, async |_| {
-                crate::models::order::lock(order.id).await?;
-                ticket::issue(&order).await
-            })
-            .await?;
-            sweep.reissued += 1;
+            match db::transaction_with_attempts(5, async |_| ticket::issue(&order).await).await {
+                Ok(_) => sweep.reissued += 1,
+                // Refunded or cancelled since it was read, so it has none to issue...
+                Err(error) if error.is_order_not_paid() => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(sweep)
     }

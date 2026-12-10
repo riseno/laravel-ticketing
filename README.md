@@ -18,6 +18,7 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 - [Run a waitlist](#run-a-waitlist)
 - [React to what happened](#react-to-what-happened)
 - [Run on many servers](#run-on-many-servers)
+- [Authorize who acts](#authorize-who-acts)
 - [Test your application](#test-your-application)
 - [Trying it out](#trying-it-out)
 - [What isn't supported yet](#what-isnt-supported-yet)
@@ -207,7 +208,8 @@ return Ok(Redirect::to(checkout.url));
 ```
 
 - **Stripe** is the gateway when `STRIPE_SECRET` is set. Set `STRIPE_WEBHOOK_SECRET` and point an endpoint at `/stripe/webhook` (or `STRIPE_WEBHOOK_PATH`) for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired` and `charge.refunded`. In test mode, `stripe listen --forward-to localhost:8000/stripe/webhook` prints the secret.
-- **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. Each webhook is stored once under Stripe's event id, so a repeat does nothing.
+- **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. A signed-in buyer's keys are their own, so another buyer can't take one from them. Each webhook is stored once under Stripe's event id, so a repeat does nothing.
+- **Only its own sessions**: the webhook settles a session only when the package opened it, which names its order in the session's metadata. A Payment Link's `client_reference_id`, which a buyer can set in its URL, pays nothing, and an event of an account connected to the platform is ignored. Give each application its own Stripe account, as two that share one would each see the other's sessions.
 - **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there, and is refunded automatically, with `refund_reason = "payment_after_expiry"`, when it isn't.
 - **A free order**, such as with a 100% code, is paid at checkout without the gateway.
 - **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`.
@@ -224,7 +226,7 @@ for ticket in user.tickets().await? {
 let ticket = ticket.transfer_to(&friend).await?; // the old payload stops working
 ```
 
-The payload is signed with HMAC-SHA256, keyed with `TICKETING_QR_KEY`, or else `APP_KEY`, which every server must share. A transfer replaces the code, and refuses a ticket that was checked in or voided, or moved on since it was loaded.
+The payload is signed with HMAC-SHA256, keyed from `TICKETING_QR_KEY`, or else `APP_KEY`, which every server must share. The key is drawn from yours, never yours itself, so nothing else your application signs with it is a ticket. Set `TICKETING_QR_KEY` to a long random value, so that rotating `APP_KEY` doesn't void the tickets you've sent. A transfer replaces the code, and refuses a ticket that was checked in or voided, or moved on since it was loaded.
 
 ## Check tickets in
 
@@ -272,7 +274,7 @@ let place = ga.waitlist().position(&user).await?;
 ga.waitlist().leave(&user).await?;
 ```
 
-Stock comes back when a hold expires or is released, or an order is refunded or cancelled, and the same transaction offers it to the head of the line, so nobody outside the line takes it first. The offer is a hold for `TICKETING_WAITLIST_HOLD_MINUTES` (15) and a `WaitlistOffered` event; `user.holds()` finds it. The line is strict: the head waits for as many as it asked for.
+Stock comes back when a hold expires or is released, or an order is refunded or cancelled, and the same transaction offers it to the head of the line, so nobody outside the line takes it first. The offer is a hold for `TICKETING_WAITLIST_HOLD_MINUTES` (15) and a `WaitlistOffered` event; `user.holds()` finds it. The line is strict: the head waits for as many as it asked for, and while it waits, what comes back is on sale to anyone, so give a ticket type with a waitlist a `max_per_order`.
 
 ## React to what happened
 
@@ -338,6 +340,26 @@ The load test runs three instances in one process on PostgreSQL 16, in CI's `loa
 Every run held all 2,000, and none was oversold. Through the waiting room, the buyers joined before the sale at about 8,700 a second, were let in at 10,600 to 10,700 a second with 1,000 every 100 ms set, and read their admissions at about 17,800 a second. Runners vary: the same holds measured about two thirds of these on the runner before.
 
 With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch. A signed-in buyer's hold also counts against their limits, four statements of its own that a batch doesn't share yet, and an admission adds one more. A bundle's hold is a hold of each of its ticket types, so a bundle of two costs about two holds, and reading the bundle's ticket types adds a query per hold.
+
+## Authorize who acts
+
+The package decides what's true of a sale: stock, limits, statuses and signatures. It doesn't know who's asking. It ships no `TicketPolicy`, as Laravel Rust's `#[policy]` can't be generic over your user yet, and its calls act on whatever hold, order or ticket they're given. So check these before you call:
+
+| Call | Check first |
+| --- | --- |
+| `Hold::find_active(id)`, then `checkout()` or `release()` | `hold.user_id == Some(user.id)`. A guest's hold has no user, so keep its id in the guest's session rather than taking one from the request |
+| `ticket.qr_code()`, `ticket.transfer_to(&friend)` | `ticket.user_id == Some(user.id)` |
+| `entry.hold()` of a waitlist entry | `entry.user_id == user.id` |
+| A buyer's own `order.refund()` or `ticket.refund()` | `order.user_id == Some(user.id)`, and leave out tickets they gave away: a refund voids a transferred ticket and pays its buyer back |
+| `hold.pay(..)`, `order.cancel()`, refunds for others, `Tickets::check_in(..)`, `Tickets::stats(..)` and the `ticketing:*` commands | Staff only |
+| `.for_user(&user)`, `waiting_room().join(&user)`, `waitlist().join(&user)` | The signed-in user, never an id the request names |
+| `.expires_in(..)`, `.success_url(..)`, `.cancel_url(..)` | Your own values, never the request's: a buyer would hold for a year, or be sent elsewhere after paying |
+
+A few more things are yours to decide:
+
+- **Limits count accounts.** `max_per_user` and an admission are each account's, so a guest has no limits, and one person with many accounts has many. Put a sale that bots will rush behind a waiting room, which only signed-in buyers get through, and make accounts cost something to open.
+- **Check in with the gate's event.** `Tickets::check_in(..).for_event(&event)` refuses another event's ticket; without it, any valid ticket of yours admits.
+- **Rate-limit checkout**, since a promo code is a guess away.
 
 ## Test your application
 

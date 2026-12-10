@@ -1,14 +1,17 @@
+use std::fmt;
+
 use laravel::config::Section;
 use laravel::time::ExactDuration;
 
-/// Stripe's keys and the webhook's route, read from the environment.
+/// Stripe's keys and the webhook's route, read from the environment. The `Debug` output never
+/// includes a secret.
 ///
 /// ```no_run
 /// use laravel_ticketing::StripeConfig;
 ///
 /// let webhook = laravel::config().section::<StripeConfig>().webhook_path.clone();
 /// ```
-#[derive(Debug, Clone, Section)]
+#[derive(Clone, Section)]
 pub struct StripeConfig {
     /// The secret key, `sk_test_...` in test mode, read from `STRIPE_SECRET`. Without it, the
     /// application uses [`FakeGateway`](crate::FakeGateway).
@@ -26,4 +29,19 @@ pub struct StripeConfig {
     /// Stripe's API, read from `STRIPE_API_BASE`, for a mock server.
     #[env("STRIPE_API_BASE", default = "https://api.stripe.com")]
     pub api_base: String,
+}
+
+impl fmt::Debug for StripeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StripeConfig")
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("webhook_path", &self.webhook_path)
+            .field("webhook_tolerance", &self.webhook_tolerance)
+            .field("api_base", &self.api_base)
+            .finish()
+    }
 }

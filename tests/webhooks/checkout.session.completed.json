@@ -18,7 +18,7 @@
       "expires_at": 1796086400,
       "livemode": false,
       "metadata": {
-        "order_id": "{order}"
+        "ticketing_order_id": "{order}"
       },
       "mode": "payment",
       "payment_intent": "pi_3Recorded",

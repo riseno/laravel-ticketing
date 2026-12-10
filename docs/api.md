@@ -72,7 +72,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `FakeGateway` | `new()`, `sessions()`, `refunds()`, `expired()`, `fail(bool)`, `pay(session)`, `paid(session)`, `expired_webhook(session)`, `refunded_webhook(session)`, `partly_refunded_webhook(session, amount_refunded)`; `FakeSession`, `FakeRefund` |
 | `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid`, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
 | `stripe_webhook` | The `POST` handler the provider routes at `STRIPE_WEBHOOK_PATH` |
-| `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook` |
+| `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook`: checkout events only of sessions the package opened, and none of a connected account's |
 
 ## Events
 
@@ -116,7 +116,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `PromoCodeNotFound { code }` | 422 | No such code for the event |
 | `PromoCodeUsedUp { code, max_uses }` | 422 | Every use is taken |
 | `PromoCodeExpired { code }` | 422 | Past `expires_at` |
-| `IdempotencyKeyReused { key }` | 422 | A checkout key used with another hold |
+| `IdempotencyKeyReused { key }` | 422 | A checkout key used with another of the buyer's holds |
 | `AlreadyCheckedIn { at, gate }` | 409 | A second scan, or a transfer of a used ticket |
 | `InvalidTicket` | 422 | A forged, misread or replaced payload |
 | `TicketVoid { ticket, status }` | 409 | A refunded or cancelled ticket, scanned or refunded again |
@@ -150,7 +150,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `TICKETING_HOLD_MINUTES` | `10` | How long a hold lasts |
 | `TICKETING_WAITLIST_HOLD_MINUTES` | `15` | How long a waitlist offer lasts |
 | `TICKETING_BATCH_HOLDS` | `false` | Each server writes its holds of a ticket type in batches of up to 64, one stock update per batch, shared out first come, first served when it runs out |
-| `TICKETING_QR_KEY` | `APP_KEY` | The key that signs QR payloads, the same on every server |
+| `TICKETING_QR_KEY` | `APP_KEY` | The key that QR payloads' and admission tokens' signing key is drawn from, the same on every server |
 | `TICKETING_SUCCESS_URL` | `APP_URL/tickets` | Where Stripe sends a buyer who paid |
 | `TICKETING_CANCEL_URL` | `APP_URL` | Where Stripe sends a buyer who left |
 | `STRIPE_SECRET` | unset: the fake gateway | Stripe's secret key |
