@@ -2905,7 +2905,8 @@ async fn a_batch_of_bundle_holds_shares_out_a_pool_its_ticket_types_share_as_if_
             app.scope(async || Tickets::hold_bundle(&both, 1).await)
                 .await
         }));
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // So they reach the writer in this order, with room for a slow runner...
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     blocker.await.unwrap().unwrap();
     let mut results = Vec::new();
