@@ -7,9 +7,9 @@ description = "Ticketing for Laravel Rust: events and ticket types the business 
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/riseno/laravel-ticketing"
+homepage = "https://packages.atomesh.io/packages/laravel-ticketing"
 keywords = ["laravel", "ticketing", "tickets", "stripe", "events"]
 categories = ["web-programming"]
-publish = false
 exclude = [".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]

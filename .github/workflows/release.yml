@@ -12,11 +12,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Tag matches the Cargo.toml version
+      - name: Tag matches the Cargo.toml version and a CHANGELOG entry
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
+            exit 1
+          fi
+          if ! grep -qx "## $version" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $version' entry"
             exit 1
           fi
 
@@ -24,12 +28,42 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
-  release:
+  # crates.io trusts this workflow (Trusted Publishing), so the job gets a short-lived token
+  # instead of a stored secret.
+  publish:
     needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      # A version crates.io already has is skipped, so a re-run, or a release published by hand,
+      # still finishes. laravel-rust's `database` builds only with a driver, which the check before
+      # upload needs too; the published crate doesn't pick one.
+      - run: |
+          version=${GITHUB_REF_NAME#v}
+          if curl --silent --fail --output /dev/null --user-agent "$GITHUB_REPOSITORY release.yml" "https://crates.io/api/v1/crates/laravel-ticketing/$version"; then
+            echo "laravel-ticketing $version is already on crates.io"
+          else
+            cargo publish --features laravel/database-sqlite
+          fi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release:
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+      - uses: actions/checkout@v7
+      # The notes are the version's CHANGELOG entry, up to the next heading.
+      - run: |
+          awk -v heading="## ${GITHUB_REF_NAME#v}" '$0 == heading { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

@@ -82,7 +82,10 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ```rust
 #[listener(queued)]
-async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Result<()> { /* .. */ }
+async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Result<()> {
+    // ..
+    Ok(())
+}
 ```
 
 | Event | Fields besides `id` | When |

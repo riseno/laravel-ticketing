@@ -31,7 +31,7 @@ Requirements: Rust 1.99, `laravel-rust` 0.3.0, and PostgreSQL 13 or later or MyS
 
 ```toml
 [dependencies]
-laravel-ticketing = { git = "https://github.com/riseno/laravel-ticketing" }
+laravel-ticketing = "0.1"
 ```
 
 Register the provider, implement `HasTickets` for your user, then run `migrate`:

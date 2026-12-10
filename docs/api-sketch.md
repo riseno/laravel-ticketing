@@ -1,7 +1,9 @@
 # API sketch
 
-Drafted before the code, to fix the shape of the public API. `docs/api.md` is the reference for
-what shipped; this file keeps the reasoning.
+Drafted before the code, to fix the shape of the public API, and kept for the reasoning.
+`docs/api.md` is the reference. The examples here show the API as 0.1.0 shipped it; what the
+security review and the dogfood test changed after pass 2 is in
+[the last section](#010-what-changed-before-the-release).
 
 ## The flow in one screen
 
@@ -24,14 +26,13 @@ let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 
 // Checkout creates the order and a Stripe Checkout Session, idempotently.
 let checkout = hold.checkout().with_promo("EARLY").await?;
-redirect_to(&checkout.url);
-
-// Stripe's webhook (a route the provider registers) confirms payment and issues the tickets.
+// Redirect to checkout.url. Stripe's webhook (a route the provider registers) confirms payment
+// and issues the tickets.
 
 let tickets = user.tickets().get().await?;
-let payload = tickets[0].qr_code();                    // HMAC-signed, for the QR image
+let payload = tickets[0].qr_code()?;                   // HMAC-signed, for the QR image
 tickets[0].transfer_to(&friend).await?;
-Tickets::check_in(&scanned).at_gate("A").await?;      // Err(AlreadyCheckedIn { at, gate })
+concert.check_in(&scanned).at_gate("A").await?;       // Err(AlreadyCheckedIn { at, gate })
 order.refund().await?;
 ga.waitlist().join(&user).await?;
 ```
@@ -51,8 +52,8 @@ ga.waitlist().join(&user).await?;
 | A queue for sold-out stock | `Waitlist`, `WaitlistEntry` (model) | `ticketing_waitlist_entries` |
 | Money | `Money { amount, currency }` embedded in two columns | |
 | Payment | `PaymentGateway` trait: `Stripe`, `FakeGateway` | `ticketing_webhook_events` |
-| Domain events | `TicketsHeld`, `HoldExpired`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `OrderRefunded`, `WaitlistOffered` | `ticketing_outbox`, `ticketing_inbox` |
-| The entry point | `Tickets`: `hold`, `check_in`, `sweep`, `stats` | |
+| Domain events | `TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `RefundFailed`, `OrderRefunded`, `OrderCancelled`, `WaitlistOffered`, `WaitingRoomAdmitted` | `ticketing_outbox`, `ticketing_inbox` |
+| The entry point | Each action starts at its model: `ticket_type.hold(n)`, `event.check_in(payload)`; `Tickets` has the rest: `sweep`, `stats` | |
 
 Timed slots are ticket types with `slot_starts_at` and `slot_ends_at`: each slot has its own
 capacity, and a pool gives a day its limit. A separate slot concept would duplicate every rule.
@@ -61,8 +62,8 @@ capacity, and a pool gives a day its limit. A separate slot concept would duplic
 
 ```rust
 pub struct Hold<S = Unpaid> { .. }
-impl Hold<Unpaid> { fn checkout(&self) -> Checkout; async fn release(self); async fn pay(self, Payment) -> Hold<Paid> }
-impl Hold<Paid>   { async fn issue(self) -> Vec<Ticket> }
+impl Hold<Unpaid> { fn checkout(&self) -> Checkout<'_>; async fn release(self) -> Result<()>; async fn pay(self, Payment) -> Result<Hold<Paid>> }
+impl Hold<Paid>   { async fn issue(self) -> Result<Vec<Ticket>> }
 ```
 
 `issue` exists only on `Hold<Paid>`, and only `pay` makes one, so issuing an unpaid hold doesn't
@@ -80,7 +81,7 @@ followed by `issue`, and the sweeper issues any paid order whose tickets a crash
 | Hold expiry vs payment | Both move the hold with `WHERE status = 'active'`. The loser takes the other path: an expired hold's payment re-reserves the stock, or is refunded and recorded. |
 | Duplicate webhooks | `ticketing_webhook_events.id` is Stripe's event id, the primary key |
 | Duplicate checkout requests | `ticketing_idempotency_keys.key` unique, `ticketing_orders.hold_id` unique, and Stripe's `Idempotency-Key` |
-| Two gates, one ticket | `UPDATE ticketing_tickets SET checked_in_at = NOW .. WHERE id = ? AND code = ? AND checked_in_at IS NULL` |
+| Two gates, one ticket | `UPDATE ticketing_tickets SET checked_in_at = NOW .. WHERE id = ? AND code = ? AND event_id = ? AND checked_in_at IS NULL` |
 | Transfer vs check-in | the same `checked_in_at IS NULL` guard, and transfer rotates the code |
 | Waitlist fairness | entries claimed oldest first with `WHERE status = 'waiting'`, stock reserved in the same transaction that released it |
 | Background work | every row a sweeper or publisher works on is claimed with a conditional update, and on PostgreSQL and MySQL found with `FOR UPDATE SKIP LOCKED` |
@@ -102,7 +103,7 @@ event once.
 | `TICKETING_HOLD_MINUTES` | `10` |
 | `TICKETING_WAITLIST_HOLD_MINUTES` | `15` |
 | `TICKETING_BATCH_HOLDS` | `false`, the in-process single-writer batcher |
-| `TICKETING_QR_KEY` | derived from `APP_KEY` |
+| `TICKETING_QR_KEY` | `APP_KEY`; the signing key is drawn from it, never the key itself |
 | `TICKETING_SUCCESS_URL`, `TICKETING_CANCEL_URL` | `APP_URL` + `/tickets`, `APP_URL` |
 | `STRIPE_SECRET`, `STRIPE_WEBHOOK_SECRET` | unset: the fake gateway |
 
@@ -244,7 +245,7 @@ for seat in hold.seats().get().await? {
 }
 
 // Tickets carry their seat, so the gate shows it.
-let ticket = Tickets::check_in(&scanned).at_gate("A").await?;
+let ticket = concert.check_in(&scanned).at_gate("A").await?;
 println!("{}", ticket.seat_label.as_deref().unwrap_or("general admission"));
 ```
 
@@ -324,6 +325,7 @@ match concert.waiting_room().admission(&user).await? {
     Some(Admission::Waiting { position, expected_at }) => { /* "you're number 1,234" */ }
     Some(Admission::Admitted { token, quantity, expires_at }) => { /* send them to the shop */ }
     Some(Admission::Expired) | None => { /* join again, at the back */ }
+    Some(_) => {}                                                     // a state a later version adds
 }
 
 // A hold of a sale with a waiting room needs the buyer's token, standing or seated.
@@ -459,3 +461,51 @@ ga.waitlist().join(&user).admission(&token).await?; // or Err(AdmissionRequired)
 | A bundle hold's parts ending on every server's sweeper | its first hold's row locked (skip-locked), and every part moved `WHERE status = 'active'` |
 | A bundle hold's payment after it ran out, and new buyers | every part's stock taken again in one transaction, or none |
 | Refunds of one bundle on several servers | the order's row locked first, the bundle's tickets voided `WHERE status = 'valid'` |
+
+## 0.1.0: what changed before the release
+
+The security review and a test of the package in a new application changed these after pass 2.
+The examples above already use them.
+
+```rust
+// Every action starts at its model, and a method that lists rows is a query, as a relation is.
+let hold = ga.hold(2).for_user(&user).await?;              // was Tickets::hold(&ga, 2)
+let hold = reserved.hold_seats([a12, a13]).await?;         // was Tickets::hold_seats(..)
+let hold = weekend.hold(1).await?;                         // was Tickets::hold_bundle(..)
+let ticket = concert.check_in(&scanned).await?;            // was Tickets::check_in(..), any event
+let tickets = user.tickets().get().await?;                 // and user.orders(), hold.seats()
+
+// A refusal has a plain message for the buyer, and a request that expects JSON gets it with a
+// code and the fields: {"message": "Only 2 VIP tickets left.", "error": "sold_out", ..}.
+match ga.hold(3).await {
+    Err(error) => match Error::from_laravel(&error) {
+        Some(refusal) => println!("{}: {}", refusal.code(), refusal.message()),
+        None => return Err(error),
+    },
+    Ok(hold) => hold.release().await?,
+}
+
+// In a test, under refresh_database's frozen clock, let time pass for the package's timers.
+laravel_ticketing::testing::travel(11.minutes()).await?;
+```
+
+- **Users keyed by a `u64`**, as `laravel new` makes them, or an `i64`: `HasTickets` takes either
+  (`UserKey`), and the package's `user_id` columns hold `user.ticketing_id()`.
+- **Migrations** are named `0001_01_02_*`, so they run after the framework's and before the
+  application's own, which may change the `ticketing_*` tables.
+- **The fake gateway's checkout page**, `/ticketing/fake-checkout/{session}`, routed outside
+  production with the fake only, pays or cancels its session, so a development server takes
+  payments without Stripe's keys.
+- **Stripe trusts only its own metadata**, `ticketing_order_id`, never `client_reference_id`, and
+  ignores connected accounts' events. `PaymentEvent::Paid` carries the `amount`, and a payment of
+  another amount than the order's total is left unsettled. `refund.failed` makes a refund
+  `Failed`, with a `RefundFailed` event. A payment after its hold ran out keeps the limits and the
+  admission, or is refunded.
+- **Checkout sessions close with their hold**: `CheckoutRequest.expires_at`, which Stripe gets
+  clamped to 30 minutes to a day.
+- **`Money` displays** in its currency's units: `49.00 USD`, `5000 JPY`, `5.125 KWD`.
+- **`#[non_exhaustive]`** on every status enum, `Admission`, `PaymentEvent`, `Received`, `Error`,
+  the models, the events and the structs the package builds, so a `match` needs a `_` arm and a
+  later version can add a variant or a field.
+- **Listeners name `laravel::event::Event<OrderPaid>` in full**, as the prelude's `Event` is the
+  package's model.
