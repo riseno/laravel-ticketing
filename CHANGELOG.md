@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A checkout retried after a crash, however late, asks Stripe for the `expires_at` its first try asked, kept on the order as `checkout_expires_at`, so Stripe accepts its idempotency key; a first try that never reached Stripe is asked again with a new time once its own is too soon.
+- `hold.pay(..)` closes the buyer's open checkout session at the gateway before it records the payment, so a box-office sale can't be paid twice, and fails with `Error::Gateway` while the session can't be closed. Stripe's errors other than a `4xx` on expiring a session now count as failures.
+- Webhooks are stored once per gateway and event id, so two gateways' events with one id are each handled.
+- `STRIPE_PREFIX` names an application on a Stripe account it shares: it starts every idempotency key, and tags the package's sessions, payments and refunds as `metadata[ticketing_prefix]`, so the webhook route ignores other applications' events. `stripe_event_is_for(body, prefix)` makes the same check for applications that receive webhooks themselves. Unset, the keys are as before.
+- A hold made with a `TicketType` loaded before its pool, seats or limits per order or per user changed takes nothing, as the stock update checks them against the row.
+- Promo code discounts are rounded down, and refund shares split, to amounts Stripe takes in ISK, UGX and its three-decimal currencies.
+- The fake gateway's checkout page sends the buyer back to the checkout's own success and cancel URLs, which orders keep.
+- Two migrations: `ticketing_orders` gains `checkout_expires_at`, `success_url` and `cancel_url`, and `ticketing_webhook_events` is keyed by `(gateway, id)`.
+
 ## 0.1.0
 
 - First release, for `laravel-rust` 0.3.0: events and the ticket types, pools, price tiers and promo codes the business defines, as models; holds that never oversell, each one conditional `UPDATE`; Stripe Checkout with its signed webhook; tickets with signed QR codes, transfers and check-in at an event's door; refunds of whole orders, single tickets or some money; and a waitlist that offers returned stock to the next in line.

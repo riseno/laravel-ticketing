@@ -39,19 +39,27 @@ pub(crate) async fn show(Params(session): Params<String>) -> laravel::Result<Htm
     )))
 }
 
-/// `POST /ticketing/fake-checkout/{session}/pay`: pay the session, then on to the success URL.
+/// `POST /ticketing/fake-checkout/{session}/pay`: pay the session, then on to its checkout's
+/// success URL.
 pub(crate) async fn pay(Params(session): Params<String>) -> laravel::Result<Redirect> {
     let order = order(&session).await?;
+    let back = urls(&order).success;
     Webhooks::receive(fake::paid(&session, Some(order.id), Some(order.total))).await?;
-    Ok(Redirect::to(Urls::or_configured(None, None).success))
+    Ok(Redirect::to(back))
 }
 
 /// `POST /ticketing/fake-checkout/{session}/cancel`: expire the session, which gives the hold
-/// back, then on to the cancel URL.
+/// back, then on to its checkout's cancel URL.
 pub(crate) async fn cancel(Params(session): Params<String>) -> laravel::Result<Redirect> {
     let order = order(&session).await?;
     Webhooks::receive(fake::expired(&session, Some(order.id))).await?;
-    Ok(Redirect::to(Urls::or_configured(None, None).cancel))
+    Ok(Redirect::to(urls(&order).cancel))
+}
+
+/// Where the checkout that opened the order's session sends the buyer back to, or the configured
+/// URLs for a session opened before orders kept them.
+fn urls(order: &Order) -> Urls {
+    Urls::or_configured(order.success_url.clone(), order.cancel_url.clone())
 }
 
 /// The order the fake gateway opened this session for, or a `404`.

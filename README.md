@@ -174,7 +174,7 @@ println!("{} held until {}", hold.quantity, hold.expires_at);
 hold.release().await?; // or let it run out
 ```
 
-The hold is one `UPDATE ... SET held = held + 2 WHERE capacity - sold - held >= 2`, then the same on the pool, in one transaction: zero rows is `Error::SoldOut`, which says how many are left. `expires_at` is the database's time plus the hold's length, and the sweeper releases it when the database says it's past. `Hold` is `#[must_use]`, and its type says whether it's paid: only a `Hold<Paid>` can `issue` tickets, so an unpaid hold can't become tickets.
+The hold is one `UPDATE ... SET held = held + 2 WHERE capacity - sold - held >= 2`, then the same on the pool, in one transaction: zero rows is `Error::SoldOut`, which says how many are left. The update also matches the ticket type's pool, seats and limits to the ones it was loaded with, so a hold with a `TicketType` loaded before staff changed them takes nothing, and its error says to load it again. `expires_at` is the database's time plus the hold's length, and the sweeper releases it when the database says it's past. `Hold` is `#[must_use]`, and its type says whether it's paid: only a `Hold<Paid>` can `issue` tickets, so an unpaid hold can't become tickets.
 
 Without `expires_in`, a hold lasts `TICKETING_HOLD_MINUTES` (10). `user.holds()` lists a user's active holds.
 
@@ -223,14 +223,16 @@ return Ok(Redirect::to(checkout.url));
 ```
 
 - **Stripe** is the gateway when `STRIPE_SECRET` is set. Set `STRIPE_WEBHOOK_SECRET` and point an endpoint at `/stripe/webhook` (or `STRIPE_WEBHOOK_PATH`) for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `charge.refunded` and `refund.failed`. In test mode, `stripe listen --forward-to localhost:8000/stripe/webhook` prints the secret.
-- **The session closes with its hold**: checkout gives the gateway the hold's end as `expires_at`. Stripe keeps a session open for 30 minutes at least, so a shorter hold's session closes 40 minutes after its order was made, and the sweeper expires it sooner, when the hold runs out.
-- **Without Stripe's keys**, the fake gateway's page at `checkout.url` pays the session, or cancels it, which gives the hold back, as Stripe's checkout would. It isn't routed in production, or with any other gateway.
-- **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. A signed-in buyer's keys are their own, so another buyer can't take one from them. Each webhook is stored once under Stripe's event id, so a repeat does nothing.
-- **Only its own sessions**: the webhook settles a session only when the package opened it, which names its order in the session's metadata. A Payment Link's `client_reference_id`, which a buyer can set in its URL, pays nothing, and an event of an account connected to the platform is ignored. Give each application its own Stripe account, as two that share one would each see the other's sessions.
+- **The session closes with its hold**: checkout gives the gateway the hold's end as `expires_at`. Stripe keeps a session open for 30 minutes at least, so a shorter hold's session closes 40 minutes after its order was made, and the sweeper expires it sooner, when the hold runs out. The order keeps the time its first checkout asked for, so a retry after a crash, however late, asks Stripe the same, as its idempotency key needs.
+- **Without Stripe's keys**, the fake gateway's page at `checkout.url` pays the session, or cancels it, which gives the hold back, then sends the buyer to the checkout's `.success_url(..)` or `.cancel_url(..)`, as Stripe's checkout would. It isn't routed in production, or with any other gateway.
+- **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. A signed-in buyer's keys are their own, so another buyer can't take one from them. Each webhook is stored once under its gateway and event id, so a repeat does nothing.
+- **Only its own sessions**: the webhook settles a session only when the package opened it, which names its order in the session's metadata. A Payment Link's `client_reference_id`, which a buyer can set in its URL, pays nothing, and an event of an account connected to the platform is ignored.
+- **One Stripe account per application**: two applications on one account each get the other's events. If they must share one, give each its own `STRIPE_PREFIX`, such as `shop`. It starts the application's idempotency keys, as `shop-ticketing-order-7-checkout`, so they don't collide with the other's, nor, if you change it when you reset the database, with the keys Stripe keeps for a day. Its sessions, payments and refunds carry it as `metadata[ticketing_prefix]`, so its webhook route ignores the other's events. An event without a prefix, such as one of a session opened before the prefix was set, still counts. An application that hands `parse_stripe_event`'s webhooks to `Webhooks::receive` itself checks `stripe_event_is_for(body, prefix)` first.
 - **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there and the buyer's limits and admission allow them, as a hold would now. When they don't, it's refunded automatically, with `refund_reason = "payment_after_expiry"`. Stripe's delayed methods, such as SEPA and ACH debits, pay late as a rule.
 - **The amount it charged**: a payment of another amount than the order's total is left unsettled, and logged as an error, for you to look into.
+- **Amounts Stripe takes**: a promo code's discount is rounded down, and refunds are split by ticket, in amounts Stripe charges in the currency: whole krónur and shillings for ISK and UGX, which it takes in hundredths, and tens of fils for BHD, JOD, KWD, OMR and TND.
 - **A free order**, such as with a 100% code, is paid at checkout without the gateway.
-- **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`.
+- **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`. It closes the buyer's open checkout session first, so they can't pay there too. While the gateway can't close it, the payment fails with `Error::Gateway` and records nothing, so take no money yet.
 - **Another gateway**: implement `PaymentGateway`, register it with `TicketingServiceProvider::new().gateway(..)`, and send its webhooks to `Webhooks::receive`.
 
 ## Deliver tickets
@@ -340,7 +342,9 @@ The database is the only thing servers share, so any of them can serve any reque
 | One admission token on several servers | `UPDATE ... SET used = used + n WHERE used + n <= quantity AND expires_at > now` in each hold's transaction |
 | A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
 | A payment as its hold expires | both move the hold with `WHERE status = 'active'`, the hold's row locked first |
-| Duplicate and out-of-order webhooks | the gateway's event id as primary key, and status-guarded transitions; one that arrives too early is retried |
+| Duplicate and out-of-order webhooks | the gateway and its event id as primary key, and status-guarded transitions; one that arrives too early is retried |
+| A ticket type changed while servers hold with the one they loaded | the stock update also matches its pool, seats and limits, so a stale copy takes nothing |
+| A checkout retried on another server after a crash | the order keeps the first try's `expires_at`, so every retry sends Stripe the same form under the same key |
 | Duplicate checkouts | `orders.hold_id` unique, `ticketing_idempotency_keys`, Stripe's `Idempotency-Key` |
 | Two gates, one ticket | `UPDATE ... WHERE checked_in_at IS NULL` |
 | Refunds of one ticket, or a refund and a scan | the order's row locked first, its tickets read `FOR UPDATE` and voided `WHERE status = 'valid' AND checked_in_at IS NULL` |
@@ -432,7 +436,7 @@ It moves each stored time the package compares with the clock back by `span`: ho
 | `charge.refunded` | `data.object.metadata.ticketing_order_id`, which Stripe copies from the payment intent, with `payment_intent`, `amount_refunded` and `currency` |
 | `refund.failed` | `data.object.metadata.ticketing_order_id`, with the refund's `id` |
 
-The order's id is a string, as Stripe sends metadata, and an event with an `account` is ignored. `tests/webhooks/checkout.session.completed.json` in this repository is a recorded one.
+The order's id is a string, as Stripe sends metadata. An event with an `account` is ignored, and so is one whose `ticketing_prefix` isn't the application's `STRIPE_PREFIX`. `tests/webhooks/checkout.session.completed.json` in this repository is a recorded one.
 
 The package's own suite runs several `Application`s on one database, as separate servers: `cargo test` on SQLite, and on PostgreSQL or MySQL with `TEST_DATABASE_URL` and the driver's feature, as CI does.
 

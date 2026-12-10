@@ -3,8 +3,9 @@
 mod common;
 
 use common::{
-    Cluster, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure, fresh, labels, outbox,
-    refused, run_out, seat, user, with_stripe,
+    Cluster, FakeStripe, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure,
+    forget_session, fresh, labels, outbox, refused, run_out, seat, user, with_stripe,
+    with_stripe_envs,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::db::{self, col, values};
@@ -19,7 +20,7 @@ use laravel_ticketing::{
     EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus,
     Outbox, Payment, PaymentGateway, Received, RefundFailed, RefundIssued, RefundStatus,
     SeatStatus, Stripe, TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitingRoom,
-    WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus, Webhooks, consistent,
+    WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus, Webhook, Webhooks, consistent,
     sign_stripe_webhook, testing,
 };
 use serde_json::json;
@@ -3788,4 +3789,460 @@ async fn a_late_payment_that_would_pass_a_limit_is_refunded_as_if_its_stock_had_
             assert_eq!(cluster.gateway.refunds().len(), 3);
         })
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_retried_long_after_a_crash_asks_stripe_what_its_first_try_asked() {
+    let cluster = one().await;
+    let stripe = with_stripe(&cluster, "testing");
+    let api = FakeStripe::default();
+    stripe
+        .scope(async || {
+            let _http = api.install();
+            let (_concert, ga) = concert(10).await;
+            // A server asks Stripe for the session and dies before saving it. The buyer's retry
+            // comes 15 minutes later, when 31 minutes from now is past the 40 minutes after the
+            // order that the first try asked for...
+            let hold = ga.hold(2).await.unwrap();
+            let first = hold.checkout().await.unwrap();
+            forget_session(first.order.id).await;
+            stripe.travel(15.minutes());
+            let again = hold.checkout().await.unwrap();
+            assert_eq!(again.session_id, first.session_id);
+            assert_eq!(api.opened(), 1);
+
+            // A first try that never reached Stripe, for a hold of an hour, is retried 40 minutes
+            // on, when its time is too soon for a new session: Stripe refuses it, so the retry
+            // asks with a new time, which the next retry asks again...
+            let long = ga.hold(1).expires_in(1.hours()).await.unwrap();
+            api.unreachable(1);
+            assert!(long.checkout().await.is_err());
+            stripe.travel(40.minutes());
+            let opened = long.checkout().await.unwrap();
+            forget_session(opened.order.id).await;
+            let again = long.checkout().await.unwrap();
+            assert_eq!(again.session_id, opened.session_id);
+            assert_eq!(api.opened(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_office_payment_closes_the_buyers_checkout_session_first() {
+    let cluster = cluster(2).await;
+    let (hold, session) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = ga.hold(2).await.unwrap();
+            let session = hold.checkout().await.unwrap().session_id;
+            (hold, session)
+        })
+        .await;
+    // The buyer opened checkout on one server and pays at the till, on another...
+    cluster
+        .on(1, async || {
+            // While the gateway can't close their session, they could still pay there too, so
+            // nothing is taken...
+            cluster.gateway.fail(true);
+            let refused = hold
+                .clone()
+                .pay(Payment::offline("cash"))
+                .await
+                .unwrap_err();
+            assert!(refused.is_gateway(), "{refused}");
+            cluster.gateway.fail(false);
+            let order = Order::first_where(Order::hold_id.eq(hold.id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(order.status, OrderStatus::Pending);
+            assert!(cluster.gateway.expired().is_empty());
+
+            let paid = hold.pay(Payment::offline("cash")).await.unwrap();
+            assert_eq!(cluster.gateway.expired(), std::slice::from_ref(&session));
+            assert_eq!(paid.order().status, OrderStatus::Paid);
+            assert_eq!(paid.issue().await.unwrap().len(), 2);
+        })
+        .await;
+
+    // Stripe that fails to answer closes nothing, so the till waits; one that says the session
+    // can't be closed, as it's complete or expired already, lets it take the money...
+    let stripe = with_stripe(&cluster, "testing");
+    stripe
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "/expire",
+                    client::sequence()
+                        .push(500)
+                        .push(client::response().status(400).json(
+                            json!({ "error": { "message": "This Checkout Session is expired." } }),
+                        )),
+                )
+                .with(
+                    "api.stripe.com/v1/checkout/sessions",
+                    json!({ "id": "cs_till", "url": "https://checkout.stripe.com/c/pay/cs_till" }),
+                );
+            let (_concert, ga) = concert(10).await;
+            let hold = ga.hold(1).await.unwrap();
+            let order = hold.checkout().await.unwrap().order;
+            assert!(
+                hold.clone()
+                    .pay(Payment::offline("cash"))
+                    .await
+                    .unwrap_err()
+                    .is_gateway()
+            );
+            let paid = hold.pay(Payment::offline("cash")).await.unwrap();
+            assert_eq!(paid.order().status, OrderStatus::Paid);
+            let key = format!("ticketing-order-{}-expire", order.id);
+            let expired = http.sent().into_iter().filter(|request| {
+                request.url() == "https://api.stripe.com/v1/checkout/sessions/cs_till/expire"
+                    && request.header("idempotency-key") == Some(key.as_str())
+            });
+            assert_eq!(expired.count(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_gateways_webhooks_with_one_id_are_each_stored_and_handled_once() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let mut sessions = Vec::new();
+            for _ in 0..2 {
+                let hold = ga.hold(2).await.unwrap();
+                sessions.push(hold.checkout().await.unwrap().session_id);
+            }
+            // The fake and another gateway send events with the same id, for the two orders:
+            // each a refund that comes before its payment, so it waits...
+            let refunded = |gateway: &str, session: &str| Webhook {
+                id: "evt_1".into(),
+                gateway: gateway.into(),
+                kind: "charge.refunded".into(),
+                event: cluster.gateway.refunded_webhook(session).event,
+            };
+            let webhooks = [
+                refunded("fake", &sessions[0]),
+                refunded("paddle", &sessions[1]),
+            ];
+            for webhook in &webhooks {
+                assert!(matches!(
+                    Webhooks::receive(webhook.clone()).await.unwrap(),
+                    Received::Deferred(_)
+                ));
+                assert_eq!(
+                    Webhooks::receive(webhook.clone()).await.unwrap(),
+                    Received::Duplicate
+                );
+            }
+            for session in &sessions {
+                cluster.gateway.pay(session).await.unwrap();
+            }
+            // ...and the sweeper handles each once, its own gateway's...
+            db::table("ticketing_webhook_events")
+                .update(values! { locked_until: None::<Timestamp> })
+                .await
+                .unwrap();
+            assert_eq!(Tickets::sweep().await.unwrap().webhooks, 2);
+            assert_eq!(Tickets::sweep().await.unwrap().webhooks, 0);
+            for order in Order::query().get().await.unwrap() {
+                assert_eq!(order.status, OrderStatus::Refunded, "order {}", order.id);
+            }
+            assert_eq!(fresh(&ga).await.sold, 0);
+        })
+        .await;
+}
+
+/// A Stripe `checkout.session.completed` of `session` for `order`, paid in full, tagged with an
+/// application's `prefix`, if any, as the package tags its sessions.
+fn tagged(event: &str, session: &str, order: &Order, prefix: Option<&str>) -> (String, String) {
+    let (_, body) = completed(event, session, order.id, order.total.amount);
+    let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    if let Some(prefix) = prefix {
+        body["data"]["object"]["metadata"]["ticketing_prefix"] = json!(prefix);
+    }
+    let body = body.to_string();
+    (signed_now(&body), body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn applications_sharing_a_stripe_account_each_settle_only_their_own_events() {
+    let cluster = one().await;
+    let shop = with_stripe_envs(
+        &cluster,
+        &[("APP_ENV", "testing"), ("STRIPE_PREFIX", "shop")],
+    );
+    let (ours, failed, older) = shop
+        .scope(async || {
+            // Stripe opens the first session, and refuses the second, whose order is left without
+            // one, as another application's orders may have its ids and totals...
+            let http = client::fake().with(
+                "api.stripe.com/v1/checkout/sessions",
+                client::sequence()
+                    .push(json!({ "id": "cs_ours", "url": "https://checkout.stripe.com/c/pay/cs_ours" }))
+                    .push(500)
+                    .push(json!({ "id": "cs_older", "url": "https://checkout.stripe.com/c/pay/cs_older" })),
+            );
+            let (_concert, ga) = concert(10).await;
+            let ours = ga.hold(2).await.unwrap().checkout().await.unwrap().order;
+            let hold = ga.hold(2).await.unwrap();
+            assert!(hold.checkout().await.unwrap_err().is_gateway());
+            let failed = Order::first_where(Order::hold_id.eq(hold.id))
+                .await
+                .unwrap()
+                .unwrap();
+            let older = ga.hold(2).await.unwrap().checkout().await.unwrap().order;
+            // Its keys start with its prefix, and its session and payment carry it...
+            let sent = http.sent();
+            let opened = form(&sent[0]);
+            assert_eq!(
+                sent[0].header("idempotency-key"),
+                Some(format!("shop-ticketing-order-{}-checkout", ours.id).as_str())
+            );
+            assert_eq!(opened["metadata[ticketing_prefix]"], "shop");
+            assert_eq!(
+                opened["payment_intent_data[metadata][ticketing_prefix]"],
+                "shop"
+            );
+            (ours, failed, older)
+        })
+        .await;
+    let events = [
+        // Another application's session, tagged with its own prefix, that names an order of this
+        // one's with its total...
+        (
+            tagged("evt_theirs", "cs_theirs", &failed, Some("box-office")),
+            "Ignored",
+        ),
+        // ...one opened before this application set its prefix...
+        (tagged("evt_older", "cs_older", &older, None), "Handled"),
+        // ...and its own.
+        (
+            tagged("evt_ours", "cs_ours", &ours, Some("shop")),
+            "Handled",
+        ),
+    ];
+    for ((signature, body), result) in events {
+        shop.post("/stripe/webhook")
+            .header("content-type", "application/json")
+            .header("stripe-signature", signature)
+            .body(body)
+            .await
+            .assert_ok()
+            .assert_see(result);
+    }
+    // An application without a prefix leaves a tagged event to the application that tagged it...
+    let (signature, body) = tagged("evt_unprefixed", "cs_theirs", &failed, Some("shop"));
+    with_stripe(&cluster, "testing")
+        .post("/stripe/webhook")
+        .header("content-type", "application/json")
+        .header("stripe-signature", signature)
+        .body(body)
+        .await
+        .assert_ok()
+        .assert_see("Ignored");
+    shop.scope(async || {
+        for (order, status) in [
+            (&failed, OrderStatus::Pending),
+            (&older, OrderStatus::Paid),
+            (&ours, OrderStatus::Paid),
+        ] {
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(order.status, status, "order {}", order.id);
+        }
+        // ...and its refunds carry its prefix too.
+        let http = client::fake().with("api.stripe.com/v1/refunds", json!({ "id": "re_1" }));
+        let refund = Order::find_or_fail(ours.id)
+            .await
+            .unwrap()
+            .refund()
+            .await
+            .unwrap();
+        assert_eq!(refund.status, RefundStatus::Refunded);
+        let sent = http.sent();
+        assert_eq!(
+            sent[0].header("idempotency-key"),
+            Some(format!("shop-ticketing-refund-{}", refund.id).as_str())
+        );
+        assert_eq!(form(&sent[0])["metadata[ticketing_prefix]"], "shop");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_of_a_ticket_type_loaded_before_its_pool_or_limits_changed_takes_none() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            let venue = concert
+                .pools()
+                .create()
+                .name("Venue")
+                .capacity(2)
+                .await
+                .unwrap();
+            let row = db::table("ticketing_ticket_types").filter(col("id").eq(ga.id));
+            // Moved into a pool of two after it was loaded, it would hold three outside it...
+            row.update(values! { pool_id: venue.id }).await.unwrap();
+            let stale = ga.hold(3).await.unwrap_err();
+            assert!(stale.to_string().contains("load it again"), "{stale}");
+            assert_eq!(fresh(&ga).await.held, 0);
+            let ga = fresh(&ga).await;
+            assert!(matches!(
+                refused(ga.hold(3).await),
+                Error::SoldOut { available: 2, .. }
+            ));
+            // ...and with its limits lowered after it was loaded, it would pass them.
+            row.update(values! { max_per_order: 1 }).await.unwrap();
+            assert!(
+                ga.hold(2)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("load it again")
+            );
+            let ga = fresh(&ga).await;
+            assert!(matches!(
+                refused(ga.hold(2).await),
+                Error::OrderLimitExceeded { max: 1, .. }
+            ));
+            let taylor = user("Taylor").await;
+            let _held = ga.hold(1).for_user(&taylor).await.unwrap();
+            row.update(values! { max_per_user: 1 }).await.unwrap();
+            let stale = ga.hold(1).for_user(&taylor).await.unwrap_err();
+            assert!(stale.to_string().contains("load it again"), "{stale}");
+            assert!(matches!(
+                refused(fresh(&ga).await.hold(1).for_user(&taylor).await),
+                Error::UserLimitExceeded {
+                    max: 1,
+                    already: 1,
+                    ..
+                }
+            ));
+            let ga = fresh(&ga).await;
+            assert_eq!(ga.held, 1);
+            assert_eq!(Pool::find_or_fail(venue.id).await.unwrap().held, 1);
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amounts_in_krona_shillings_and_dinars_are_ones_stripe_takes() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            concert
+                .promo_codes()
+                .create()
+                .code("EARLY")
+                .percent_off(15)
+                .await
+                .unwrap();
+            // ISK and UGX are in hundredths that must be 00, three-decimal dinars in fils whose
+            // last digit must be 0: 999 ISK, 3,333 UGX and 5.120 KWD, three tickets each, 15% off,
+            // then refunded a ticket at a time...
+            for (price, step) in [
+                (Money::new(99_900, "isk"), 100),
+                (Money::new(333_300, "ugx"), 100),
+                (Money::new(5_120, "kwd"), 10),
+            ] {
+                let ticket_type = concert
+                    .ticket_types()
+                    .create()
+                    .name(price.currency.to_uppercase())
+                    .capacity(10)
+                    .price(price.clone())
+                    .await
+                    .unwrap();
+                let hold = ticket_type.hold(3).await.unwrap();
+                let checkout = hold.checkout().with_promo("EARLY").await.unwrap();
+                let order = checkout.order;
+                assert!(order.discount.amount > 0);
+                assert_eq!(order.discount.amount % step, 0, "{}", order.discount);
+                assert_eq!(order.total.amount % step, 0, "{}", order.total);
+                cluster.gateway.pay(&checkout.session_id).await.unwrap();
+                let mut refunded = 0;
+                for ticket in order
+                    .tickets()
+                    .order_by(Ticket::number)
+                    .get()
+                    .await
+                    .unwrap()
+                {
+                    let refund = ticket.refund().await.unwrap();
+                    assert_eq!(refund.amount.amount % step, 0, "{}", refund.amount);
+                    refunded += refund.amount.amount;
+                }
+                assert_eq!(refunded, order.total.amount);
+            }
+            let sent = cluster.gateway.refunds();
+            assert_eq!(sent.len(), 9);
+            for refund in sent {
+                let step = if refund.amount.currency == "kwd" {
+                    10
+                } else {
+                    100
+                };
+                assert_eq!(refund.amount.amount % step, 0, "{}", refund.amount);
+            }
+            // A fixed amount off is rounded down to whole krónur too...
+            let flat = concert
+                .promo_codes()
+                .create()
+                .code("FLAT")
+                .amount_off(1_050)
+                .await
+                .unwrap();
+            assert_eq!(
+                flat.discount(&Money::new(99_900, "isk")),
+                Money::new(1_000, "isk")
+            );
+            assert_eq!(flat.discount(&Money::usd(99_900)), Money::usd(1_050));
+            assert_eq!(
+                flat.discount(&Money::new(950, "isk")),
+                Money::new(950, "isk")
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fake_checkout_page_sends_each_buyer_back_to_their_own_checkouts_urls() {
+    let cluster = cluster(2).await;
+    let pages = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let mut pages = Vec::new();
+            for own in [true, true, false] {
+                let hold = ga.hold(1).await.unwrap();
+                let checkout = if own {
+                    hold.checkout()
+                        .success_url("https://shop.test/thanks")
+                        .cancel_url("https://shop.test/cart")
+                        .await
+                } else {
+                    hold.checkout().await
+                };
+                pages.push(checkout.unwrap().url.replace("http://tickets.test", ""));
+            }
+            pages
+        })
+        .await;
+    // Another server shows the pages, from what the orders keep...
+    let app = &cluster.apps[1];
+    app.post(format!("{}/pay", pages[0]))
+        .await
+        .assert_redirect_to("https://shop.test/thanks");
+    app.post(format!("{}/cancel", pages[1]))
+        .await
+        .assert_redirect_to("https://shop.test/cart");
+    app.post(format!("{}/pay", pages[2]))
+        .await
+        .assert_redirect_to("/tickets");
 }

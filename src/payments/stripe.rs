@@ -6,15 +6,20 @@ use std::fmt;
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::http::client;
+use laravel::time::Timestamp;
 use serde_json::Value;
 use sha2::Sha256;
 
 use super::{CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Webhook};
+use crate::models::order;
 use crate::{Error, Money, Order, StripeConfig};
 
 /// The metadata key that names the order of a session the package opened. A buyer can't set
 /// metadata, as they can a Payment Link's `client_reference_id`, so only it is trusted.
 const ORDER: &str = "ticketing_order_id";
+
+/// The metadata key that names the application, by its `STRIPE_PREFIX`, on an account it shares.
+const PREFIX: &str = "ticketing_prefix";
 
 /// The Stripe gateway: a Checkout Session per order, refunds, and session expiry, each sent
 /// with an idempotency key of the order's. Its `Debug` output never includes the secret key.
@@ -68,9 +73,27 @@ impl Stripe {
         idempotency_key: &str,
         form: Vec<(String, String)>,
     ) -> laravel::Result<Value> {
+        match self.send(path, idempotency_key, form).await? {
+            Ok(body) => Ok(body),
+            Err((_, message)) => Err(Error::Gateway(message).into()),
+        }
+    }
+
+    /// Post the form with the idempotency key, prefixed with `STRIPE_PREFIX`, and return Stripe's
+    /// answer, or the status and message of its refusal.
+    async fn send(
+        &self,
+        path: &str,
+        idempotency_key: &str,
+        form: Vec<(String, String)>,
+    ) -> laravel::Result<Result<Value, (u16, String)>> {
+        let key = match prefix() {
+            Some(prefix) => format!("{prefix}-{idempotency_key}"),
+            None => idempotency_key.to_owned(),
+        };
         let response = client::post(format!("{}{path}", self.api_base))
             .token(&self.secret)
-            .header("idempotency-key", idempotency_key)
+            .header("idempotency-key", key)
             .form(form)
             .await?;
         let body: Value = response.json().unwrap_or(Value::Null);
@@ -78,24 +101,48 @@ impl Stripe {
             let message = body["error"]["message"]
                 .as_str()
                 .map_or_else(|| format!("status {}", response.status()), str::to_owned);
-            return Err(Error::Gateway(format!("Stripe: {message}")).into());
+            return Ok(Err((
+                response.status().as_u16(),
+                format!("Stripe: {message}"),
+            )));
         }
-        Ok(body)
+        Ok(Ok(body))
     }
 }
 
+/// The application's `STRIPE_PREFIX`, if it has one.
+fn prefix() -> Option<String> {
+    let config = laravel::config();
+    config.section::<StripeConfig>().prefix().map(str::to_owned)
+}
+
+/// The metadata fields that name the order, and the application when it has a prefix, under
+/// `object`, such as `metadata` or `payment_intent_data[metadata]`.
+fn metadata(object: &str, order: i64) -> Vec<(String, String)> {
+    let mut fields = vec![field(&format!("{object}[{ORDER}]"), order)];
+    fields.extend(prefix().map(|prefix| field(&format!("{object}[{PREFIX}]"), prefix)));
+    fields
+}
+
+const MINUTE: i64 = 60;
+
 /// When the session closes, in seconds since the epoch: when the hold runs out, but Stripe wants
-/// 30 minutes to a day from when the session opens. Counted from when the order was made, so
-/// that a retry with the order's idempotency key sends Stripe the same value, as a key must,
-/// leaving ten minutes for the retry; an order older than that, which Stripe can't have opened a
-/// session for in time, counts from now.
-fn expires_at(request: &CheckoutRequest) -> i64 {
-    const MINUTE: i64 = 60;
+/// 30 minutes to a day from when the session opens. Counted from when the order was made, at
+/// least 40 minutes after it, or 31 minutes from `now` for an order whose first checkout came
+/// later.
+fn expires_at(request: &CheckoutRequest, now: i64) -> i64 {
     let made = request.order.created_at.as_second();
-    let now = laravel::now().timestamp().as_second();
     let soonest = (made + 40 * MINUTE).max(now + 31 * MINUTE);
     let latest = (made + 24 * 60 * MINUTE - MINUTE).max(soonest);
     request.expires_at.as_second().clamp(soonest, latest)
+}
+
+/// Keep `at`, in seconds since the epoch, as when the order's session closes, as
+/// [`order::keep_checkout_expires_at`] does, and return what's kept, in seconds.
+async fn keep(order: i64, at: i64, before: Option<i64>) -> laravel::Result<i64> {
+    let before = before.map(Timestamp::from_second).transpose()?;
+    let kept = order::keep_checkout_expires_at(order, Timestamp::from_second(at)?, before).await?;
+    Ok(kept.as_second())
 }
 
 fn field(name: &str, value: impl ToString) -> (String, String) {
@@ -121,28 +168,48 @@ impl PaymentGateway for Stripe {
             }
             _ => (1, order.total.amount),
         };
-        let mut form = vec![
-            field("mode", "payment"),
-            field("success_url", &request.success_url),
-            field("cancel_url", &request.cancel_url),
-            field("client_reference_id", order.id),
-            field(&format!("metadata[{ORDER}]"), order.id),
-            field(&format!("payment_intent_data[metadata][{ORDER}]"), order.id),
-            field("expires_at", expires_at(request)),
-            field("line_items[0][quantity]", quantity),
-            field("line_items[0][price_data][currency]", &order.total.currency),
-            field("line_items[0][price_data][unit_amount]", unit_amount),
-            field(
-                "line_items[0][price_data][product_data][name]",
-                &request.description,
-            ),
-        ];
-        if let Some(email) = &order.email {
-            form.push(field("customer_email", email));
-        }
-        let session = self
-            .post("/v1/checkout/sessions", &request.idempotency_key, form)
-            .await?;
+        let form = |expires_at: i64| {
+            let mut form = vec![
+                field("mode", "payment"),
+                field("success_url", &request.success_url),
+                field("cancel_url", &request.cancel_url),
+                field("client_reference_id", order.id),
+                field("expires_at", expires_at),
+                field("line_items[0][quantity]", quantity),
+                field("line_items[0][price_data][currency]", &order.total.currency),
+                field("line_items[0][price_data][unit_amount]", unit_amount),
+                field(
+                    "line_items[0][price_data][product_data][name]",
+                    &request.description,
+                ),
+            ];
+            form.extend(metadata("metadata", order.id));
+            form.extend(metadata("payment_intent_data[metadata]", order.id));
+            if let Some(email) = &order.email {
+                form.push(field("customer_email", email));
+            }
+            form
+        };
+        // The first checkout's time, kept on the order, so a retry after a crash sends what the
+        // first sent, as Stripe's idempotency key needs...
+        let now = laravel::now().timestamp().as_second();
+        let at = expires_at(request, now);
+        let first = match order.checkout_expires_at {
+            Some(first) => first.as_second(),
+            None => keep(order.id, at, None).await?,
+        };
+        let (path, key) = ("/v1/checkout/sessions", &request.idempotency_key);
+        let session = match self.send(path, key, form(first)).await? {
+            Ok(session) => session,
+            // ...unless Stripe refused it as too soon for a new session, so the first never
+            // reached Stripe, and a new time opens the session...
+            Err((400, message)) if first < now + 30 * MINUTE => {
+                tracing::info!(order = order.id, %message, "Stripe refused the first checkout's time; asking with a new one");
+                let again = keep(order.id, at, Some(now + 30 * MINUTE)).await?;
+                self.post(path, key, form(again)).await?
+            }
+            Err((_, message)) => return Err(Error::Gateway(message).into()),
+        };
         match (session["id"].as_str(), session["url"].as_str()) {
             (Some(id), Some(url)) => Ok(GatewaySession {
                 id: id.to_owned(),
@@ -160,20 +227,15 @@ impl PaymentGateway for Stripe {
             return Ok(());
         };
         let key = format!("ticketing-order-{}-expire", order.id);
-        match self
-            .post(
-                &format!("/v1/checkout/sessions/{session}/expire"),
-                &key,
-                Vec::new(),
-            )
-            .await
-        {
+        let path = format!("/v1/checkout/sessions/{session}/expire");
+        match self.send(&path, &key, Vec::new()).await? {
+            Ok(_) => Ok(()),
             // A session that's complete or expired already can't be paid either...
-            Err(error) if matches!(Error::from_laravel(&error), Some(Error::Gateway(_))) => {
-                tracing::info!(order = order.id, %error, "Stripe didn't expire the checkout session");
+            Err((400..=499, message)) => {
+                tracing::info!(order = order.id, %message, "Stripe didn't expire the checkout session");
                 Ok(())
             }
-            result => result.map(drop),
+            Err((_, message)) => Err(Error::Gateway(message).into()),
         }
     }
 
@@ -189,11 +251,11 @@ impl PaymentGateway for Stripe {
                 order.id
             ))
         })?;
-        let form = vec![
+        let mut form = vec![
             field("payment_intent", payment),
             field("amount", amount.amount),
-            field(&format!("metadata[{ORDER}]"), order.id),
         ];
+        form.extend(metadata("metadata", order.id));
         let refund = self.post("/v1/refunds", idempotency_key, form).await?;
         refund["id"]
             .as_str()
@@ -346,6 +408,35 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
     })
 }
 
+/// Whether a Stripe event is this application's, for applications that share a Stripe account,
+/// each with its own `STRIPE_PREFIX`: an event the package tagged with another prefix isn't, nor
+/// one tagged with a prefix when `prefix` is `None`. An event without a prefix is, as sessions
+/// opened before an application set its prefix have none. The webhook route checks it; an
+/// application that hands [`parse_stripe_event`](crate::parse_stripe_event)'s webhooks to
+/// [`Webhooks::receive`](crate::Webhooks::receive) itself checks it first.
+///
+/// ```
+/// use laravel_ticketing::stripe_event_is_for;
+///
+/// let event = br#"{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"metadata":{"ticketing_order_id":"7","ticketing_prefix":"shop"}}}}"#;
+/// assert!(stripe_event_is_for(event, Some("shop")));
+/// assert!(!stripe_event_is_for(event, Some("box-office")));
+/// assert!(!stripe_event_is_for(event, None));
+///
+/// let untagged = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"metadata":{"ticketing_order_id":"7"}}}}"#;
+/// assert!(stripe_event_is_for(untagged, Some("shop")));
+/// ```
+#[must_use]
+pub fn is_for(body: &[u8], prefix: Option<&str>) -> bool {
+    let Ok(event) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    match event["data"]["object"]["metadata"][PREFIX].as_str() {
+        Some(tagged) => Some(tagged) == prefix.filter(|prefix| !prefix.is_empty()),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +472,7 @@ mod tests {
                 webhook_path: "/stripe/webhook".into(),
                 webhook_tolerance: std::time::Duration::from_secs(300).into(),
                 api_base: "https://api.stripe.com".into(),
+                prefix: None,
             }
         );
         assert!(!config.contains("secret\""), "{config}");

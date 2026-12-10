@@ -16,9 +16,12 @@ const EVENT_PURCHASES: &str = "ticketing_event_purchases";
 pub(crate) struct Stock {
     pub ticket_type: i64,
     pub pool: Option<i64>,
-    /// Whether the ticket type has seats, which taking stock checks: a hold made with the ticket
-    /// type as it was before it had seats takes none.
+    /// Whether the ticket type has seats. Taking stock checks it, the pool and the limits per
+    /// order and per user against the ticket type's row: a hold made with the ticket type as it
+    /// was before one of them changed takes none.
     pub seated: bool,
+    pub max_per_order: Option<i64>,
+    pub max_per_user: Option<i64>,
 }
 
 impl Stock {
@@ -28,7 +31,22 @@ impl Stock {
             ticket_type: ticket_type.id,
             pool: ticket_type.pool_id,
             seated: ticket_type.seated,
+            max_per_order: ticket_type.max_per_order,
+            max_per_user: ticket_type.max_per_user,
         }
+    }
+
+    /// Whether the ticket type's row still has the pool, seats and limits this stock was taken
+    /// with, by the database.
+    pub(crate) fn unchanged(self) -> db::Condition {
+        let is = |column: &str, value: Option<i64>| match value {
+            Some(value) => col(column).eq(value),
+            None => col(column).is_null(),
+        };
+        col("seated").eq(self.seated)
+            & is("pool_id", self.pool)
+            & is("max_per_order", self.max_per_order)
+            & is("max_per_user", self.max_per_user)
     }
 
     /// Move `quantity` from available to held, if that many are available on both, and with
@@ -58,7 +76,7 @@ impl Stock {
             let taken = db::table(table)
                 .filter(col("id").eq(id))
                 .filter(available.clone())
-                .filter((table == TYPES).then(|| col("seated").eq(self.seated)))
+                .filter((table == TYPES).then(|| self.unchanged()))
                 .filter(queue.clone().filter(|_| table == TYPES))
                 .increment(column, quantity)
                 .await?;

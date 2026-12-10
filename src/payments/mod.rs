@@ -1,5 +1,5 @@
 //! Payments: the [`PaymentGateway`] trait, the webhooks that confirm payments, and settling a paid
-//! order. Every webhook is stored once under its gateway's event id, and handled under a lease, so
+//! order. Every webhook is stored once under its gateway and event id, and handled under a lease, so
 //! a duplicate does nothing and a crash leaves it for the sweeper.
 
 pub(crate) mod fake;
@@ -18,7 +18,7 @@ pub(crate) use settlement::{
     Settled, due_refunds, refund, refund_pending, refunded, settle, settle_and_issue,
 };
 #[cfg(feature = "stripe")]
-pub use stripe::{Stripe, parse, sign, verify};
+pub use stripe::{Stripe, is_for, parse, sign, verify};
 pub use webhooks::{PaymentEvent, Received, Webhook, Webhooks};
 pub(crate) use webhooks::{due_webhooks, handle};
 

@@ -3,6 +3,7 @@ use laravel::model::{BelongsTo, Draft, Hooks, Model, model};
 use laravel::time::Timestamp;
 
 use crate::database::clock;
+use crate::money::step;
 use crate::{Error, Event, Money};
 
 /// A discount for an event's orders: a percentage or a fixed amount off, with an optional limit
@@ -55,7 +56,8 @@ impl Hooks for PromoCode {
 }
 
 impl PromoCode {
-    /// What the code takes off `subtotal`: never more than the subtotal.
+    /// What the code takes off `subtotal`: never more than the subtotal, and rounded down to an
+    /// amount Stripe takes in the currency, such as whole krónur for ISK, so the total is one too.
     ///
     /// ```
     /// use laravel_ticketing::Money;
@@ -69,7 +71,11 @@ impl PromoCode {
             .percent_off
             .map_or(0, |percent| subtotal.amount * percent.clamp(0, 100) / 100);
         let amount = self.amount_off.unwrap_or(0).max(0);
-        subtotal.with_amount((percent + amount).min(subtotal.amount))
+        let off = percent + amount;
+        if off >= subtotal.amount {
+            return subtotal.clone();
+        }
+        subtotal.with_amount(off - off % step(&subtotal.currency))
     }
 
     /// Take one use of `code` for an order of `event_id`, or say why it can't be used.

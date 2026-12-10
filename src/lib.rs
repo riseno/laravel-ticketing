@@ -76,8 +76,8 @@ pub use payments::{
 };
 #[cfg(feature = "stripe")]
 pub use payments::{
-    Stripe, parse as parse_stripe_event, sign as sign_stripe_webhook,
-    verify as verify_stripe_signature,
+    Stripe, is_for as stripe_event_is_for, parse as parse_stripe_event,
+    sign as sign_stripe_webhook, verify as verify_stripe_signature,
 };
 pub use service_provider::TicketingServiceProvider;
 #[doc(hidden)]

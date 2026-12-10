@@ -263,8 +263,9 @@ impl Hold {
 
     /// Record that the hold was paid for outside a gateway, such as at a box office, and return
     /// the paid hold to [`issue`](Hold::issue). Its order is created, or the pending one is marked
-    /// paid. A payment that lands after the hold expired keeps its tickets while the stock is
-    /// still there and the buyer's limits and admission allow them, and fails with
+    /// paid, once the checkout session the buyer may have open at the gateway is closed, so they
+    /// can't pay twice. A payment that lands after the hold expired keeps its tickets while the
+    /// stock is still there and the buyer's limits and admission allow them, and fails with
     /// [`Error::SoldOut`], or the limit it would pass, when not.
     ///
     /// ```no_run
@@ -277,10 +278,20 @@ impl Hold {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::SoldOut`], [`Error::UserLimitExceeded`], [`Error::EventLimitExceeded`]
-    /// or [`Error::AdmissionUsedUp`] as above, or when the database can't be written.
+    /// Fails with [`Error::Gateway`] when the buyer's checkout session couldn't be closed, so take
+    /// no money until it can; with [`Error::SoldOut`], [`Error::UserLimitExceeded`],
+    /// [`Error::EventLimitExceeded`] or [`Error::AdmissionUsedUp`] as above; or when the database
+    /// can't be written.
     pub async fn pay(self, payment: Payment) -> laravel::Result<Hold<Paid>> {
         let id = self.id;
+        let open = Order::query()
+            .filter(Order::hold_id.eq(id) & Order::status.eq(OrderStatus::Pending))
+            .filter(Order::gateway_session_id.is_not_null())
+            .first()
+            .await?;
+        if let Some(order) = open {
+            payments::gateway().await?.expire_checkout(&order).await?;
+        }
         let paid = db::transaction_with_attempts(5, async |_| {
             lock(id).await?;
             let order = Order::for_hold(&self.record, &payment.gateway).await?;
@@ -740,14 +751,14 @@ impl<'a> Lane<'a> {
                 if outside && waiting_room::exists(event).await? {
                     required = Some(waiting_room::required(event).await?);
                 } else {
-                    seated_since(ticket_type).await?;
+                    changed_since(ticket_type).await?;
                 }
             }
             (0, left.min(spec.quantity - 1), None)
         } else {
             let (left, pool_left) = stock.left(true).await?;
             if pool_left.map_or(left, |pool| left.min(pool)) >= total {
-                seated_since(ticket_type).await?;
+                changed_since(ticket_type).await?;
             }
             (0, left, pool_left)
         };
@@ -885,6 +896,7 @@ impl<'a> Lane<'a> {
     /// Take what the batch shared out and didn't take.
     async fn take(&self) -> laravel::Result<()> {
         if self.held > self.taken && !self.stock.hold(self.held - self.taken, None).await? {
+            changed_since(self.ticket_type).await?;
             return Err(laravel::Error::msg(
                 "the stock changed while its rows were locked; hold again",
             ));
@@ -893,16 +905,18 @@ impl<'a> Lane<'a> {
     }
 }
 
-/// Refuse holds made with a ticket type loaded before it had seats, whose stock update found it
-/// seated, where what's left would have been enough.
-async fn seated_since(ticket_type: &TicketType) -> laravel::Result<()> {
-    let seated: Option<bool> = db::table(TYPES)
+/// Refuse holds made with a ticket type loaded before its seats, its pool or its limits per order
+/// or per user changed, whose stock update found the row changed, where what's left would have
+/// been enough.
+async fn changed_since(ticket_type: &TicketType) -> laravel::Result<()> {
+    let unchanged = db::table(TYPES)
         .filter(col("id").eq(ticket_type.id))
-        .value("seated")
+        .filter(Stock::of(ticket_type).unchanged())
+        .exists()
         .await?;
-    if !ticket_type.seated && seated == Some(true) {
+    if !unchanged {
         return Err(laravel::Error::msg(format!(
-            "{} was given seats after it was loaded; load it again and hold again",
+            "{}'s seats, pool or limits changed after it was loaded; load it again and hold again",
             ticket_type.name
         )));
     }
@@ -1042,7 +1056,8 @@ fn bundle_share(bundle: &InBundle, parts: &[Granted], prices: &[Money], part: us
             .collect();
     }
     let number = i64::try_from(part).map_or(i64::MAX, |part| part + 1);
-    let one = refund::share(bundle.price.amount, &weights, number);
+    let step = crate::money::step(&bundle.price.currency);
+    let one = refund::share(bundle.price.amount, step, &weights, number);
     bundle
         .price
         .with_amount(one.saturating_mul(bundle.quantity))

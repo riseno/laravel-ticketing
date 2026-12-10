@@ -8,15 +8,19 @@
 
 #![allow(dead_code, reason = "each test file uses some of these")]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use laravel::db::{self, col, values};
 use laravel::foundation::ApplicationBuilder;
+use laravel::http::client;
 use laravel::model::{create, model};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{CheckoutSession, FakeGateway, HasTickets, TicketingServiceProvider};
+use serde_json::json;
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
@@ -164,6 +168,11 @@ pub fn configure(url: &str, gateway: FakeGateway) -> ApplicationBuilder {
 /// An instance on the cluster's database with Stripe for its gateway, as `STRIPE_SECRET` makes
 /// it, in `env`.
 pub fn with_stripe(cluster: &Cluster, env: &str) -> Application {
+    with_stripe_envs(cluster, &[("APP_ENV", env)])
+}
+
+/// An instance on the cluster's database with Stripe for its gateway, and `envs` besides.
+pub fn with_stripe_envs(cluster: &Cluster, envs: &[(&str, &str)]) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -171,15 +180,107 @@ pub fn with_stripe(cluster: &Cluster, env: &str) -> Application {
             ("DB_MAX_CONNECTIONS", "4"),
             ("APP_KEY", APP_KEY),
             ("APP_URL", "http://tickets.test"),
-            ("APP_ENV", env),
             ("STRIPE_SECRET", "sk_test_123"),
             ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
         ])
+        .with_envs(envs.iter().copied())
         .with_providers(|providers| {
             providers.add(TicketingServiceProvider::new());
         })
         .with_migrations(migrations())
         .create()
+}
+
+/// Stripe's Checkout Sessions, for any number of instances, as its idempotency keys work: a key
+/// whose request opened a session answers with that session again for the same form, and refuses
+/// another form, and a new session must close at least 30 minutes after it opens, by the
+/// instance's clock. A refused or unreachable request keeps nothing, so its key may be used
+/// again.
+#[derive(Clone, Default)]
+pub struct FakeStripe {
+    state: Arc<Mutex<StripeState>>,
+}
+
+#[derive(Default)]
+struct StripeState {
+    /// Each key's form and the session it opened.
+    sessions: HashMap<String, (Vec<u8>, serde_json::Value)>,
+    /// How many of the next requests don't reach it.
+    unreachable: usize,
+}
+
+impl FakeStripe {
+    /// Answer the instance's requests to Stripe's Checkout Sessions, while the fake lives.
+    pub fn install(&self) -> client::HttpFake {
+        let stripe = self.clone();
+        client::fake().with(
+            "api.stripe.com/v1/checkout/sessions",
+            move |request: &client::Request| stripe.answer(request),
+        )
+    }
+
+    /// Let the next `n` requests fail to connect, as when Stripe can't be reached.
+    pub fn unreachable(&self, n: usize) {
+        self.state.lock().unwrap().unreachable = n;
+    }
+
+    /// How many sessions it opened.
+    pub fn opened(&self) -> usize {
+        self.state.lock().unwrap().sessions.len()
+    }
+
+    fn answer(&self, request: &client::Request) -> client::FakeHandler {
+        let mut state = self.state.lock().unwrap();
+        if state.unreachable > 0 {
+            state.unreachable -= 1;
+            return client::failed_connection();
+        }
+        let key = request
+            .header("idempotency-key")
+            .unwrap_or_default()
+            .to_owned();
+        let refuse = |message: &str| {
+            client::response()
+                .status(400)
+                .json(json!({ "error": { "message": message } }))
+                .into()
+        };
+        if let Some((form, session)) = state.sessions.get(&key) {
+            return if form.as_slice() == request.body() {
+                session.clone().into()
+            } else {
+                refuse(
+                    "Keys for idempotent requests can only be used with the same parameters they were first used with.",
+                )
+            };
+        }
+        let expires_at = String::from_utf8_lossy(request.body())
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("expires_at="))
+            .and_then(|at| at.parse::<i64>().ok())
+            .unwrap_or(0);
+        if expires_at < laravel::now().timestamp().as_second() + 30 * 60 {
+            return refuse(
+                "The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation.",
+            );
+        }
+        let id = format!("cs_{}", state.sessions.len());
+        let session = json!({ "id": id, "url": format!("https://checkout.stripe.com/c/pay/{id}") });
+        state
+            .sessions
+            .insert(key, (request.body().to_vec(), session.clone()));
+        session.into()
+    }
+}
+
+/// Clear the order's session, as a server that died after Stripe opened it, before saving it,
+/// leaves it.
+pub async fn forget_session(order: i64) {
+    db::table("ticketing_orders")
+        .filter(col("id").eq(order))
+        .update(values! { gateway_session_id: None::<String>, checkout_url: None::<String> })
+        .await
+        .unwrap();
 }
 
 /// `n` instances on a new, migrated database.

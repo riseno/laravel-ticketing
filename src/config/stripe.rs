@@ -30,6 +30,20 @@ pub struct StripeConfig {
     /// Stripe's API, read from `STRIPE_API_BASE`, for a mock server.
     #[env("STRIPE_API_BASE", default = "https://api.stripe.com")]
     pub api_base: String,
+    /// The application's own name on a Stripe account it shares with others, read from
+    /// `STRIPE_PREFIX`, such as `shop`: it starts every idempotency key the package sends, as
+    /// `shop-ticketing-order-7-checkout`, and the package's sessions, payments and refunds carry
+    /// it as `metadata[ticketing_prefix]`, so the webhook route ignores the others' events. Without
+    /// it, the keys are `ticketing-order-7-checkout` and the like, and nothing is tagged.
+    #[env("STRIPE_PREFIX")]
+    pub prefix: Option<String>,
+}
+
+impl StripeConfig {
+    /// The prefix, unless it's unset or empty.
+    pub(crate) fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref().filter(|prefix| !prefix.is_empty())
+    }
 }
 
 impl fmt::Debug for StripeConfig {
@@ -43,6 +57,7 @@ impl fmt::Debug for StripeConfig {
             .field("webhook_path", &self.webhook_path)
             .field("webhook_tolerance", &self.webhook_tolerance)
             .field("api_base", &self.api_base)
+            .field("prefix", &self.prefix)
             .finish()
     }
 }

@@ -25,7 +25,7 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`; codes are stored in capitals |
 | `HoldRecord` | `ticketing_holds` | `seats()`, a query of `Seat`s; `parts()`, awaited for its parts; `subtotal`, what checkout charges, each seat at its own price, or for a part of a bundle's hold its share of the bundle's price; `admission_id`, the waiting room admission it counts against; `bundle_id`, `bundle_quantity` and `bundle_hold_id`, the first part's id, for a hold of a bundle; `Hold` wraps it |
 | `Bundle` | `ticketing_bundles` | `hold(quantity)`, `ticket_types()`, whose `joined()` reads each with its `BundleItem`, the join row, with its `quantity` in one bundle; `add(&ticket_type)`, an `AddToBundle` with `.quantity(n)`; `price`, what one bundle costs |
-| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back; `bundle_id` for a bundle's, whose `quantity` is all its tickets |
+| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back; `bundle_id` for a bundle's, whose `quantity` is all its tickets; `checkout_expires_at`, `success_url` and `cancel_url`, what the checkout that opened its session asked the gateway for, which a retry asks again |
 | `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()`; `seat_id` and `seat_label` for a seat, `price`, which weighs its refund share, its share of the bundle's price for a bundle's; `bundle_number`, which of its order's bundles it's in, refunded together |
 | `Refund` | `ticketing_refunds` | `tickets()`, `order()`; `amount`, `quantity`, `reason`, `status`, `last_error` |
 | `WaitlistEntry` | `ticketing_waitlist_entries` | `hold()` |
@@ -36,7 +36,7 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`, `Failed`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`), `SeatStatus` (`Available`, `Held`, `Sold`). These, `Admission`, `PaymentEvent`, `Received` and `Error` are `#[non_exhaustive]`: a later version may add a variant, so a `match` needs a `_` arm. So are the models, the events, `CheckoutRequest`, `CheckoutSession`, `Payment`, `FakeSession`, `FakeRefund`, `Sweep`, `Stats`, the seat map's structs and the configuration sections: a later version may add a field, so code outside the package reads them and doesn't build them. `Money`, `Webhook` and `GatewaySession`, which an application or its gateway builds, aren't.
 
-`Money { amount, currency }`, the amount in the currency's smallest unit as Stripe counts it (cents for USD, yen for JPY, fils for KWD): `Money::new(amount, currency)`, `Money::usd(cents)`, `Money::eur(cents)`, `with_amount(n)`, `times(n)`, and `Display` in the currency's units, as `49.00 USD`, `5000 JPY` or `5.125 KWD`. A model field `price: Money` is the columns `price_amount` and `price_currency`.
+`Money { amount, currency }`, the amount in the currency's smallest unit as Stripe counts it (cents for USD, yen for JPY, fils for KWD): `Money::new(amount, currency)`, `Money::usd(cents)`, `Money::eur(cents)`, `with_amount(n)`, `times(n)`, and `Display` in the currency's units, as `49.00 USD`, `5000 JPY` or `5.125 KWD`. A model field `price: Money` is the columns `price_amount` and `price_currency`. Discounts and refund shares the package works out are amounts Stripe takes: multiples of 100 for ISK and UGX, which it takes in hundredths ending `00`, and of 10 for BHD, JOD, KWD, OMR and TND, whose last digit must be `0`.
 
 ## Selling
 
@@ -51,7 +51,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `WaitingRoom::create()` | A `CreateWaitingRoom`: `.opens_at(time)` (now), `.admit(buyers)` (100), `.every(span)` (10 seconds), `.admission_lasts(span)` (10 minutes), `.max_per_admission(tickets)` (the event's `max_per_user`, or 4), then await to set the room up; on a room there is, only what it names changes |
 | `Admission` | `Early { opens_at }`, before the sale opens, when places are drawn at random; `Waiting { position, expected_at }`; `Admitted { token, quantity, expires_at }`; `Expired`, when joining again goes to the back. It serializes with a `status` |
 | `WaitingRoom::admit()` | Lets the next batch of every waiting room whose turn has come in, and returns how many; the tick runs it every second on every server |
-| `Hold<Unpaid>` | `checkout()`, `release()`, `pay(payment)`, `Hold::find_active(id)`; dereferences to `HoldRecord` |
+| `Hold<Unpaid>` | `checkout()`, `release()`, `pay(payment)`, which first closes the buyer's open checkout session at the gateway, or fails with `Gateway` and records nothing; `Hold::find_active(id)`; dereferences to `HoldRecord` |
 | `Hold<Paid>` | `order()`, `issue()`, which returns the tickets once |
 | `Unpaid`, `Paid` | The hold's states |
 | `Checkout` | From `hold.checkout()`: `.with_promo(code)`, `.email(address)`, `.idempotency_key(key)`, `.success_url(url)`, `.cancel_url(url)`, then await for a `CheckoutSession { order, session_id, url }` |
@@ -67,14 +67,15 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | Item | What it does |
 | --- | --- |
 | `PaymentGateway` | `name()`, `create_checkout(&CheckoutRequest)`, `expire_checkout(&order)`, `refund(&order, &amount, idempotency_key)`, all or part of the payment |
-| `CheckoutRequest` | `order`, `description`, `success_url`, `cancel_url`, `idempotency_key`, `expires_at`: when the hold runs out, for the session to close then, or as soon after as the gateway allows. Stripe gets it clamped to 30 minutes to a day, counted from the order's creation so that retries send the same: 40 minutes after it for a shorter hold |
+| `CheckoutRequest` | `order`, `description`, `success_url`, `cancel_url`, `idempotency_key`, `expires_at`: when the hold runs out, for the session to close then, or as soon after as the gateway allows. Stripe gets it clamped to 30 minutes to a day, counted from the order's creation, 40 minutes after it for a shorter hold, and the first checkout's time is kept on the order, `checkout_expires_at`, so a retry sends the same however late it comes. A first try that never reached Stripe, whose time is too soon for a new session when it's retried, is asked again with a new one |
 | `GatewaySession` | `id`, `url` |
 | `Stripe::new(secret)` | The Stripe gateway (feature `stripe`) |
 | `FakeGateway` | `new()`, `sessions()`, `refunds()`, `expired()`, `fail(bool)`, `pay(session)`, `paid(session)`, `expired_webhook(session)`, `refunded_webhook(session)`, `partly_refunded_webhook(session, amount_refunded)`; `FakeSession` (with the `expires_at` checkout asked for), `FakeRefund`. An application resolves the one the provider registers without `STRIPE_SECRET`: `app.resolve::<FakeGateway>().await` |
-| `/ticketing/fake-checkout/{session}` | The fake's checkout page, routed outside production with the fake gateway only: the order, and buttons that `POST` to `/pay`, sending the payment's webhook, then to the success URL, or to `/cancel`, sending the session's expiry, which gives the hold back, then to the cancel URL (`TICKETING_SUCCESS_URL` and `TICKETING_CANCEL_URL`, or their defaults) |
-| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid { session_id, payment_id, order_id, amount }`, left unsettled when `amount` isn't the order's total, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far, and `RefundFailed { refund_id }`, the gateway's id of a refund it took and couldn't pay back); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
-| `stripe_webhook` | The `POST` handler the provider routes at `STRIPE_WEBHOOK_PATH` |
-| `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook`: checkout events only of sessions the package opened, and none of a connected account's. The package's sessions, their payment intents (so their charges) and its refunds carry `metadata[ticketing_order_id]`, the order's id as a string, which a recorded event needs to be replayed |
+| `/ticketing/fake-checkout/{session}` | The fake's checkout page, routed outside production with the fake gateway only: the order, and buttons that `POST` to `/pay`, sending the payment's webhook, then to the checkout's success URL, or to `/cancel`, sending the session's expiry, which gives the hold back, then to its cancel URL (its `.success_url(..)` and `.cancel_url(..)`, else `TICKETING_SUCCESS_URL` and `TICKETING_CANCEL_URL`, or their defaults) |
+| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once per gateway and id, and handles its `PaymentEvent` (`Paid { session_id, payment_id, order_id, amount }`, left unsettled when `amount` isn't the order's total, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far, and `RefundFailed { refund_id }`, the gateway's id of a refund it took and couldn't pay back); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
+| `stripe_webhook` | The `POST` handler the provider routes at `STRIPE_WEBHOOK_PATH`; it ignores an event that `stripe_event_is_for` says is another application's |
+| `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook`: checkout events only of sessions the package opened, and none of a connected account's. The package's sessions, their payment intents (so their charges) and its refunds carry `metadata[ticketing_order_id]`, the order's id as a string, which a recorded event needs to be replayed, and with `STRIPE_PREFIX`, `metadata[ticketing_prefix]` |
+| `stripe_event_is_for(body, prefix)` | Whether a Stripe event is the application's with this `STRIPE_PREFIX`: not when it carries another `ticketing_prefix`, or one when `prefix` is `None`; yes when it carries none, as a session opened before the prefix was set. For an application that hands `parse_stripe_event`'s webhooks to `Webhooks::receive` itself |
 
 ## Events
 
@@ -155,7 +156,7 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | `AdmissionUsedUp { quantity, used }` | 422 | A hold past what the admission's holds may have, or a late box-office payment past it |
 | `InvalidWaitingRoom { message }` | 422 | A waiting room that lets nobody in, or for no time |
 | `InvalidBundle { bundle, message }` | 422 | A bundle with no ticket types, a ticket type of another event or in another currency, or a quantity under one in it |
-| `Gateway(message)` | 502 | The gateway refused or was unreachable |
+| `Gateway(message)` | 502 | The gateway refused or was unreachable, or couldn't close the session of a hold paid at a box office |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |
 
@@ -174,6 +175,7 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | `STRIPE_WEBHOOK_PATH` | `/stripe/webhook` | The webhook route |
 | `STRIPE_WEBHOOK_TOLERANCE` | `300` | How old a signature may be, in seconds |
 | `STRIPE_API_BASE` | `https://api.stripe.com` | Stripe's API, for a mock server |
+| `STRIPE_PREFIX` | unset | The application's own name on a Stripe account it shares, such as `shop`: it starts the idempotency keys (`shop-ticketing-order-7-checkout`), and tags sessions, payments and refunds as `metadata[ticketing_prefix]`, so the webhook route ignores other applications' events. Unset, the keys are `ticketing-order-7-checkout`, `ticketing-order-7-expire` and `ticketing-refund-3`, and nothing is tagged |
 
 ## Console
 
@@ -186,4 +188,4 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 
 ## Tables
 
-`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`, `ticketing_waiting_rooms` (one per event, with its turn), `ticketing_waiting_room_entries` (one per event and buyer: their place, then their admission), `ticketing_bundles`, `ticketing_bundle_items` (one per bundle and ticket type in it, with how many).
+`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events` (one per gateway and event id), `ticketing_outbox`, `ticketing_inbox`, `ticketing_waiting_rooms` (one per event, with its turn), `ticketing_waiting_room_entries` (one per event and buyer: their place, then their admission), `ticketing_bundles`, `ticketing_bundle_items` (one per bundle and ticket type in it, with how many).

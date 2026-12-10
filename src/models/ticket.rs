@@ -339,6 +339,7 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
         .await?;
     let mut issued = Vec::new();
     let mut number = 0;
+    let step = crate::money::step(&order.subtotal.currency);
     for part in &parts {
         let seats = seats::sold(part.id).await?;
         let evenly = vec![1; usize::try_from(part.quantity).unwrap_or(0)];
@@ -353,7 +354,7 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
             let price = seat
                 .filter(|_| part.bundle_id.is_none())
                 .and_then(|seat| seat.held_price)
-                .unwrap_or_else(|| refund::share(part.subtotal.amount, &evenly, nth + 1));
+                .unwrap_or_else(|| refund::share(part.subtotal.amount, step, &evenly, nth + 1));
             let now = clock::now()?;
             let added = db::table(TICKETS)
                 .insert_or_ignore(values! {

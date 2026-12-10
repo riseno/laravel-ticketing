@@ -55,8 +55,8 @@ impl Tickets {
                 break;
             }
         }
-        for id in payments::due_webhooks(BATCH).await? {
-            if let Some(Ok(())) = payments::handle(&id).await? {
+        for (gateway, id) in payments::due_webhooks(BATCH).await? {
+            if let Some(Ok(())) = payments::handle(&gateway, &id).await? {
                 sweep.webhooks += 1;
             }
         }

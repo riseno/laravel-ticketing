@@ -168,8 +168,8 @@ impl<'a> Checkout<'a> {
         let session = gateway
             .create_checkout(&CheckoutRequest {
                 description: format!("{quantity} × {name} — {}", event.name),
-                success_url: urls.success,
-                cancel_url: urls.cancel,
+                success_url: urls.success.clone(),
+                cancel_url: urls.cancel.clone(),
                 idempotency_key: format!("ticketing-order-{}-checkout", order.id),
                 expires_at: hold.expires_at,
                 order: order.clone(),
@@ -180,6 +180,8 @@ impl<'a> Checkout<'a> {
             .update(values! {
                 gateway_session_id: &session.id,
                 checkout_url: &session.url,
+                success_url: &urls.success,
+                cancel_url: &urls.cancel,
                 updated_at: clock::now()?,
             })
             .await?;

@@ -74,6 +74,17 @@ pub struct Order {
     pub gateway_payment_id: Option<String>,
     /// Where the buyer pays.
     pub checkout_url: Option<String>,
+    /// When the first checkout asked the gateway to close the session, which a retry asks again,
+    /// as Stripe's idempotency key needs: the hold's end, or as soon after as Stripe allows.
+    #[serde(skip)]
+    pub checkout_expires_at: Option<Timestamp>,
+    /// Where the gateway sends the buyer after paying, as the checkout that opened its session
+    /// asked.
+    #[serde(skip)]
+    pub success_url: Option<String>,
+    /// Where the gateway sends a buyer who leaves, as the checkout that opened its session asked.
+    #[serde(skip)]
+    pub cancel_url: Option<String>,
     /// What its [`Refund`]s gave back, or are giving back, together.
     #[embed]
     pub refunded: Money,
@@ -376,6 +387,29 @@ pub(crate) async fn paid(id: i64, action: &'static str) -> laravel::Result<Order
         .into());
     }
     Ok(order)
+}
+
+/// Keep `at` as when the order's checkout session closes, unless a checkout kept a time before,
+/// or with `before`, kept one earlier than that, and return what's kept: what a retry of its
+/// checkout asks the gateway again, as another server may have kept one first.
+#[cfg(feature = "stripe")]
+pub(crate) async fn keep_checkout_expires_at(
+    id: i64,
+    at: Timestamp,
+    before: Option<Timestamp>,
+) -> laravel::Result<Timestamp> {
+    let row = db::table(ORDERS).filter(col("id").eq(id));
+    let kept = col("checkout_expires_at");
+    let replaced = match before {
+        Some(before) => kept.clone().is_null() | kept.lt(before),
+        None => kept.is_null(),
+    };
+    row.clone()
+        .filter(replaced)
+        .update(values! { checkout_expires_at: at })
+        .await?;
+    let kept: Option<Timestamp> = row.value("checkout_expires_at").await?;
+    Ok(kept.unwrap_or(at))
 }
 
 /// Lock the order's row until the transaction ends. Holds are locked before their orders.

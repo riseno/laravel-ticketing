@@ -127,6 +127,17 @@ fn decimals(currency: &str) -> u32 {
     }
 }
 
+/// The smallest amount Stripe charges or refunds in the currency, in its smallest unit: 100 for
+/// ISK and UGX, which it takes in hundredths that must be `00`, 10 for its three-decimal
+/// currencies, whose last digit must be `0`, and 1 for the rest. Every amount is a multiple of it.
+pub(crate) fn step(currency: &str) -> i64 {
+    match currency {
+        "isk" | "ugx" => 100,
+        "bhd" | "jod" | "kwd" | "omr" | "tnd" => 10,
+        _ => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

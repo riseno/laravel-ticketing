@@ -6,7 +6,10 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Cluster, User, cluster, cluster_with, concert, fresh, outbox, run_out, user};
+use common::{
+    Cluster, FakeStripe, User, cluster, cluster_with, concert, forget_session, fresh, outbox,
+    run_out, user, with_stripe,
+};
 use laravel::db::{self, col, values};
 use laravel::event::Event as Dispatched;
 use laravel::testing::prelude::*;
@@ -14,7 +17,7 @@ use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     EventSeat, HoldRecord, HoldStatus, Inbox, OrderStatus, Outbox, Payment, Received, RefundStatus,
-    TicketIssued, TicketsHeld, WaitingRoom, Webhooks, consistent,
+    TicketIssued, TicketsHeld, WaitingRoom, Webhook, Webhooks, consistent,
 };
 
 /// Every result of `work`, run once for each of `n` buyers, spread over the cluster's servers,
@@ -3484,6 +3487,177 @@ async fn rush_of_buyers(tickets: i64, buyers: usize, sale: Sale, batching: bool,
                 },
                 "each hold counted against its admission"
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkout_retried_on_two_servers_at_once_long_after_a_crash_opens_one_session() {
+    let cluster = cluster(1).await;
+    let servers = [
+        with_stripe(&cluster, "testing"),
+        with_stripe(&cluster, "testing"),
+    ];
+    let api = FakeStripe::default();
+    // Server 0 asks Stripe for the session and dies before saving it...
+    let (hold, first) = servers[0]
+        .scope(async || {
+            let _http = api.install();
+            let (_concert, ga) = concert(10).await;
+            let hold = ga.hold(2).await.unwrap();
+            let first = hold.checkout().await.unwrap();
+            forget_session(first.order.id).await;
+            (hold, first)
+        })
+        .await;
+    // ...and 15 minutes later, the buyer's retries reach both servers at once, which ask Stripe
+    // what server 0 asked, so it answers with its session...
+    for server in &servers {
+        server.travel(15.minutes());
+    }
+    let retries: Vec<_> = servers
+        .iter()
+        .map(|server| {
+            let (server, api, hold) = (server.clone(), api.clone(), hold.clone());
+            tokio::spawn(async move {
+                server
+                    .scope(async || {
+                        let _http = api.install();
+                        hold.checkout().await.unwrap().session_id
+                    })
+                    .await
+            })
+        })
+        .collect();
+    for retry in retries {
+        assert_eq!(retry.await.unwrap(), first.session_id);
+    }
+    assert_eq!(api.opened(), 1);
+    servers[1]
+        .scope(async || {
+            let order = Order::find_or_fail(first.order.id).await.unwrap();
+            assert_eq!(order.gateway_session_id, Some(first.session_id.clone()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_event_id_from_two_gateways_reaching_three_servers_at_once_is_handled_once_for_each() {
+    let cluster = cluster(3).await;
+    let (ga, sessions) = cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let mut sessions = Vec::new();
+            for _ in 0..2 {
+                let hold = ga.hold(2).await.unwrap();
+                sessions.push(hold.checkout().await.unwrap().session_id);
+            }
+            (ga, sessions)
+        })
+        .await;
+    // The fake and another gateway each send an event named `evt_1`, paying one order each...
+    let webhooks: Vec<Webhook> = ["fake", "paddle"]
+        .into_iter()
+        .zip(&sessions)
+        .map(|(gateway, session)| Webhook {
+            id: "evt_1".into(),
+            gateway: gateway.into(),
+            ..cluster.gateway.paid(session)
+        })
+        .collect();
+    let results = race(&cluster, 6, |i| {
+        let webhook = webhooks[i % 2].clone();
+        Box::pin(async move {
+            (
+                webhook.gateway.clone(),
+                Webhooks::receive(webhook).await.unwrap(),
+            )
+        })
+    })
+    .await;
+    for gateway in ["fake", "paddle"] {
+        let of = |received: Received| {
+            results
+                .iter()
+                .filter(|(of, result)| of == gateway && *result == received)
+                .count()
+        };
+        assert_eq!(
+            (of(Received::Handled), of(Received::Duplicate)),
+            (1, 2),
+            "{gateway}"
+        );
+    }
+    cluster
+        .on(2, async || {
+            assert_eq!(fresh(&ga).await.sold, 4);
+            assert_eq!(outbox("OrderPaid").await, 2);
+            assert_eq!(outbox("TicketIssued").await, 4);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holds_on_three_servers_with_a_ticket_type_loaded_before_it_joined_a_full_pool_take_none() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    let (ga, vip, venue) = cluster
+        .on(0, async || {
+            let (concert, ga) = concert(100).await;
+            let venue = concert
+                .pools()
+                .create()
+                .name("Venue")
+                .capacity(10)
+                .await
+                .unwrap();
+            let vip = concert
+                .ticket_types()
+                .create()
+                .name("VIP")
+                .capacity(10)
+                .price(Money::usd(14900))
+                .pool(&venue)
+                .await
+                .unwrap();
+            let _full = vip.hold(10).await.unwrap();
+            (ga, vip, venue)
+        })
+        .await;
+    // Every server has the ticket type loaded when it's moved into the full pool...
+    cluster
+        .on(1, async || {
+            db::table("ticketing_ticket_types")
+                .filter(col("id").eq(ga.id))
+                .update(values! { pool_id: venue.id })
+                .await
+                .unwrap();
+        })
+        .await;
+    let ga = Arc::new(ga);
+    let results = race(&cluster, 60, |_| {
+        let ga = Arc::clone(&ga);
+        Box::pin(async move {
+            ga.hold(1)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    })
+    .await;
+    for result in &results {
+        let error = result.as_ref().expect_err("a stale ticket type took stock");
+        assert!(error.contains("load it again"), "{error}");
+    }
+    cluster
+        .on(2, async || {
+            let ga = fresh(&ga).await;
+            assert_eq!((ga.held, ga.pool_id), (0, Some(venue.id)));
+            let pool = Pool::find_or_fail(venue.id).await.unwrap();
+            assert_eq!(pool.held, fresh(&vip).await.held + ga.held);
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
         })
         .await;
 }

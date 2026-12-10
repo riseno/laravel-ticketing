@@ -58,8 +58,8 @@ pub enum PaymentEvent {
     RefundFailed { refund_id: String },
 }
 
-/// A gateway's webhook, verified and read: its id, which is stored once, and the payment event,
-/// or `None` for one the package doesn't handle.
+/// A gateway's webhook, verified and read: its id, which is stored once for its gateway, and the
+/// payment event, or `None` for one the package doesn't handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Webhook {
     /// The gateway's id for the event, such as Stripe's `evt_...`.
@@ -107,10 +107,11 @@ pub enum Received {
 pub struct Webhooks;
 
 impl Webhooks {
-    /// Store the webhook under its id, once, then handle it: settle a paid order and issue its
-    /// tickets, release an expired session's hold, or record a refund. A repeat of a stored
-    /// webhook does nothing. A webhook whose handling fails is kept, and the sweeper tries it
-    /// again, so the gateway may be told it arrived.
+    /// Store the webhook under its gateway and id, once, then handle it: settle a paid order and
+    /// issue its tickets, release an expired session's hold, or record a refund. A repeat of a
+    /// stored webhook does nothing, and another gateway's event with the same id is its own. A
+    /// webhook whose handling fails is kept, and the sweeper tries it again, so the gateway may be
+    /// told it arrived.
     ///
     /// ```no_run
     /// # async fn example(webhook: laravel_ticketing::Webhook) -> laravel::Result<()> {
@@ -137,7 +138,7 @@ impl Webhooks {
         if stored == 0 {
             return Ok(Received::Duplicate);
         }
-        Ok(match handle(&webhook.id).await? {
+        Ok(match handle(&webhook.gateway, &webhook.id).await? {
             None => Received::Duplicate,
             Some(Ok(())) => Received::Handled,
             Some(Err(error)) => Received::Deferred(error),
@@ -145,19 +146,22 @@ impl Webhooks {
     }
 }
 
-/// Handle a stored webhook under a lease: `None` when another server has it or it's handled.
-pub(crate) async fn handle(id: &str) -> laravel::Result<Option<Result<(), String>>> {
-    let claimed = db::table(WEBHOOKS)
-        .filter(col("id").eq(id) & col("processed_at").is_null())
+/// Handle a gateway's stored webhook under a lease: `None` when another server has it or it's
+/// handled.
+pub(crate) async fn handle(gateway: &str, id: &str) -> laravel::Result<Option<Result<(), String>>> {
+    let row = db::table(WEBHOOKS).filter(col("gateway").eq(gateway) & col("id").eq(id));
+    let claimed = row
+        .clone()
+        .filter(col("processed_at").is_null())
         .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
         .update(values! { locked_until: clock::later(LEASE)?, attempts: col("attempts") + 1 })
         .await?;
     if claimed == 0 {
         return Ok(None);
     }
-    let (payload, attempts): (String, i64) = db::table(WEBHOOKS)
+    let (payload, attempts): (String, i64) = row
+        .clone()
         .select(["payload", "attempts"])
-        .filter(col("id").eq(id))
         .first()
         .await?
         .ok_or_else(|| laravel::Error::msg(format!("webhook `{id}` disappeared")))?;
@@ -167,33 +171,31 @@ pub(crate) async fn handle(id: &str) -> laravel::Result<Option<Result<(), String
     };
     match outcome {
         Ok(()) => {
-            db::table(WEBHOOKS)
-                .filter(col("id").eq(id))
-                .update(values! { processed_at: clock::now()?, locked_until: None::<Timestamp>, last_error: None::<String> })
+            row.update(values! { processed_at: clock::now()?, locked_until: None::<Timestamp>, last_error: None::<String> })
                 .await?;
             Ok(Some(Ok(())))
         }
         Err(error) => {
-            tracing::warn!(webhook = id, %error, "A payment webhook couldn't be handled yet");
-            db::table(WEBHOOKS)
-                .filter(col("id").eq(id))
-                .update(values! { locked_until: clock::later(backoff(attempts))?, last_error: error.to_string() })
+            tracing::warn!(webhook = id, gateway, %error, "A payment webhook couldn't be handled yet");
+            row.update(values! { locked_until: clock::later(backoff(attempts))?, last_error: error.to_string() })
                 .await?;
             Ok(Some(Err(error.to_string())))
         }
     }
 }
 
-/// The webhooks waiting to be handled again, oldest first: those that failed, and those whose
-/// receiver went down before it took them. A webhook just stored is its receiver's.
-pub(crate) async fn due_webhooks(limit: u64) -> laravel::Result<Vec<String>> {
+/// The webhooks waiting to be handled again, by gateway and id, oldest first: those that failed,
+/// and those whose receiver went down before it took them. A webhook just stored is its
+/// receiver's.
+pub(crate) async fn due_webhooks(limit: u64) -> laravel::Result<Vec<(String, String)>> {
     db::table(WEBHOOKS)
+        .select(["gateway", "id"])
         .filter(col("processed_at").is_null())
         .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
         .filter(col("attempts").gt(0) | col("created_at").le(clock::later(-LEASE)?))
         .order_by("created_at")
         .limit(limit)
-        .pluck("id")
+        .get()
         .await
 }
 

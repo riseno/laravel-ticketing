@@ -2,12 +2,13 @@ use laravel::config::Section;
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-use crate::payments::{parse, verify};
-use crate::{Error, StripeConfig, Webhooks};
+use crate::payments::{is_for, parse, verify};
+use crate::{Error, Received, StripeConfig, Webhooks};
 
 /// `POST /stripe/webhook`, or `STRIPE_WEBHOOK_PATH`: verify Stripe's signature, then store and
 /// handle the event once. A webhook stored before answers `200` again, and one the database can't
-/// store answers `500`, so Stripe sends it again.
+/// store answers `500`, so Stripe sends it again. An event of another application on the account,
+/// by its `STRIPE_PREFIX`, is ignored.
 ///
 /// ```no_run
 /// // The provider registers the route, outside the `web` group's session and CSRF check:
@@ -39,7 +40,12 @@ pub async fn stripe_webhook(
         laravel::now().timestamp().as_second(),
         tolerance,
     )?;
-    let received = Webhooks::receive(parse(body)?).await?;
+    let webhook = parse(body)?;
+    let received = if is_for(body, config.prefix()) {
+        Webhooks::receive(webhook).await?
+    } else {
+        Received::Ignored
+    };
     Ok(Json(
         json!({ "received": true, "result": format!("{received:?}") }),
     ))

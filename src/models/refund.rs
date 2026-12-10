@@ -11,6 +11,7 @@ use crate::database::clock;
 use crate::events::{OrderRefunded, RefundFailed, RefundIssued, outbox};
 use crate::models::order::{self, ORDERS};
 use crate::models::ticket::TICKETS;
+use crate::money::step;
 use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, payments};
 
 pub(crate) const REFUNDS: &str = "ticketing_refunds";
@@ -195,10 +196,10 @@ impl RefundRequest {
             None if everything => refundable.amount,
             // A money-only refund may have taken some of the tickets' shares already...
             None => {
-                let prices = weights(&order).await?;
+                let (prices, step) = (weights(&order).await?, step(&order.total.currency));
                 tickets
                     .iter()
-                    .map(|ticket| share(order.total.amount, &prices, ticket.number))
+                    .map(|ticket| share(order.total.amount, step, &prices, ticket.number))
                     .sum::<i64>()
                     .min(refundable.amount)
             }
@@ -450,9 +451,10 @@ async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
 }
 
 /// What ticket `number` paid of `total`, when each ticket weighs its `weights`, by number: the
-/// total split by weight, so the shares of every ticket add up to the total, with no cent lost to
-/// rounding.
-pub(crate) fn share(total: i64, weights: &[i64], number: i64) -> i64 {
+/// total split by weight in multiples of `step`, the smallest amount Stripe takes in the currency
+/// (see `money::step`), so the shares of every ticket add up to the total, with no cent lost to
+/// rounding. The last share also takes what's left of a total that isn't a multiple of `step`.
+pub(crate) fn share(total: i64, step: i64, weights: &[i64], number: i64) -> i64 {
     let upto = |n: i64| -> i128 {
         weights
             .iter()
@@ -461,7 +463,10 @@ pub(crate) fn share(total: i64, weights: &[i64], number: i64) -> i64 {
             .sum()
     };
     let all = upto(i64::MAX).max(1);
-    let split = |n: i64| i128::from(total) * upto(n) / all;
+    let last = i64::try_from(weights.len()).unwrap_or(i64::MAX);
+    let (steps, rest) = (i128::from(total / step), i128::from(total % step));
+    let split =
+        |n: i64| steps * upto(n) / all * i128::from(step) + if n >= last { rest } else { 0 };
     i64::try_from(split(number) - split(number - 1)).unwrap_or(0)
 }
 
@@ -473,7 +478,7 @@ mod tests {
     fn shares_add_up_to_the_total() {
         let shares = |total, weights: &[i64]| {
             (1..=weights.len() as i64)
-                .map(|n| share(total, weights, n))
+                .map(|n| share(total, 1, weights, n))
                 .collect::<Vec<_>>()
         };
         assert_eq!(shares(10_000, &[1, 1, 1]), [3333, 3333, 3334]);
@@ -486,5 +491,26 @@ mod tests {
             shares(9_999, &[7900, 4900, 4900]).iter().sum::<i64>(),
             9_999
         );
+    }
+
+    #[test]
+    fn shares_are_amounts_stripe_takes_in_the_currency() {
+        let shares = |total, step, weights: &[i64]| {
+            (1..=weights.len() as i64)
+                .map(|n| share(total, step, weights, n))
+                .collect::<Vec<_>>()
+        };
+        // 100 ISK for three tickets is whole krónur each, 10,000 in Stripe's hundredths...
+        assert_eq!(shares(10_000, 100, &[1, 1, 1]), [3300, 3300, 3400]);
+        assert_eq!(shares(1_000_000, 100, &[7900, 4900]), [617_100, 382_900]);
+        // ...and 10 KWD for three, in fils, ends each in 0; a total that doesn't leaves its
+        // odd fils to the last...
+        assert_eq!(shares(10_000, 10, &[1, 1, 1]), [3330, 3330, 3340]);
+        assert_eq!(shares(10_005, 10, &[1, 1, 1]), [3330, 3330, 3345]);
+        for (total, step, weights) in [(987_600, 100, &[3, 1, 2][..]), (5_120, 10, &[1; 7][..])] {
+            let shares = shares(total, step, weights);
+            assert_eq!(shares.iter().sum::<i64>(), total);
+            assert!(shares.iter().all(|share| share % step == 0), "{shares:?}");
+        }
     }
 }
