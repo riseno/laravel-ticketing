@@ -24,7 +24,7 @@ const PREFIX: &str = "T1";
 pub enum TicketStatus {
     /// Admits its holder once.
     Valid,
-    /// Its order was refunded.
+    /// It was refunded, alone or with its order.
     Refunded,
     /// Its order was cancelled.
     Cancelled,
@@ -58,6 +58,8 @@ pub struct Ticket {
     /// When it was scanned in, by the database's clock.
     pub checked_in_at: Option<Timestamp>,
     pub checked_in_gate: Option<String>,
+    /// The [`Refund`](crate::Refund) that voided it, if one did.
+    pub refund_id: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 

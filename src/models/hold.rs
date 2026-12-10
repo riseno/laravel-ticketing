@@ -9,11 +9,11 @@ use laravel::time::{ExactDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::database::clock;
-use crate::database::stock::{self, Short, Stock};
+use crate::database::stock::{self, OverLimit, Short, Stock};
 use crate::events::{HoldExpired, HoldReleased, TicketsHeld, outbox};
 use crate::services::batcher;
 use crate::{
-    Checkout, Error, HasTickets, Money, Order, OrderStatus, Payment, PromoCode, TicketType,
+    Checkout, Error, Event, HasTickets, Money, Order, OrderStatus, Payment, PromoCode, TicketType,
     TicketingConfig, Waitlist, WaitlistEntry, WaitlistStatus, payments,
 };
 
@@ -216,7 +216,7 @@ impl Hold {
             }
             // Its order is recorded as refunded, as a late gateway payment's would be...
             payments::Settled::Refund(order) => {
-                payments::refund(order.id).await?;
+                payments::refund_pending(order.id).await?;
                 Err(Error::SoldOut {
                     ticket_type: self.ticket_type_name().await?,
                     requested: self.quantity,
@@ -292,8 +292,8 @@ impl<'a> HoldRequest<'a> {
         }
     }
 
-    /// Hold for this user, counting against the ticket type's limit per user and listing the
-    /// hold in their [`holds`](HasTickets::holds).
+    /// Hold for this user, counting against the ticket type's and the event's limits per user,
+    /// and listing the hold in their [`holds`](HasTickets::holds).
     ///
     /// ```no_run
     /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
@@ -385,20 +385,9 @@ pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
         return Err(sold_out(ticket_type, spec.quantity, short).await?.into());
     }
     if let Some(user) = spec.user
-        && let Err(already) = stock::count_purchase(
-            ticket_type.id,
-            user,
-            spec.quantity,
-            ticket_type.max_per_user,
-        )
-        .await?
+        && let Err(over) = stock::count_purchase(ticket_type, user, spec.quantity, true).await?
     {
-        return Err(Error::UserLimitExceeded {
-            ticket_type: ticket_type.name.clone(),
-            max: ticket_type.max_per_user.unwrap_or(0),
-            already,
-        }
-        .into());
+        return Err(over_limit(ticket_type, over).await?.into());
     }
     let Some(price) = ticket_type.current_price().await? else {
         return Err(Error::NotOnSale {
@@ -435,6 +424,25 @@ pub(crate) async fn reserve(spec: &Spec) -> laravel::Result<HoldRecord> {
     })
     .await?;
     Ok(record)
+}
+
+/// The refusal for a limit the hold would pass, with what the user had.
+async fn over_limit(ticket_type: &TicketType, over: OverLimit) -> laravel::Result<Error> {
+    Ok(match over {
+        OverLimit::TicketType { already } => Error::UserLimitExceeded {
+            ticket_type: ticket_type.name.clone(),
+            max: ticket_type.max_per_user.unwrap_or(0),
+            already,
+        },
+        OverLimit::Event { already } => {
+            let event = Event::find_or_fail(ticket_type.event_id).await?;
+            Error::EventLimitExceeded {
+                event: event.name,
+                max: event.max_per_user.unwrap_or(0),
+                already,
+            }
+        }
+    })
 }
 
 /// The refusal for stock that ran short, with what's left.
@@ -511,7 +519,7 @@ pub(crate) async fn end_in_transaction(id: i64, to: HoldStatus) -> laravel::Resu
     let ticket_type = TicketType::find_or_fail(hold.ticket_type_id).await?;
     Stock::of(&ticket_type).release(hold.quantity).await?;
     if let Some(user) = hold.user_id {
-        stock::uncount_purchase(hold.ticket_type_id, user, hold.quantity).await?;
+        stock::uncount_purchase(&ticket_type, user, hold.quantity).await?;
     }
     if let Some(entry) = hold.waitlist_entry_id {
         WaitlistEntry::transition(entry, WaitlistStatus::Offered, WaitlistStatus::Expired).await?;

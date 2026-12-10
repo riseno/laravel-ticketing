@@ -11,7 +11,7 @@ use crate::{Pool, PromoCode, TicketType};
 /// use laravel_ticketing::{Event, Money};
 ///
 /// # async fn example(starts: laravel::time::Timestamp) -> laravel::Result<()> {
-/// let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
+/// let concert = Event::create().name("Rust Fest").starts_at(starts).max_per_user(8).await?;
 /// let ga = concert
 ///     .ticket_types()
 ///     .create()
@@ -27,6 +27,9 @@ pub struct Event {
     pub name: String,
     pub starts_at: Option<Timestamp>,
     pub ends_at: Option<Timestamp>,
+    /// The most one user may hold and buy of the event's tickets, of every type together, beside
+    /// each type's own `max_per_user`.
+    pub max_per_user: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 

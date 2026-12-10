@@ -158,8 +158,8 @@ impl FakeGateway {
         )
     }
 
-    /// The `charge.refunded` webhook for the session's payment, as a refund made in the
-    /// gateway's dashboard sends.
+    /// The `charge.refunded` webhook for the session's payment refunded in full, as a refund
+    /// made in the gateway's dashboard sends.
     ///
     /// ```no_run
     /// # async fn example(gateway: laravel_ticketing::FakeGateway, session: &str) -> laravel::Result<()> {
@@ -168,12 +168,37 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn refunded_webhook(&self, session_id: &str) -> Webhook {
-        let refund = format!("re_fake_{}", self.state().refunds.len() + 1);
+        let paid = self
+            .state()
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(|session| session.amount.clone());
+        self.refund_webhook(session_id, paid)
+    }
+
+    /// The `charge.refunded` webhook for the session's payment once `amount_refunded` of it has
+    /// been refunded in all, as a partial refund in the gateway's dashboard sends.
+    ///
+    /// ```no_run
+    /// use laravel_ticketing::Money;
+    ///
+    /// # async fn example(gateway: laravel_ticketing::FakeGateway, session: &str) -> laravel::Result<()> {
+    /// let webhook = gateway.partly_refunded_webhook(session, Money::usd(1000));
+    /// laravel_ticketing::Webhooks::receive(webhook).await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn partly_refunded_webhook(&self, session_id: &str, amount_refunded: Money) -> Webhook {
+        self.refund_webhook(session_id, Some(amount_refunded))
+    }
+
+    fn refund_webhook(&self, session_id: &str, amount_refunded: Option<Money>) -> Webhook {
         self.webhook(
             "charge.refunded",
             PaymentEvent::Refunded {
                 payment_id: format!("pi_fake_{session_id}"),
-                refund_id: Some(refund),
+                amount_refunded,
             },
         )
     }
@@ -256,7 +281,12 @@ impl PaymentGateway for FakeGateway {
         Ok(())
     }
 
-    async fn refund(&self, order: &Order, idempotency_key: &str) -> laravel::Result<String> {
+    async fn refund(
+        &self,
+        order: &Order,
+        amount: &Money,
+        idempotency_key: &str,
+    ) -> laravel::Result<String> {
         self.check()?;
         let mut state = self.state();
         if let Some(refund) = state
@@ -270,7 +300,7 @@ impl PaymentGateway for FakeGateway {
         state.refunds.push(FakeRefund {
             id: id.clone(),
             order_id: order.id,
-            amount: order.total.clone(),
+            amount: amount.clone(),
             idempotency_key: idempotency_key.to_owned(),
         });
         Ok(id)

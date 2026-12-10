@@ -1,6 +1,6 @@
 # API reference
 
-Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Ticket`, `TicketType` and `Tickets`. Each item's doc comment has an example.
+Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Ticket`, `TicketType`, `TicketingError` and `Tickets`. Each item's doc comment has an example.
 
 ## Setup
 
@@ -17,17 +17,18 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()` |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`; `max_per_user` caps a user across its types |
 | `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()` |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`; codes are stored in capitals |
 | `HoldRecord` | `ticketing_holds` | `subtotal()`; `Hold` wraps it |
-| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()` |
-| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)` |
+| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back |
+| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()` |
+| `Refund` | `ticketing_refunds` | `tickets()`, `order()`; `amount`, `quantity`, `reason`, `status`, `last_error` |
 | `WaitlistEntry` | `ticketing_waitlist_entries` | `hold()` |
 
-Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`).
+Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` (`Pending`, `Paid`, `Expired`, `Cancelled`, `Refunding`, `Refunded`, and `as_str()`), `TicketStatus` (`Valid`, `Refunded`, `Cancelled`), `RefundStatus` (`Pending`, `Refunded`), `WaitlistStatus` (`Waiting`, `Offered`, `Converted`, `Expired`, `Left`).
 
 `Money { amount, currency }`: `Money::new(amount, currency)`, `Money::usd(cents)`, `Money::eur(cents)`, `with_amount(n)`, `times(n)`, and `Display` as `49.00 USD`. A model field `price: Money` is the columns `price_amount` and `price_currency`.
 
@@ -41,6 +42,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `Unpaid`, `Paid` | The hold's states |
 | `Checkout` | From `hold.checkout()`: `.with_promo(code)`, `.email(address)`, `.idempotency_key(key)`, `.success_url(url)`, `.cancel_url(url)`, then await for a `CheckoutSession { order, session_id, url }` |
 | `Payment::offline(reference)` | A payment taken outside a gateway, for `hold.pay` |
+| `order.refund()`, `ticket.refund()` | A `RefundRequest`: `.tickets(&tickets)`, `.amount(money)`, then await for a `Refund`. Without either, everything left of the order; `.amount` alone is money only, with the tickets kept |
 | `Tickets::check_in(payload)` | A `CheckIn`: `.at_gate(gate)`, `.for_event(&event)`, then await for the `Ticket` |
 | `Waitlist` | From `ticket_type.waitlist()`: `join(&user)` (a `JoinWaitlist` with `.quantity(n)`), `leave(&user)`, `position(&user)`, `waiting()` |
 | `Tickets::sweep()` | Expires holds, retries webhooks and refunds, issues missing tickets; returns a `Sweep` |
@@ -50,12 +52,12 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 
 | Item | What it does |
 | --- | --- |
-| `PaymentGateway` | `name()`, `create_checkout(&CheckoutRequest)`, `expire_checkout(&order)`, `refund(&order, idempotency_key)` |
+| `PaymentGateway` | `name()`, `create_checkout(&CheckoutRequest)`, `expire_checkout(&order)`, `refund(&order, &amount, idempotency_key)`, all or part of the payment |
 | `CheckoutRequest` | `order`, `description`, `success_url`, `cancel_url`, `idempotency_key` |
 | `GatewaySession` | `id`, `url` |
 | `Stripe::new(secret)` | The Stripe gateway (feature `stripe`) |
-| `FakeGateway` | `new()`, `sessions()`, `refunds()`, `expired()`, `fail(bool)`, `pay(session)`, `paid(session)`, `expired_webhook(session)`, `refunded_webhook(session)`; `FakeSession`, `FakeRefund` |
-| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid`, `Expired`, `Refunded`); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
+| `FakeGateway` | `new()`, `sessions()`, `refunds()`, `expired()`, `fail(bool)`, `pay(session)`, `paid(session)`, `expired_webhook(session)`, `refunded_webhook(session)`, `partly_refunded_webhook(session, amount_refunded)`; `FakeSession`, `FakeRefund` |
+| `Webhooks::receive(webhook)` | Stores a `Webhook { id, gateway, kind, event }` once and handles its `PaymentEvent` (`Paid`, `Expired`, `Refunded { payment_id, amount_refunded }`, the payment's total refunded so far); returns `Received` (`Handled`, `Duplicate`, `Deferred(error)`, `Ignored`) |
 | `stripe_webhook` | The `POST` handler the provider routes at `STRIPE_WEBHOOK_PATH` |
 | `verify_stripe_signature`, `sign_stripe_webhook`, `parse_stripe_event` | Stripe's `t=…,v1=…` signature scheme, and its events as a `Webhook` |
 
@@ -72,7 +74,8 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `TicketIssued` | `ticket_id`, `order_id`, `ticket_type_id`, `user_id` | A ticket was issued |
 | `TicketTransferred` | `ticket_id`, `from_user_id`, `to_user_id` | A ticket changed hands |
 | `TicketCheckedIn` | `ticket_id`, `event_id`, `gate` | A ticket was admitted |
-| `OrderRefunded` | `order_id`, `user_id`, `amount`, `reason` | A refund reached the gateway, or was made in its dashboard |
+| `RefundIssued` | `refund_id`, `order_id`, `user_id`, `amount`, `ticket_ids`, `reason` | A refund of some or all of an order reached the gateway, or was made in its dashboard |
+| `OrderRefunded` | `order_id`, `user_id`, `amount`, `reason` | Every ticket of the order was refunded, and the last refund reached the gateway |
 | `OrderCancelled` | `order_id`, `user_id` | A paid order was cancelled without a refund |
 | `WaitlistOffered` | `waitlist_entry_id`, `hold_id`, `ticket_type_id`, `user_id`, `quantity` | Returned stock was held for the next in line |
 
@@ -84,7 +87,7 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ## Errors
 
-`Error` converts into `laravel::Error` with its status; `Error::from_laravel(&error)` gets it back.
+`Error` converts into `laravel::Error` with its status. `TicketingError`, in the prelude, gives `laravel::Error` a check per variant, `is_` and its name in snake case, such as `error.is_sold_out()`; `Error::from_laravel(&error)` gets the refusal back to match on its fields.
 
 | Variant | Status | When |
 | --- | --- | --- |
@@ -92,7 +95,8 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `NotOnSale { ticket_type }` | 409 | The type has price tiers and none is on |
 | `InvalidQuantity { quantity }` | 422 | A hold or waitlist entry for less than one |
 | `OrderLimitExceeded { ticket_type, max }` | 422 | More than `max_per_order` |
-| `UserLimitExceeded { ticket_type, max, already }` | 422 | Past `max_per_user` |
+| `UserLimitExceeded { ticket_type, max, already }` | 422 | Past the type's `max_per_user` |
+| `EventLimitExceeded { event, max, already }` | 422 | Past the event's `max_per_user`, across its types |
 | `HoldExpired { hold }` | 410 | Checkout of a hold whose time is up |
 | `HoldClosed { hold, status }` | 409 | Checkout of a released, expired or paid hold |
 | `PromoCodeNotFound { code }` | 422 | No such code for the event |
@@ -101,11 +105,13 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `IdempotencyKeyReused { key }` | 422 | A checkout key used with another hold |
 | `AlreadyCheckedIn { at, gate }` | 409 | A second scan, or a transfer of a used ticket |
 | `InvalidTicket` | 422 | A forged, misread or replaced payload |
-| `TicketVoid { ticket, status }` | 409 | A refunded or cancelled ticket |
+| `TicketVoid { ticket, status }` | 409 | A refunded or cancelled ticket, scanned or refunded again |
 | `WrongEvent { ticket }` | 409 | A ticket for another event than `for_event` |
 | `NotTheHolder { ticket }` | 409 | A transfer of a ticket that moved since it was loaded |
-| `OrderNotPaid { order, status, action }` | 409 | A refund or cancellation of an unpaid order |
+| `OrderNotPaid { order, status, action }` | 409 | A refund or cancellation of an unpaid order, or of one refunded in full |
 | `TicketsUsed { order, action }` | 409 | A refund or cancellation with a checked-in ticket |
+| `RefundTooLarge { order, requested, refundable }` | 422 | An amount past what the order has left to refund |
+| `InvalidRefund { order, message }` | 422 | No tickets named, a ticket of another order, or an amount of nothing or in another currency |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |
@@ -137,4 +143,4 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ## Tables
 
-`ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_holds`, `ticketing_orders`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`.
+`ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`.

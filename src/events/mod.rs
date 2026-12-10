@@ -189,7 +189,38 @@ events! {
         pub gate: Option<String>,
     }
 
-    /// An order's payment went back to the buyer, and its tickets stopped working.
+    /// A refund of some or all of an order reached the gateway, or needed none, or was made in
+    /// the gateway's dashboard. Its tickets stopped working, and their stock went back on sale,
+    /// when it was made.
+    ///
+    /// ```no_run
+    /// use laravel::event::{Event, listener};
+    /// use laravel_ticketing::{Inbox, RefundIssued};
+    ///
+    /// #[listener(queued)]
+    /// async fn send_refund_receipt(refund: Event<RefundIssued>) -> laravel::Result<()> {
+    ///     Inbox::once("refund-receipt", &refund.id, async || {
+    ///         // Email refund.amount back for refund.ticket_ids...
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    RefundIssued {
+        pub refund_id: i64,
+        pub order_id: i64,
+        pub user_id: Option<i64>,
+        pub amount: Money,
+        /// The tickets it voided, none for a refund of money only.
+        pub ticket_ids: Vec<i64>,
+        /// `requested`, `payment_after_expiry` or `gateway`, for a refund made in the gateway's
+        /// dashboard.
+        pub reason: String,
+    }
+
+    /// An order's payment went back to the buyer in full, and its tickets stopped working: the
+    /// last of its refunds reached the gateway. A [`RefundIssued`] comes with each refund.
     ///
     /// ```no_run
     /// use laravel::event::Event;
@@ -204,6 +235,7 @@ events! {
     OrderRefunded {
         pub order_id: i64,
         pub user_id: Option<i64>,
+        /// What its refunds gave back together.
         pub amount: Money,
         /// `requested`, `payment_after_expiry` or `gateway`, for a refund made in the gateway's
         /// dashboard.

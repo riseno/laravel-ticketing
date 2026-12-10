@@ -10,10 +10,12 @@ mod webhooks;
 
 use async_trait::async_trait;
 
-use crate::models::Order;
+use crate::{Money, Order};
 
 pub use fake::{FakeGateway, FakeRefund, FakeSession};
-pub(crate) use settlement::{Settled, due_refunds, refund, refunded, settle, settle_and_issue};
+pub(crate) use settlement::{
+    Settled, due_refunds, refund, refund_pending, refunded, settle, settle_and_issue,
+};
 #[cfg(feature = "stripe")]
 pub use stripe::{Stripe, parse, sign, verify};
 pub use webhooks::{PaymentEvent, Received, Webhook, Webhooks};
@@ -28,7 +30,7 @@ pub(crate) const LEASE: i64 = 60;
 /// webhooks to [`Webhooks::receive`].
 ///
 /// ```no_run
-/// use laravel_ticketing::{CheckoutRequest, GatewaySession, Order, PaymentGateway, async_trait};
+/// use laravel_ticketing::{CheckoutRequest, GatewaySession, Money, Order, PaymentGateway, async_trait};
 ///
 /// struct Paddle;
 ///
@@ -46,8 +48,8 @@ pub(crate) const LEASE: i64 = 60;
 ///         Ok(())
 ///     }
 ///
-///     async fn refund(&self, order: &Order, idempotency_key: &str) -> laravel::Result<String> {
-///         todo!("refund order.total")
+///     async fn refund(&self, order: &Order, amount: &Money, idempotency_key: &str) -> laravel::Result<String> {
+///         todo!("refund `amount` of the order's payment")
 ///     }
 /// }
 /// ```
@@ -64,9 +66,14 @@ pub trait PaymentGateway: Send + Sync + 'static {
     /// already is fine.
     async fn expire_checkout(&self, order: &Order) -> laravel::Result<()>;
 
-    /// Refund the order's payment in full, and return the gateway's refund id. Two calls with one
-    /// `idempotency_key` must refund once.
-    async fn refund(&self, order: &Order, idempotency_key: &str) -> laravel::Result<String>;
+    /// Refund `amount` of the order's payment, all of it or part, and return the gateway's
+    /// refund id. Two calls with one `idempotency_key` must refund once.
+    async fn refund(
+        &self,
+        order: &Order,
+        amount: &Money,
+        idempotency_key: &str,
+    ) -> laravel::Result<String>;
 }
 
 /// What [`PaymentGateway::create_checkout`] opens a session for.

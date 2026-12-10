@@ -188,8 +188,8 @@ impl<'a> Waitlist<'a> {
                     offered.push(WaitlistEntry::find_or_fail(entry.id).await?);
                 }
                 Err(error) => match Error::from_laravel(&error) {
-                    // They'd pass their limit: they leave the line, and the next is offered...
-                    Some(Error::UserLimitExceeded { .. }) => {
+                    // They'd pass a limit: they leave the line, and the next is offered...
+                    Some(Error::UserLimitExceeded { .. } | Error::EventLimitExceeded { .. }) => {
                         WaitlistEntry::transition(
                             entry.id,
                             WaitlistStatus::Offered,

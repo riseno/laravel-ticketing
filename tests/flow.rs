@@ -8,14 +8,16 @@ use common::{
 };
 use laravel::db::{self, col, values};
 use laravel::event;
+use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     FakeGateway, HoldStatus, Inbox, OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment,
-    Received, TicketCheckedIn, TicketIssued, TicketStatus, TicketsHeld, WaitlistOffered,
-    WaitlistStatus, Webhooks, sign_stripe_webhook,
+    PaymentGateway, Received, RefundIssued, RefundStatus, Stripe, TicketCheckedIn, TicketIssued,
+    TicketStatus, TicketsHeld, WaitlistOffered, WaitlistStatus, Webhooks, sign_stripe_webhook,
 };
+use serde_json::json;
 
 fn hours(n: i64) -> Timestamp {
     laravel::now().plus(n.hours()).timestamp()
@@ -480,8 +482,12 @@ async fn an_order_that_costs_nothing_is_paid_without_the_gateway() {
             assert_eq!(checkout.order.tickets().count().await.unwrap(), 2);
             assert!(cluster.gateway.sessions().is_empty());
 
-            let order = checkout.order.refund().await.unwrap();
-            assert_eq!(order.status, OrderStatus::Refunded);
+            let refund = checkout.order.refund().await.unwrap();
+            assert_eq!(refund.status, RefundStatus::Refunded);
+            assert_eq!(
+                Order::find_or_fail(checkout.order.id).await.unwrap().status,
+                OrderStatus::Refunded
+            );
             assert!(
                 cluster.gateway.refunds().is_empty(),
                 "nothing was paid, so nothing goes to the gateway"
@@ -772,18 +778,24 @@ async fn a_refund_voids_the_tickets_and_puts_the_stock_back_once() {
             let checkout = buy(&cluster, &hold).await;
             let order = Order::find_or_fail(checkout.order.id).await.unwrap();
 
-            let refunded = order.refund().await.unwrap();
+            let refund = order.refund().await.unwrap();
+            assert_eq!(
+                (refund.status, refund.amount, refund.quantity),
+                (RefundStatus::Refunded, Money::usd(9800), 2)
+            );
+            let refunded = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
                 (refunded.status, refunded.refund_reason.as_deref()),
                 (OrderStatus::Refunded, Some("requested"))
             );
+            assert_eq!(refunded.refunded, Money::usd(9800));
             assert!(taylor.tickets().await.unwrap().is_empty());
             assert_eq!(fresh(&ga).await.sold, 0);
             let refunds = cluster.gateway.refunds();
             assert_eq!(refunds.len(), 1);
             assert_eq!(
                 refunds[0].idempotency_key,
-                format!("ticketing-order-{}-refund", order.id)
+                format!("ticketing-refund-{}", refund.id)
             );
             assert_eq!(
                 refused(order.refund().await),
@@ -828,9 +840,13 @@ async fn a_refund_the_gateway_refuses_is_sent_again_by_the_sweeper() {
                 .unwrap();
 
             cluster.gateway.fail(true);
-            let refunding = order.refund().await.unwrap();
-            assert_eq!(refunding.status, OrderStatus::Refunding);
-            assert!(refunding.last_error.unwrap().contains("failing"));
+            let refund = order.refund().await.unwrap();
+            assert_eq!(refund.status, RefundStatus::Pending);
+            assert!(refund.last_error.unwrap().contains("failing"));
+            assert_eq!(
+                Order::find_or_fail(order.id).await.unwrap().status,
+                OrderStatus::Refunding
+            );
             assert_eq!(
                 fresh(&ga).await.sold,
                 0,
@@ -843,8 +859,8 @@ async fn a_refund_the_gateway_refuses_is_sent_again_by_the_sweeper() {
             );
 
             cluster.gateway.fail(false);
-            db::table("ticketing_orders")
-                .filter(col("id").eq(order.id))
+            db::table("ticketing_refunds")
+                .filter(col("id").eq(refund.id))
                 .update(values! { locked_until: None::<Timestamp> })
                 .await
                 .unwrap();
@@ -1100,6 +1116,387 @@ async fn a_box_office_payment_for_a_hold_whose_stock_was_resold_is_refused_and_r
                 "cash goes back at the till"
             );
             assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
+        })
+        .await;
+}
+
+/// A paid order of `quantity` of `ga`, with its tickets in order and its session's id.
+async fn bought(cluster: &Cluster, hold: &Hold) -> (Order, Vec<Ticket>, String) {
+    let session = buy(cluster, hold).await.session_id;
+    let order = Order::first_where(Order::hold_id.eq(hold.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let tickets = order
+        .tickets()
+        .order_by(Ticket::number)
+        .get()
+        .await
+        .unwrap();
+    (order, tickets, session)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_refusal_has_a_check_on_the_error() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(1).await;
+            let sold_out = Tickets::hold(&ga, 2).await.unwrap_err();
+            assert!(sold_out.is_sold_out());
+            assert!(!sold_out.is_user_limit_exceeded() && !sold_out.is_invalid_quantity());
+            assert!(
+                Tickets::hold(&ga, 0)
+                    .await
+                    .unwrap_err()
+                    .is_invalid_quantity()
+            );
+            assert!(
+                Tickets::check_in("T1.1.x.00")
+                    .await
+                    .unwrap_err()
+                    .is_invalid_ticket()
+            );
+            let hold = Tickets::hold(&ga, 1).await.unwrap();
+            assert!(
+                hold.checkout()
+                    .with_promo("NOPE")
+                    .await
+                    .unwrap_err()
+                    .is_promo_code_not_found()
+            );
+            let other = laravel::abort(404);
+            assert!(!other.is_sold_out() && !other.is_gateway());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_events_limit_per_user_counts_its_ticket_types_together() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let concert = Event::create()
+                .name("Rust Fest")
+                .max_per_user(4)
+                .await
+                .unwrap();
+            let create = |name: &'static str| {
+                concert
+                    .ticket_types()
+                    .create()
+                    .name(name)
+                    .capacity(100)
+                    .price(Money::usd(4900))
+            };
+            let ga = create("GA").max_per_user(3).await.unwrap();
+            let vip = create("VIP").await.unwrap();
+
+            let three = Tickets::hold(&ga, 3).for_user(&taylor).await.unwrap();
+            assert_eq!(
+                refused(Tickets::hold(&ga, 1).for_user(&taylor).await),
+                Error::UserLimitExceeded {
+                    ticket_type: "GA".into(),
+                    max: 3,
+                    already: 3
+                },
+                "the type's limit still holds"
+            );
+            let one_vip = Tickets::hold(&vip, 1).for_user(&taylor).await.unwrap();
+            let over = Tickets::hold(&vip, 1).for_user(&taylor).await.unwrap_err();
+            assert!(over.is_event_limit_exceeded());
+            assert_eq!(
+                common::error(&over),
+                Error::EventLimitExceeded {
+                    event: "Rust Fest".into(),
+                    max: 4,
+                    already: 4
+                }
+            );
+            assert_eq!(fresh(&vip).await.held, 1, "the refused hold took nothing");
+            let _jess = Tickets::hold(&vip, 4).for_user(&jess).await.unwrap();
+            let _anyone = Tickets::hold(&vip, 10).await.unwrap();
+
+            three.release().await.unwrap();
+            let bought_vip = Tickets::hold(&vip, 3).for_user(&taylor).await.unwrap();
+            let (_order, tickets, _session) = bought(&cluster, &bought_vip).await;
+            tickets[0].refund().await.unwrap();
+            let _again = Tickets::hold(&ga, 1).for_user(&taylor).await.unwrap();
+            assert!(
+                Tickets::hold(&ga, 1)
+                    .for_user(&taylor)
+                    .await
+                    .unwrap_err()
+                    .is_event_limit_exceeded(),
+                "a refund and a release each gave their tickets back to the count"
+            );
+            one_vip.release().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_refunded_alone_gives_back_its_share_and_its_stock() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess) = (user("Taylor").await, user("Jess").await);
+            let (concert, ga) = concert(3).await;
+            concert
+                .promo_codes()
+                .create()
+                .code("ODD")
+                .amount_off(100)
+                .await
+                .unwrap();
+            let hold = Tickets::hold(&ga, 3).for_user(&taylor).await.unwrap();
+            hold.checkout().with_promo("ODD").await.unwrap();
+            let (order, tickets, _session) = bought(&cluster, &hold).await;
+            assert_eq!(order.total, Money::usd(14600));
+            ga.waitlist().join(&jess).await.unwrap();
+
+            let refund = tickets[0].refund().await.unwrap();
+            assert_eq!(
+                (refund.status, refund.amount.clone(), refund.quantity),
+                (RefundStatus::Refunded, Money::usd(4866), 1)
+            );
+            let sent = cluster.gateway.refunds();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                (sent[0].amount.clone(), sent[0].idempotency_key.clone()),
+                (Money::usd(4866), format!("ticketing-refund-{}", refund.id))
+            );
+            let ticket = tickets[0].fresh().await.unwrap().unwrap();
+            assert_eq!(
+                (ticket.status, ticket.refund_id),
+                (TicketStatus::Refunded, Some(refund.id))
+            );
+            assert_eq!(taylor.tickets().await.unwrap().len(), 2);
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.refunded.clone()),
+                (OrderStatus::Paid, Money::usd(4866))
+            );
+            assert_eq!(
+                (fresh(&ga).await.sold, fresh(&ga).await.held),
+                (2, 1),
+                "its stock went to the waitlist"
+            );
+            assert_eq!(jess.holds().await.unwrap().len(), 1);
+            assert!(matches!(
+                refused(tickets[0].refund().await),
+                Error::TicketVoid { .. }
+            ));
+
+            let rest = order.refund().tickets(&tickets[1..]).await.unwrap();
+            assert_eq!((rest.amount.clone(), rest.quantity), (Money::usd(9734), 2));
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.refunded.clone()),
+                (OrderStatus::Refunded, Money::usd(14600)),
+                "the shares add up to the total"
+            );
+            assert_eq!(order.refunds().count().await.unwrap(), 2);
+
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<RefundIssued>(|issued| {
+                issued.ticket_ids == [tickets[0].id] && issued.amount == Money::usd(4866)
+            });
+            events.assert_dispatched_where::<RefundIssued>(|issued| {
+                issued.ticket_ids == [tickets[1].id, tickets[2].id]
+            });
+            events.assert_dispatched_where::<OrderRefunded>(|refunded| {
+                refunded.amount == Money::usd(14600) && refunded.reason == "requested"
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_of_money_keeps_the_tickets_and_no_refund_passes_what_was_paid() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let (order, tickets, _session) = bought(&cluster, &hold).await;
+
+            let goodwill = order.refund().amount(Money::usd(1000)).await.unwrap();
+            assert_eq!(
+                (goodwill.status, goodwill.quantity),
+                (RefundStatus::Refunded, 0)
+            );
+            assert!(goodwill.tickets().get().await.unwrap().is_empty());
+            assert_eq!(fresh(&ga).await.sold, 2, "the tickets stay sold");
+            assert_eq!(
+                refused(order.refund().amount(Money::usd(9000)).await),
+                Error::RefundTooLarge {
+                    order: order.id,
+                    requested: Money::usd(9000),
+                    refundable: Money::usd(8800)
+                }
+            );
+            for wrong in [
+                order.refund().amount(Money::eur(100)),
+                order.refund().amount(Money::usd(0)),
+                order.refund().tickets(&[]),
+            ] {
+                assert!(matches!(refused(wrong.await), Error::InvalidRefund { .. }));
+            }
+            let other = Tickets::hold(&ga, 1).await.unwrap();
+            let (_other, others, _session) = bought(&cluster, &other).await;
+            assert!(matches!(
+                refused(order.refund().tickets(&others).await),
+                Error::InvalidRefund { .. }
+            ));
+
+            let first = tickets[0].refund().await.unwrap();
+            assert_eq!(first.amount, Money::usd(4900));
+            let second = tickets[1].refund().await.unwrap();
+            assert_eq!(second.amount, Money::usd(3900), "capped at what was left");
+            assert_eq!(
+                Order::find_or_fail(order.id).await.unwrap().status,
+                OrderStatus::Refunded
+            );
+            assert_eq!(
+                refused(order.refund().await),
+                Error::OrderNotPaid {
+                    order: order.id,
+                    status: "refunded".into(),
+                    action: "refunded"
+                }
+            );
+
+            let fee = others[0].refund().amount(Money::usd(4400)).await.unwrap();
+            assert_eq!((fee.amount, fee.quantity), (Money::usd(4400), 1));
+            assert_eq!(fresh(&ga).await.sold, 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_used_at_the_door_stays_and_its_order_refunds_the_rest() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let (order, tickets, _session) = bought(&cluster, &hold).await;
+            Tickets::check_in(&tickets[0].qr_code().unwrap())
+                .await
+                .unwrap();
+            let used = Error::TicketsUsed {
+                order: order.id,
+                action: "refunded",
+            };
+            assert_eq!(refused(tickets[0].refund().await), used);
+            assert_eq!(refused(order.refund().await), used);
+            let refund = order.refund().tickets(&tickets[1..]).await.unwrap();
+            assert_eq!(refund.amount, Money::usd(4900));
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                order.status,
+                OrderStatus::Paid,
+                "one ticket is still in use"
+            );
+            assert_eq!(fresh(&ga).await.sold, 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refunds_made_in_the_gateways_dashboard_count_once_and_a_full_one_voids_the_rest() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let (order, tickets, session) = bought(&cluster, &hold).await;
+            let gateway = &cluster.gateway;
+            tickets[0].refund().await.unwrap();
+
+            // The gateway's word for the package's own refund adds nothing...
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(4900)))
+                .await
+                .unwrap();
+            assert_eq!(order.refunds().count().await.unwrap(), 1);
+
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(6900)))
+                .await
+                .unwrap();
+            let dashboard = order
+                .refunds()
+                .filter(Refund::reason.eq("gateway"))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (dashboard.amount, dashboard.quantity, dashboard.status),
+                (Money::usd(2000), 0, RefundStatus::Refunded)
+            );
+            assert_eq!(
+                tickets[1].fresh().await.unwrap().unwrap().status,
+                TicketStatus::Valid,
+                "a partial refund in the dashboard is of money"
+            );
+            // An older total arriving late adds nothing either...
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(4900)))
+                .await
+                .unwrap();
+            assert_eq!(order.refunds().count().await.unwrap(), 2);
+
+            Webhooks::receive(gateway.refunded_webhook(&session))
+                .await
+                .unwrap();
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                (
+                    order.status,
+                    order.refunded.clone(),
+                    order.refund_reason.as_deref()
+                ),
+                (OrderStatus::Refunded, Money::usd(9800), Some("gateway"))
+            );
+            assert_eq!(
+                tickets[1].fresh().await.unwrap().unwrap().status,
+                TicketStatus::Refunded
+            );
+            assert_eq!(fresh(&ga).await.sold, 0);
+            assert_eq!(gateway.refunds().len(), 1, "only the package's own");
+            assert_eq!(outbox("RefundIssued").await, 3);
+            assert_eq!(outbox("OrderRefunded").await, 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stripe_gets_the_amount_of_a_partial_refund_and_a_key_of_its_own() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let (order, _tickets, _session) = bought(&cluster, &hold).await;
+            let http = client::fake().with("api.stripe.com/v1/refunds", json!({ "id": "re_1" }));
+            let stripe = Stripe::new("sk_test_123");
+            let id = stripe
+                .refund(&order, &Money::usd(1500), "ticketing-refund-7")
+                .await
+                .unwrap();
+            assert_eq!(id, "re_1");
+            http.assert_sent(|request| {
+                let form = String::from_utf8_lossy(request.body());
+                request.url() == "https://api.stripe.com/v1/refunds"
+                    && request.header("idempotency-key") == Some("ticketing-refund-7")
+                    && form.contains("amount=1500")
+                    && form.contains(&format!(
+                        "payment_intent={}",
+                        order.gateway_payment_id.as_deref().unwrap()
+                    ))
+            });
         })
         .await;
 }

@@ -2,7 +2,8 @@ use laravel::db::{self, col, values};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{LEASE, Payment, Settled, backoff, refund, refunded, settle_and_issue};
+use super::{LEASE, Payment, Settled, backoff, refund_pending, refunded, settle_and_issue};
+use crate::Money;
 use crate::database::clock;
 use crate::models::{HoldStatus, Order, hold, order};
 
@@ -24,10 +25,11 @@ pub enum PaymentEvent {
         session_id: String,
         order_id: Option<i64>,
     },
-    /// The payment was refunded, by the package or in the gateway's dashboard.
+    /// The payment was refunded, all or part, by the package or in the gateway's dashboard.
+    /// `amount_refunded` is how much of it has been refunded in all, or `None` for all of it.
     Refunded {
         payment_id: String,
-        refund_id: Option<String>,
+        amount_refunded: Option<Money>,
     },
 }
 
@@ -185,7 +187,7 @@ async fn process(event: &PaymentEvent) -> laravel::Result<()> {
                 reference: payment_id.clone(),
             };
             if let Settled::Refund(order) = settle_and_issue(&order, &payment).await? {
-                refund(order.id).await?;
+                refund_pending(order.id).await?;
             }
             Ok(())
         }
@@ -205,7 +207,7 @@ async fn process(event: &PaymentEvent) -> laravel::Result<()> {
         }
         PaymentEvent::Refunded {
             payment_id,
-            refund_id,
+            amount_refunded,
         } => {
             let order = Order::first_where(Order::gateway_payment_id.eq(payment_id))
                 .await?
@@ -213,7 +215,7 @@ async fn process(event: &PaymentEvent) -> laravel::Result<()> {
                     laravel::Error::msg(format!("no order has payment `{payment_id}` yet"))
                 })?;
             db::transaction_with_attempts(5, async |_| {
-                refunded(&order, refund_id.as_deref(), "gateway").await
+                refunded(&order, amount_refunded.as_ref()).await
             })
             .await
         }

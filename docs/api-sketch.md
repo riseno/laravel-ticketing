@@ -117,3 +117,61 @@ event once.
 
 `ticketing:sweep` (scheduled every minute, safe on every server at once), `ticketing:stats
 <event>`, `ticketing:outbox:publish`, `ticketing:bench`.
+
+## Pass 2, step 1: error checks, per-event limits, partial refunds
+
+Drafted before the code.
+
+```rust
+// Every refusal has a check on `laravel::Error`, from the prelude's `TicketingError`, so the
+// common case needs no `match`:
+match Tickets::hold(&ga, 2).for_user(&user).await {
+    Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
+    Err(error) if error.is_event_limit_exceeded() => { /* "you have 8 for Rust Fest already" */ }
+    result => { /* ... */ }
+}
+// The fields are still a `match` away: `Error::from_laravel(&error)`.
+
+// A limit per user across every ticket type of an event, beside each type's own:
+let concert = Event::create().name("Rust Fest").max_per_user(8).await?;
+
+// Refunds of some of an order. Each is a `Refund`: its tickets void and their stock back on sale
+// (and offered to the waitlist), then its amount sent to the gateway as a partial refund.
+let refund = ticket.refund().await?;                           // one ticket, at its share
+let refund = order.refund().tickets(&tickets[..2]).await?;     // some tickets
+let refund = order.refund().amount(Money::usd(1000)).await?;   // money back, tickets kept
+let refund = ticket.refund().amount(Money::usd(4400)).await?;  // a ticket, less a fee
+let refund = order.refund().await?;                            // everything left, as before
+assert_eq!(refund.status, RefundStatus::Refunded);              // or Pending while the gateway retries
+order.refunds().get().await?;                                  // every refund of the order
+```
+
+| Concept | Type | Table |
+| --- | --- | --- |
+| A refund of some or all of an order | `Refund` (model): `amount`, `quantity`, `reason`, `status`, `tickets()` | `ticketing_refunds` |
+| A user's count for an event | (internal) | `ticketing_event_purchases` |
+
+- **A ticket's share** is the order's total split by ticket number, `total * n / quantity -
+  total * (n - 1) / quantity`, so the shares of every ticket add up to the total, discount
+  included, with no cent lost to rounding.
+- **Never more than was paid**: `UPDATE ticketing_orders SET refunded_amount = refunded_amount + x
+  WHERE id = ? AND status = 'paid' AND total_amount - refunded_amount >= x`. A ticket's share is
+  capped at what's left; an explicit amount past it is `Error::RefundTooLarge`.
+- **A ticket refunds once**: the order's row is locked first, its tickets read `FOR UPDATE`, and
+  voided with `WHERE status = 'valid' AND checked_in_at IS NULL`, so a refund and a scan of one
+  ticket are one or the other.
+- **The order follows its tickets**: an order stays `Paid` while any ticket is valid. The refund
+  that voids its last one makes it `Refunding`, and `Refunded` once every refund reached the
+  gateway: then `OrderRefunded`, as before.
+- **The gateway** gets `refund(&order, &amount, key)`, with `key = ticketing-refund-{id}` per
+  refund. Stripe gets `amount`. Each refund row is sent under a lease, and the sweeper resends a
+  failed one.
+- **Refunds made in the dashboard**: `charge.refunded` carries the payment's `amount_refunded`
+  in all. What's beyond the package's own refunds is recorded as a refund of money; when the
+  payment is refunded in full, the tickets left are voided too. Comparing totals makes repeated
+  and out-of-order webhooks harmless.
+- **Events**: `RefundIssued { refund_id, order_id, user_id, amount, ticket_ids, reason }` for every
+  refund, when it reaches the gateway or was made there.
+- **Per-event limits** count in `ticketing_event_purchases (event_id, user_id)` unique, with
+  `UPDATE .. SET quantity = quantity + n WHERE quantity + n <= (the event's max_per_user)`, in the
+  hold's transaction after the type's count. A refusal is `Error::EventLimitExceeded`.

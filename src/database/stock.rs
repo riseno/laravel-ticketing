@@ -9,6 +9,7 @@ use crate::TicketType;
 const TYPES: &str = "ticketing_ticket_types";
 const POOLS: &str = "ticketing_pools";
 const PURCHASES: &str = "ticketing_purchases";
+const EVENT_PURCHASES: &str = "ticketing_event_purchases";
 
 /// Where a hold's stock comes from: a ticket type, and the pool it shares, if any.
 #[derive(Clone, Copy, Debug)]
@@ -116,45 +117,83 @@ impl Stock {
     }
 }
 
-/// Count `quantity` more against a user's limit for a ticket type, unless it would pass `max`.
-/// Returns what they had when it would.
-pub(crate) async fn count_purchase(
-    ticket_type: i64,
-    user: i64,
-    quantity: i64,
-    max: Option<i64>,
-) -> laravel::Result<Result<(), i64>> {
-    db::table(PURCHASES)
-        .insert_or_ignore(values! { ticket_type_id: ticket_type, user_id: user, quantity: 0 })
-        .await?;
-    let mut query = db::table(PURCHASES)
-        .filter(col("ticket_type_id").eq(ticket_type) & col("user_id").eq(user));
-    if let Some(max) = max {
-        let within = max - quantity;
-        query = query.filter(col("quantity").le(within));
-    }
-    if query.increment("quantity", quantity).await? > 0 {
-        return Ok(Ok(()));
-    }
-    let already: Option<i64> = db::table(PURCHASES)
-        .filter(col("ticket_type_id").eq(ticket_type) & col("user_id").eq(user))
-        .value("quantity")
-        .await?;
-    Ok(Err(already.unwrap_or(0)))
+/// Which of a user's limits a hold would pass, and what they had of it.
+#[derive(Debug)]
+pub(crate) enum OverLimit {
+    TicketType { already: i64 },
+    Event { already: i64 },
 }
 
-/// Count `quantity` fewer against a user's limit, as a hold ends unpaid or an order is refunded.
+/// Count `quantity` more against a user's limits, the ticket type's and then its event's, unless
+/// `limited` and it would pass one. Each count is a row of its own, unique per user, and one
+/// conditional update.
+pub(crate) async fn count_purchase(
+    ticket_type: &TicketType,
+    user: i64,
+    quantity: i64,
+    limited: bool,
+) -> laravel::Result<Result<(), OverLimit>> {
+    db::table(PURCHASES)
+        .insert_or_ignore(values! { ticket_type_id: ticket_type.id, user_id: user, quantity: 0 })
+        .await?;
+    let mine = db::table(PURCHASES)
+        .filter(col("ticket_type_id").eq(ticket_type.id) & col("user_id").eq(user));
+    let within = (ticket_type.max_per_user)
+        .filter(|_| limited)
+        .map(|max| col("quantity").le(max - quantity));
+    if mine
+        .clone()
+        .filter(within)
+        .increment("quantity", quantity)
+        .await?
+        == 0
+    {
+        let already: Option<i64> = mine.value("quantity").await?;
+        return Ok(Err(OverLimit::TicketType {
+            already: already.unwrap_or(0),
+        }));
+    }
+    let event = ticket_type.event_id;
+    db::table(EVENT_PURCHASES)
+        .insert_or_ignore(values! { event_id: event, user_id: user, quantity: 0 })
+        .await?;
+    let mine =
+        db::table(EVENT_PURCHASES).filter(col("event_id").eq(event) & col("user_id").eq(user));
+    // The event's limit as the database has it now, so one set after sales began counts too...
+    let within = limited.then(|| {
+        db::raw!(
+            "quantity + {quantity} <= COALESCE((SELECT max_per_user FROM ticketing_events WHERE id = {event}), quantity + {quantity})"
+        )
+    });
+    if mine
+        .clone()
+        .filter(within)
+        .increment("quantity", quantity)
+        .await?
+        == 0
+    {
+        let already: Option<i64> = mine.value("quantity").await?;
+        return Ok(Err(OverLimit::Event {
+            already: already.unwrap_or(0),
+        }));
+    }
+    Ok(Ok(()))
+}
+
+/// Count `quantity` fewer against a user's limits, as a hold ends unpaid or tickets are refunded.
 pub(crate) async fn uncount_purchase(
-    ticket_type: i64,
+    ticket_type: &TicketType,
     user: i64,
     quantity: i64,
 ) -> laravel::Result<()> {
     db::table(PURCHASES)
-        .filter(
-            col("ticket_type_id").eq(ticket_type)
-                & col("user_id").eq(user)
-                & col("quantity").ge(quantity),
-        )
+        .filter(col("ticket_type_id").eq(ticket_type.id) & col("user_id").eq(user))
+        .filter(col("quantity").ge(quantity))
+        .decrement("quantity", quantity)
+        .await?;
+    db::table(EVENT_PURCHASES)
+        .filter(col("event_id").eq(ticket_type.event_id) & col("user_id").eq(user))
+        .filter(col("quantity").ge(quantity))
         .decrement("quantity", quantity)
         .await?;
     Ok(())

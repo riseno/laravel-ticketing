@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use super::{CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Webhook};
-use crate::{Error, Order, StripeConfig};
+use crate::{Error, Money, Order, StripeConfig};
 
 /// The Stripe gateway: a Checkout Session per order, refunds, and session expiry, each sent
 /// with an idempotency key of the order's.
@@ -142,7 +142,12 @@ impl PaymentGateway for Stripe {
         }
     }
 
-    async fn refund(&self, order: &Order, idempotency_key: &str) -> laravel::Result<String> {
+    async fn refund(
+        &self,
+        order: &Order,
+        amount: &Money,
+        idempotency_key: &str,
+    ) -> laravel::Result<String> {
         let payment = order.gateway_payment_id.as_deref().ok_or_else(|| {
             Error::Gateway(format!(
                 "order {} has no Stripe payment to refund",
@@ -151,6 +156,7 @@ impl PaymentGateway for Stripe {
         })?;
         let form = vec![
             field("payment_intent", payment),
+            field("amount", amount.amount),
             field("metadata[order_id]", order.id),
         ];
         let refund = self.post("/v1/refunds", idempotency_key, form).await?;
@@ -277,9 +283,10 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
         }),
         "charge.refunded" => text("payment_intent").map(|payment_id| PaymentEvent::Refunded {
             payment_id,
-            refund_id: object["refunds"]["data"][0]["id"]
-                .as_str()
-                .map(str::to_owned),
+            amount_refunded: object["amount_refunded"]
+                .as_i64()
+                .zip(text("currency"))
+                .map(|(amount, currency)| Money::new(amount, currency)),
         }),
         _ => None,
     };
@@ -320,12 +327,12 @@ mod tests {
         );
         let unpaid = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"unpaid"}}}"#;
         assert_eq!(parse(unpaid).unwrap().event, None);
-        let refunded = br#"{"id":"evt_3","type":"charge.refunded","data":{"object":{"id":"ch_1","payment_intent":"pi_1"}}}"#;
+        let refunded = br#"{"id":"evt_3","type":"charge.refunded","data":{"object":{"id":"ch_1","payment_intent":"pi_1","amount_refunded":1500,"currency":"usd"}}}"#;
         assert_eq!(
             parse(refunded).unwrap().event,
             Some(PaymentEvent::Refunded {
                 payment_id: "pi_1".into(),
-                refund_id: None
+                amount_refunded: Some(Money::usd(1500))
             })
         );
     }

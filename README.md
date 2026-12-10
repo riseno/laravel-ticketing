@@ -50,7 +50,7 @@ The provider adds the `ticketing_*` tables, the Stripe webhook route, the `ticke
 use laravel::prelude::*;
 use laravel_ticketing::prelude::*;
 
-let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
+let concert = Event::create().name("Rust Fest").starts_at(starts).max_per_user(8).await?;
 let ga = concert.ticket_types().create()
     .name("General admission").capacity(500).price(Money::usd(4900)).await?;
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
@@ -63,11 +63,12 @@ let tickets = user.tickets().await?;
 let payload = tickets[0].qr_code()?;                            // HMAC-signed
 tickets[0].transfer_to(&friend).await?;
 Tickets::check_in(&scanned).at_gate("A").await?;               // Err(AlreadyCheckedIn) the second time
-order.refund().await?;
+tickets[1].refund().await?;                                     // one ticket, at its share
+order.refund().await?;                                          // everything left
 ga.waitlist().join(&user).await?;
 
 match Tickets::hold(&ga, 2).await {
-    Err(error) if matches!(Error::from_laravel(&error), Some(Error::SoldOut { .. })) => { /* offer the waitlist */ }
+    Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
     result => { /* ... */ }
 }
 ```
@@ -92,7 +93,7 @@ let vip = concert.ticket_types().create()
 - **Timed slots** are ticket types with a start and an end, each with its own capacity: `.slot_starts_at(ten).slot_ends_at(half_past)`. A pool gives the day its limit.
 - **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
 - **Promo codes** take a percentage or an amount off, with optional `max_uses` and `expires_at`. Codes match without regard to case.
-- **Limits**: `max_per_order` caps one hold, and `max_per_user` caps what one user holds and buys of the type, counted in the database.
+- **Limits**: `max_per_order` caps one hold, `max_per_user` caps what one user holds and buys of the type, and the event's `max_per_user` caps it across all its types together, each counted in the database: `Event::create().name("Rust Fest").max_per_user(8)`.
 
 ## Hold tickets
 
@@ -107,6 +108,8 @@ hold.release().await?; // or let it run out
 The hold is one `UPDATE ... SET held = held + 2 WHERE capacity - sold - held >= 2`, then the same on the pool, in one transaction: zero rows is `Error::SoldOut`, which says how many are left. `expires_at` is the database's time plus the hold's length, and the sweeper releases it when the database says it's past. `Hold` is `#[must_use]`, and its type says whether it's paid: only a `Hold<Paid>` can `issue` tickets, so an unpaid hold can't become tickets.
 
 Without `expires_in`, a hold lasts `TICKETING_HOLD_MINUTES` (10). `user.holds()` lists a user's active holds.
+
+Every refusal is an `Error` whose message says what to do next. `error.is_sold_out()`, `error.is_user_limit_exceeded()`, `error.is_event_limit_exceeded()` and one check for each other refusal tell them apart, and `Error::from_laravel(&error)` gets the refusal back to match on its fields.
 
 ## Take payment
 
@@ -155,14 +158,23 @@ The check-in is one `UPDATE ... WHERE id = ? AND code = ? AND checked_in_at IS N
 
 ## Refund and cancel
 
-A refund voids the tickets, puts the stock back on sale and sends the money back; a cancellation does the first two.
+A refund voids tickets, puts their stock back on sale and sends money back, for the whole order or part of it; a cancellation does the first two.
 
 ```rust
-let order = order.refund().await?; // OrderStatus::Refunded, or Refunding while the gateway retries
-let order = order.cancel().await?; // a comp, or a refund made by hand
+let refund = order.refund().await?;                           // everything left
+let refund = ticket.refund().await?;                          // one ticket, at its share
+let refund = order.refund().tickets(&tickets[..2]).await?;    // some tickets
+let refund = order.refund().amount(Money::usd(1000)).await?;  // money only: the tickets stay
+let refund = ticket.refund().amount(Money::usd(4400)).await?; // a ticket, less a fee
+let order = order.cancel().await?;                            // a comp, or a refund made by hand
 ```
 
-Both refuse an order with a checked-in ticket (`Error::TicketsUsed`). A refund the gateway refuses stays `Refunding` with its error, and the sweeper sends it again with the same idempotency key. A refund made in Stripe's dashboard arrives as `charge.refunded` and voids the tickets too.
+- **Each refund is a `Refund`**, in `order.refunds()`, with its `amount`, its `tickets()` and its `status`: `Refunded`, or `Pending` while the gateway retries. Its tickets are void and their stock back on sale, offered to the waitlist and uncounted from the buyer's limits, before the gateway is called.
+- **A ticket's share** is the order's total split by ticket, so refunding every ticket refunds the total, discount included. No order is refunded more than it paid: a share is capped at what's left, and an amount past it is `Error::RefundTooLarge`.
+- **The order follows its tickets**: it stays `Paid` while a ticket is valid, and its `refunded` says how much went back. Refunding its last ticket makes it `Refunding`, then `Refunded` once every refund reached the gateway.
+- **Stripe gets a partial refund** of each refund's amount, with an idempotency key of its own, `ticketing-refund-{id}`. A refund the gateway refuses keeps its error, and the sweeper sends it again with the same key.
+- **A ticket checked in** isn't refunded or cancelled (`Error::TicketsUsed`); `order.refund().tickets(..)` refunds the others.
+- **A refund made in Stripe's dashboard** arrives as `charge.refunded`, which says how much has been refunded in all. What's beyond the package's own refunds is recorded as a refund of money, and a payment refunded in full voids the tickets left.
 
 ## Run a waitlist
 
@@ -192,7 +204,7 @@ async fn email_ticket(issued: Event<TicketIssued>) -> laravel::Result<()> {
 }
 ```
 
-`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `OrderRefunded`, `OrderCancelled` and `WaitlistOffered` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
+`TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `OrderRefunded`, `OrderCancelled` and `WaitlistOffered` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
 
 ## Run on many servers
 
@@ -202,11 +214,14 @@ The database is the only thing servers share, so any of them can serve any reque
 | --- | --- |
 | Buyers for the last tickets | `UPDATE ... WHERE capacity - sold - held >= n`, on the type and its pool, backed by `CHECK (sold + held <= capacity)` |
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
-| A user's limit | a unique `(ticket_type_id, user_id)` row, `UPDATE ... WHERE quantity + n <= max` |
+| A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
 | A payment as its hold expires | both move the hold with `WHERE status = 'active'`, the hold's row locked first |
 | Duplicate and out-of-order webhooks | the gateway's event id as primary key, and status-guarded transitions; one that arrives too early is retried |
 | Duplicate checkouts | `orders.hold_id` unique, `ticketing_idempotency_keys`, Stripe's `Idempotency-Key` |
 | Two gates, one ticket | `UPDATE ... WHERE checked_in_at IS NULL` |
+| Refunds of one ticket, or a refund and a scan | the order's row locked first, its tickets read `FOR UPDATE` and voided `WHERE status = 'valid' AND checked_in_at IS NULL` |
+| Partial refunds of one order | `UPDATE ... SET refunded_amount = refunded_amount + x WHERE total_amount - refunded_amount >= x` |
+| Refunds made in the dashboard | the gateway's total refunded, compared with the order's own under its row lock |
 | Sweepers and publishers on every server | each row claimed by a conditional update with a lease, and found with `FOR UPDATE SKIP LOCKED` on PostgreSQL and MySQL |
 | Clock skew | expiry written and compared with the database's clock |
 
@@ -237,11 +252,11 @@ let app = Application::configure()
 
 let checkout = hold.checkout().await?;
 gateway.pay(&checkout.session_id).await?;              // checkout.session.completed
-Webhooks::receive(gateway.refunded_webhook(&id)).await?; // charge.refunded
+Webhooks::receive(gateway.refunded_webhook(&id)).await?; // charge.refunded, in full
 assert_eq!(gateway.refunds().len(), 1);
 ```
 
-`gateway.fail(true)` makes every call fail, as an outage would. `sign_stripe_webhook` signs a recorded Stripe payload for the webhook route. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
+`gateway.fail(true)` makes every call fail, as an outage would, and `gateway.partly_refunded_webhook(&id, amount)` is a partial refund made in the dashboard. `sign_stripe_webhook` signs a recorded Stripe payload for the webhook route. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
 
 The package's own suite runs several `Application`s on one database, as separate servers: `cargo test` on SQLite, and on PostgreSQL or MySQL with `TEST_DATABASE_URL` and the driver's feature, as CI does.
 
@@ -259,7 +274,7 @@ Open `http://localhost:8000`, sign in with a name, hold tickets, pay with the co
 
 ## What isn't supported yet
 
-Reserved seating with seat maps, a waiting room for ticket rushes, bundles, partial refunds, and refunds of single tickets.
+Reserved seating with seat maps, a waiting room for ticket rushes, and bundles.
 
 ## License
 

@@ -13,8 +13,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    HoldStatus, Inbox, OrderStatus, Outbox, Received, TicketIssued, TicketsHeld, Webhooks,
-    consistent,
+    HoldStatus, Inbox, OrderStatus, Outbox, Received, RefundStatus, TicketIssued, TicketsHeld,
+    Webhooks, consistent,
 };
 
 /// Every result of `work`, run once for each of `n` buyers, spread over the cluster's servers,
@@ -779,6 +779,299 @@ async fn a_hold_refused_on_one_server_takes_nothing_from_another() {
     cluster
         .on(1, async || assert_eq!(fresh(&ga).await.held, 2))
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_users_event_limit_holds_across_ticket_types_and_servers() {
+    let cluster = cluster(3).await;
+    let taylor = cluster.on(0, async || user("Taylor").await).await;
+    let types = cluster
+        .on(0, async || {
+            let concert = Event::create()
+                .name("Rust Fest")
+                .max_per_user(3)
+                .await
+                .unwrap();
+            let mut types = Vec::new();
+            for name in ["GA", "VIP", "Balcony"] {
+                types.push(
+                    concert
+                        .ticket_types()
+                        .create()
+                        .name(name)
+                        .capacity(100)
+                        .price(Money::usd(4900))
+                        .await
+                        .unwrap(),
+                );
+            }
+            types
+        })
+        .await;
+    let (types, taylor) = (Arc::new(types), Arc::new(taylor));
+    let results = race(&cluster, 15, |i| {
+        let (types, taylor) = (Arc::clone(&types), Arc::clone(&taylor));
+        Box::pin(async move {
+            Tickets::hold(&types[i % 3], 1)
+                .for_user(&*taylor)
+                .await
+                .map(|hold| hold.id)
+        })
+    })
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3);
+    assert!(
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(TicketingError::is_event_limit_exceeded),
+        "{results:?}"
+    );
+    cluster
+        .on(1, async || {
+            let mut held = 0;
+            for ticket_type in types.iter() {
+                held += fresh(ticket_type).await.held;
+            }
+            assert_eq!(held, 3);
+            let counted: Option<i64> = db::table("ticketing_event_purchases")
+                .filter(col("user_id").eq(taylor.id))
+                .value("quantity")
+                .await
+                .unwrap();
+            assert_eq!(counted, Some(3));
+        })
+        .await;
+}
+
+/// A paid order of `quantity` of a new type of `capacity`, and its tickets in order.
+async fn paid_order(
+    cluster: &Cluster,
+    capacity: i64,
+    quantity: i64,
+) -> (TicketType, Order, Vec<Ticket>) {
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(capacity).await;
+            let hold = Tickets::hold(&ga, quantity).await.unwrap();
+            let order = common::buy(cluster, &hold).await.order;
+            let tickets = order
+                .tickets()
+                .order_by(Ticket::number)
+                .get()
+                .await
+                .unwrap();
+            (ga, order, tickets)
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_servers_refunding_one_ticket_refund_it_once() {
+    let cluster = cluster(2).await;
+    for _ in 0..10 {
+        let (ga, order, tickets) = paid_order(&cluster, 10, 2).await;
+        let ticket = Arc::new(tickets[0].clone());
+        let results = race(&cluster, 2, |_| {
+            let ticket = Arc::clone(&ticket);
+            Box::pin(async move { ticket.refund().await.map(|refund| refund.amount) })
+        })
+        .await;
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let refusal = results.into_iter().find_map(Result::err).unwrap();
+        assert!(refusal.is_ticket_void(), "{refusal:?}");
+        cluster
+            .on(1, async || {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                assert_eq!(order.refunded, Money::usd(4900));
+                assert_eq!(fresh(&ga).await.sold, 1, "its stock came back once");
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ticket_of_an_order_refunded_on_different_servers_refunds_the_order_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let (ga, order, tickets) = paid_order(&cluster, 10, 3).await;
+        let tickets = Arc::new(tickets);
+        let results = race(&cluster, 3, |i| {
+            let tickets = Arc::clone(&tickets);
+            Box::pin(async move { tickets[i].refund().await.map(|refund| refund.amount) })
+        })
+        .await;
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        cluster
+            .on(2, async || {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                assert_eq!(
+                    (order.status, order.refunded.clone()),
+                    (OrderStatus::Refunded, Money::usd(14700))
+                );
+                assert_eq!(fresh(&ga).await.sold, 0);
+                let finished = db::table("ticketing_outbox")
+                    .filter(col("name").eq("OrderRefunded"))
+                    .filter(col("payload").like(format!("%\"order_id\":{},%", order.id)))
+                    .count()
+                    .await
+                    .unwrap();
+                assert_eq!(finished, 1);
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_refunds_racing_on_servers_never_refund_more_than_was_paid() {
+    let cluster = cluster(3).await;
+    let (_ga, order, _tickets) = paid_order(&cluster, 10, 2).await;
+    let order = Arc::new(order);
+    let results = race(&cluster, 6, |_| {
+        let order = Arc::clone(&order);
+        Box::pin(async move {
+            order
+                .refund()
+                .amount(Money::usd(2000))
+                .await
+                .map(|refund| refund.amount)
+        })
+    })
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 4);
+    assert!(
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(TicketingError::is_refund_too_large),
+        "{results:?}"
+    );
+    cluster
+        .on(1, async || {
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(order.refunded, Money::usd(8000));
+            let sent: i64 = cluster
+                .gateway
+                .refunds()
+                .iter()
+                .filter(|refund| refund.order_id == order.id)
+                .map(|refund| refund.amount.amount)
+                .sum();
+            assert_eq!(sent, 8000);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_refunded_and_scanned_at_once_is_one_or_the_other() {
+    let cluster = cluster(2).await;
+    for _ in 0..10 {
+        let (ga, _order, tickets) = paid_order(&cluster, 10, 1).await;
+        let ticket = tickets[0].clone();
+        let payload = cluster.on(0, async || ticket.qr_code().unwrap()).await;
+        let (refunded, scanned) = tokio::join!(
+            cluster.on(0, async || ticket.refund().await),
+            cluster.on(1, async || Tickets::check_in(&payload).await),
+        );
+        match (&refunded, &scanned) {
+            (Ok(_), Err(error)) => assert!(error.is_ticket_void(), "{error:?}"),
+            (Err(error), Ok(_)) => assert!(error.is_tickets_used(), "{error:?}"),
+            _ => panic!("one should win: {refunded:?} {scanned:?}"),
+        }
+        cluster
+            .on(1, async || {
+                assert_eq!(fresh(&ga).await.sold, i64::from(scanned.is_ok()));
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweeper_on_every_server_sends_each_waiting_refund_once() {
+    let cluster = cluster(3).await;
+    let mut refunds = Vec::new();
+    for _ in 0..5 {
+        let (_ga, _order, tickets) = paid_order(&cluster, 10, 2).await;
+        cluster.gateway.fail(true);
+        refunds.push(
+            cluster
+                .on(0, async || tickets[0].refund().await.unwrap())
+                .await,
+        );
+        cluster.gateway.fail(false);
+    }
+    cluster
+        .on(0, async || {
+            db::table("ticketing_refunds")
+                .update(values! { locked_until: None::<Timestamp> })
+                .await
+                .unwrap();
+        })
+        .await;
+    let sweeps = race(&cluster, 6, |_| {
+        Box::pin(async { Tickets::sweep().await.unwrap() })
+    })
+    .await;
+    assert_eq!(sweeps.iter().map(|sweep| sweep.refunds).sum::<u64>(), 5);
+    assert_eq!(cluster.gateway.refunds().len(), 5);
+    cluster
+        .on(1, async || {
+            for refund in &refunds {
+                let refund = refund.fresh().await.unwrap().unwrap();
+                assert_eq!(
+                    (refund.status, refund.attempts),
+                    (RefundStatus::Refunded, 2)
+                );
+            }
+            assert_eq!(outbox("RefundIssued").await, 5);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dashboard_refunds_reaching_servers_at_once_are_recorded_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let (_ga, order, _tickets) = paid_order(&cluster, 10, 2).await;
+        let session = order.gateway_session_id.clone().unwrap();
+        let first = cluster
+            .gateway
+            .partly_refunded_webhook(&session, Money::usd(3000));
+        let second = cluster
+            .gateway
+            .partly_refunded_webhook(&session, Money::usd(5000));
+        let webhooks = Arc::new([first.clone(), second.clone(), first, second]);
+        let results = race(&cluster, 4, |i| {
+            let webhooks = Arc::clone(&webhooks);
+            Box::pin(async move { Webhooks::receive(webhooks[i].clone()).await.unwrap() })
+        })
+        .await;
+        assert_eq!(
+            results
+                .iter()
+                .filter(|received| **received == Received::Handled)
+                .count(),
+            2,
+            "{results:?}"
+        );
+        cluster
+            .on(0, async || {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                assert_eq!(
+                    (order.status, order.refunded.clone()),
+                    (OrderStatus::Paid, Money::usd(5000))
+                );
+                let recorded = order.refunds().get().await.unwrap();
+                assert_eq!(
+                    recorded
+                        .iter()
+                        .map(|refund| refund.amount.amount)
+                        .sum::<i64>(),
+                    5000
+                );
+            })
+            .await;
+    }
 }
 
 /// The load test: run with `cargo test --release --test distributed load -- --ignored --nocapture`,

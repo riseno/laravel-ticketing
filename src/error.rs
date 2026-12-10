@@ -1,21 +1,24 @@
 use laravel::errors::Status;
 use laravel::time::Timestamp;
 
+use crate::Money;
+
 /// Why a ticketing call was refused. Each message says what to do next.
 ///
-/// `?` turns it into `laravel::Error`, with the status each variant names, and
-/// [`Error::from_laravel`] gets it back:
+/// `?` turns it into `laravel::Error`, with the status each variant names. [`TicketingError`]
+/// checks which it is, and [`Error::from_laravel`] gets it back to match on its fields:
 ///
 /// ```no_run
-/// use laravel_ticketing::{Error, Tickets, TicketType};
+/// use laravel_ticketing::prelude::*;
 ///
 /// # async fn example(ga: TicketType) -> laravel::Result<()> {
 /// match Tickets::hold(&ga, 2).await {
 ///     Ok(hold) => { /* check out */ }
-///     Err(error) if matches!(Error::from_laravel(&error), Some(Error::SoldOut { .. })) => {
-///         /* offer the waitlist */
-///     }
-///     Err(error) => return Err(error),
+///     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
+///     Err(error) => match Error::from_laravel(&error) {
+///         Some(Error::OrderLimitExceeded { max, .. }) => { /* hold `max` */ }
+///         _ => return Err(error),
+///     },
 /// }
 /// # Ok(()) }
 /// ```
@@ -51,6 +54,16 @@ pub enum Error {
     #[status(422)]
     UserLimitExceeded {
         ticket_type: String,
+        max: i64,
+        already: i64,
+    },
+    /// The user already holds or bought as many of the event's tickets as they may.
+    #[error(
+        "{event} allows {max} tickets per person, of any type, and this user already holds or bought {already}"
+    )]
+    #[status(422)]
+    EventLimitExceeded {
+        event: String,
         max: i64,
         already: i64,
     },
@@ -112,10 +125,24 @@ pub enum Error {
     },
     /// A ticket of the order was used at the door, so it can't be refunded or cancelled.
     #[error(
-        "order {order} has a ticket that was checked in, so it can't be {action}; refund it in Stripe's dashboard if you must"
+        "order {order} has a ticket that was checked in, so it can't be {action}; leave it out with `order.refund().tickets(..)`, or refund it in Stripe's dashboard if you must"
     )]
     #[status(409)]
     TicketsUsed { order: i64, action: &'static str },
+    /// The refund asks for more than the order has left to refund.
+    #[error(
+        "order {order} has {refundable} left to refund, and {requested} was asked for; refund {refundable} or less"
+    )]
+    #[status(422)]
+    RefundTooLarge {
+        order: i64,
+        requested: Money,
+        refundable: Money,
+    },
+    /// The refund names nothing to refund, or something that isn't the order's.
+    #[error("order {order} can't be refunded like that: {message}")]
+    #[status(422)]
+    InvalidRefund { order: i64, message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error("the payment gateway failed: {0}; the sweeper retries what it can")]
     #[status(502)]
@@ -142,4 +169,74 @@ impl Error {
     pub fn from_laravel(error: &laravel::Error) -> Option<Self> {
         error.downcast_ref::<Self>().cloned()
     }
+}
+
+/// The checks of [`TicketingError`], one per variant, each with its doc comment and example.
+macro_rules! checks {
+    ($($method:ident => $variant:ident,)*) => {
+        /// Checks on a `laravel::Error` for each ticketing refusal, so the common case needs no
+        /// `match`: `error.is_sold_out()`. It's in the prelude. [`Error::from_laravel`] gets the
+        /// refusal back, to match on its fields.
+        ///
+        /// ```no_run
+        /// use laravel_ticketing::prelude::*;
+        ///
+        /// # async fn example(ga: TicketType, user: impl HasTickets) -> laravel::Result<()> {
+        /// match Tickets::hold(&ga, 2).for_user(&user).await {
+        ///     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
+        ///     Err(error) if error.is_user_limit_exceeded() || error.is_event_limit_exceeded() => {
+        ///         /* say how many they have */
+        ///     }
+        ///     result => { /* ... */ }
+        /// }
+        /// # Ok(()) }
+        /// ```
+        pub trait TicketingError {
+            $(
+                #[doc = concat!("Whether this is [`Error::", stringify!($variant), "`].")]
+                ///
+                /// ```
+                /// use laravel_ticketing::prelude::*;
+                ///
+                #[doc = concat!("fn refused(error: &laravel::Error) -> bool {\n    error.", stringify!($method), "()\n}")]
+                /// ```
+                fn $method(&self) -> bool;
+            )*
+        }
+
+        impl TicketingError for laravel::Error {
+            $(
+                fn $method(&self) -> bool {
+                    matches!(self.downcast_ref(), Some(Error::$variant { .. }))
+                }
+            )*
+        }
+    };
+}
+
+checks! {
+    is_sold_out => SoldOut,
+    is_not_on_sale => NotOnSale,
+    is_invalid_quantity => InvalidQuantity,
+    is_order_limit_exceeded => OrderLimitExceeded,
+    is_user_limit_exceeded => UserLimitExceeded,
+    is_event_limit_exceeded => EventLimitExceeded,
+    is_hold_expired => HoldExpired,
+    is_hold_closed => HoldClosed,
+    is_promo_code_not_found => PromoCodeNotFound,
+    is_promo_code_used_up => PromoCodeUsedUp,
+    is_promo_code_expired => PromoCodeExpired,
+    is_idempotency_key_reused => IdempotencyKeyReused,
+    is_already_checked_in => AlreadyCheckedIn,
+    is_invalid_ticket => InvalidTicket,
+    is_ticket_void => TicketVoid,
+    is_wrong_event => WrongEvent,
+    is_not_the_holder => NotTheHolder,
+    is_order_not_paid => OrderNotPaid,
+    is_tickets_used => TicketsUsed,
+    is_refund_too_large => RefundTooLarge,
+    is_invalid_refund => InvalidRefund,
+    is_gateway => Gateway,
+    is_invalid_signature => InvalidSignature,
+    is_not_configured => NotConfigured,
 }

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::database::clock;
 use crate::database::stock::{self, Stock};
 use crate::events::{OrderCancelled, outbox};
-use crate::{Error, HoldRecord, Money, Ticket, TicketStatus, TicketType, Waitlist, payments};
+use crate::{
+    Error, HoldRecord, Money, Refund, RefundRequest, Ticket, TicketStatus, TicketType, Waitlist,
+};
 
 pub(crate) const ORDERS: &str = "ticketing_orders";
 
@@ -17,15 +19,15 @@ pub(crate) const ORDERS: &str = "ticketing_orders";
 pub enum OrderStatus {
     /// Waiting for the buyer to pay.
     Pending,
-    /// Paid for, with its tickets issued.
+    /// Paid for, with its tickets issued. Some may have been refunded since: see `refunded`.
     Paid,
     /// Its hold ran out, or its checkout session did, before it was paid.
     Expired,
     /// Its hold was released before it was paid, or it was cancelled after.
     Cancelled,
-    /// Its tickets are void, and its refund is on its way to the gateway.
+    /// Every ticket was refunded, and a refund is on its way to the gateway.
     Refunding,
-    /// Refunded, with its stock back on sale.
+    /// Every ticket refunded, with its stock back on sale, and every refund through the gateway.
     Refunded,
 }
 
@@ -37,7 +39,8 @@ pub enum OrderStatus {
 /// # async fn example(id: i64) -> laravel::Result<()> {
 /// let order = Order::find_or_fail(id).await?;
 /// let tickets = order.tickets().get().await?;
-/// order.refund().await?;
+/// order.refund().tickets(&tickets[..1]).await?;
+/// order.refund().await?; // the rest
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_orders")]
@@ -66,65 +69,54 @@ pub struct Order {
     pub gateway_payment_id: Option<String>,
     /// Where the buyer pays.
     pub checkout_url: Option<String>,
-    /// Why the order was refunded: `requested`, `payment_after_expiry` or `gateway`.
+    /// What its [`Refund`]s gave back, or are giving back, together.
+    #[embed]
+    pub refunded: Money,
+    /// Why the order was refunded in full: `requested`, `payment_after_expiry` or `gateway`.
     pub refund_reason: Option<String>,
-    #[serde(skip)]
-    pub gateway_refund_id: Option<String>,
-    /// How many times the refund was sent to the gateway.
-    #[default]
-    pub attempts: i64,
-    #[serde(skip)]
-    pub locked_until: Option<Timestamp>,
-    /// The gateway's last refusal, while a refund is retried.
-    pub last_error: Option<String>,
     pub paid_at: Option<Timestamp>,
+    /// When the last of its refunds reached the gateway, for an order refunded in full.
     pub refunded_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
     #[has_many]
     pub tickets: HasMany<Ticket>,
+    /// Its refunds, of some tickets, some money, or all of it.
+    #[has_many]
+    pub refunds: HasMany<Refund>,
 }
 
 impl Order {
-    /// Refund the order: void its tickets, put its stock back on sale and offer it to the
-    /// waitlist, then send the refund to its gateway. A gateway that fails is tried again by the
-    /// sweeper, with the same idempotency key. Returns the order as it is afterwards.
+    /// Start refunding the order. Awaiting it refunds everything left: it voids the tickets,
+    /// puts their stock back on sale and offers it to the waitlist, then sends what's left of the
+    /// total to the gateway. [`tickets`](RefundRequest::tickets) refunds some tickets, at their
+    /// share, and [`amount`](RefundRequest::amount) some money. A gateway that fails is tried
+    /// again by the sweeper, with the same idempotency key.
     ///
     /// ```no_run
-    /// use laravel_ticketing::OrderStatus;
+    /// use laravel_ticketing::{Money, RefundStatus};
     ///
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
-    /// let order = order.refund().await?;
-    /// assert!(matches!(order.status, OrderStatus::Refunding | OrderStatus::Refunded));
+    /// let goodwill = order.refund().amount(Money::usd(500)).await?;
+    /// let refund = order.refund().await?;
+    /// assert!(matches!(refund.status, RefundStatus::Pending | RefundStatus::Refunded));
     /// # Ok(()) }
     /// ```
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::OrderNotPaid`] for an order that isn't paid, with
-    /// [`Error::TicketsUsed`] when one of its tickets was checked in, or when the database can't
-    /// be written.
-    pub async fn refund(&self) -> laravel::Result<Self> {
-        let id = self.id;
-        db::transaction_with_attempts(5, async |_| {
-            self.void("refunded", TicketStatus::Refunded).await?;
-            db::table(ORDERS)
-                .filter(col("id").eq(id) & col("status").eq(OrderStatus::Paid))
-                .update(values! {
-                    status: OrderStatus::Refunding,
-                    refund_reason: "requested",
-                    updated_at: clock::now()?,
-                })
-                .await
-        })
-        .await?;
-        payments::refund(id).await?;
-        Self::find_or_fail(id).await
+    /// Fails with [`Error::OrderNotPaid`] for an order that isn't paid or is refunded already,
+    /// [`Error::TicketsUsed`] for a ticket that was checked in, [`Error::TicketVoid`] for one
+    /// refunded already, [`Error::RefundTooLarge`] past what's left to refund,
+    /// [`Error::InvalidRefund`] for a ticket of another order or an amount of nothing, or when
+    /// the database can't be written.
+    pub fn refund(&self) -> RefundRequest {
+        RefundRequest::new(self.id, None)
     }
 
     /// Cancel a paid order without refunding it, as for a comp or a refund made by hand: void
-    /// its tickets, put its stock back on sale and offer it to the waitlist.
+    /// its tickets left, put their stock back on sale and offer it to the waitlist.
     ///
     /// ```no_run
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
@@ -140,10 +132,13 @@ impl Order {
     pub async fn cancel(&self) -> laravel::Result<Self> {
         let id = self.id;
         db::transaction_with_attempts(5, async |_| {
-            self.void("cancelled", TicketStatus::Cancelled).await?;
-            db::table(ORDERS)
-                .filter(col("id").eq(id) & col("status").eq(OrderStatus::Paid))
-                .update(values! { status: OrderStatus::Cancelled, updated_at: clock::now()? })
+            let order = paid(id, "cancelled").await?;
+            let tickets = order.returnable(None, "cancelled").await?;
+            order
+                .give_back(&tickets, true, TicketStatus::Cancelled, None)
+                .await?;
+            order
+                .transition(OrderStatus::Paid, OrderStatus::Cancelled)
                 .await?;
             outbox::record(&OrderCancelled {
                 id: outbox::id(),
@@ -156,45 +151,101 @@ impl Order {
         Self::find_or_fail(id).await
     }
 
-    /// In the caller's transaction: check the order is paid and its tickets unused, void them,
-    /// and put the stock back.
-    async fn void(&self, action: &'static str, to: TicketStatus) -> laravel::Result<()> {
-        lock(self.id).await?;
-        let order = Self::find_or_fail(self.id).await?;
-        if order.status != OrderStatus::Paid {
-            return Err(Error::OrderNotPaid {
-                order: order.id,
-                status: order.status.as_str().to_owned(),
-                action,
-            }
-            .into());
-        }
-        let tickets = db::table(crate::models::ticket::TICKETS)
-            .filter(col("order_id").eq(order.id) & col("status").eq(TicketStatus::Valid));
-        let valid = tickets.count().await?;
-        let voided = tickets
-            .filter(col("checked_in_at").is_null())
-            .update(values! { status: to, updated_at: clock::now()? })
+    /// The order's valid tickets, or those of them named, read with their rows locked, in the
+    /// caller's transaction with the order locked. Refuses a ticket checked in, void, or not the
+    /// order's.
+    pub(crate) async fn returnable(
+        &self,
+        named: Option<&[i64]>,
+        action: &'static str,
+    ) -> laravel::Result<Vec<Ticket>> {
+        // A locking read, as MySQL's plain one would see the transaction's snapshot...
+        let tickets = Ticket::query()
+            .filter(Ticket::order_id.eq(self.id) & Ticket::status.eq(TicketStatus::Valid))
+            .filter(named.map(|ids| Ticket::id.is_in(ids.to_vec())))
+            .order_by(Ticket::id)
+            .lock_for_update()
+            .get()
             .await?;
-        if voided < valid {
+        for id in named.unwrap_or_default() {
+            if tickets.iter().any(|ticket| ticket.id == *id) {
+                continue;
+            }
+            return Err(match Ticket::find(*id).await? {
+                Some(ticket) if ticket.order_id == self.id => Error::TicketVoid {
+                    ticket: ticket.id,
+                    status: format!("{:?}", ticket.status).to_lowercase(),
+                },
+                _ => Error::InvalidRefund {
+                    order: self.id,
+                    message: format!("ticket {id} isn't one of its tickets"),
+                },
+            }
+            .into());
+        }
+        if tickets.iter().any(|ticket| ticket.checked_in_at.is_some()) {
             return Err(Error::TicketsUsed {
-                order: order.id,
+                order: self.id,
                 action,
             }
             .into());
         }
-        order.give_back().await
+        Ok(tickets)
     }
 
-    /// Put the order's stock back on sale, uncount it from the buyer's limit, and offer it to
-    /// the waitlist, in the caller's transaction.
-    pub(crate) async fn give_back(&self) -> laravel::Result<()> {
-        let ticket_type = TicketType::find_or_fail(self.ticket_type_id).await?;
-        Stock::of(&ticket_type).restock(self.quantity).await?;
-        if let Some(user) = self.user_id {
-            stock::uncount_purchase(ticket_type.id, user, self.quantity).await?;
+    /// Void `tickets` as `to`, from `returnable`, and put their stock back on sale, uncount them
+    /// from the buyer's limits and offer them to the waitlist, in the caller's transaction. With
+    /// `all`, the stock of tickets never issued comes back too. Says whether the order has no
+    /// ticket left.
+    pub(crate) async fn give_back(
+        &self,
+        tickets: &[Ticket],
+        all: bool,
+        to: TicketStatus,
+        refund: Option<i64>,
+    ) -> laravel::Result<bool> {
+        let ticket_rows = db::table(crate::models::ticket::TICKETS);
+        let returned_before = ticket_rows
+            .clone()
+            .filter(col("order_id").eq(self.id) & col("status").ne(TicketStatus::Valid))
+            .count()
+            .await?;
+        let ids: Vec<i64> = tickets.iter().map(|ticket| ticket.id).collect();
+        if !ids.is_empty() {
+            ticket_rows
+                .filter(col("id").is_in(ids.clone()) & col("status").eq(TicketStatus::Valid))
+                .update(values! { status: to, refund_id: refund, updated_at: clock::now()? })
+                .await?;
         }
-        Waitlist::offer(&ticket_type).await?;
+        let returned_before = i64::try_from(returned_before).unwrap_or(i64::MAX);
+        let count = i64::try_from(ids.len()).unwrap_or(i64::MAX);
+        let back = if all {
+            self.quantity - returned_before
+        } else {
+            count
+        };
+        if back > 0 {
+            let ticket_type = TicketType::find_or_fail(self.ticket_type_id).await?;
+            Stock::of(&ticket_type).restock(back).await?;
+            if let Some(user) = self.user_id {
+                stock::uncount_purchase(&ticket_type, user, back).await?;
+            }
+            Waitlist::offer(&ticket_type).await?;
+        }
+        Ok(all || returned_before + count >= self.quantity)
+    }
+
+    /// Mark the paid order refunding, as its last ticket was refunded, in the caller's
+    /// transaction. Its last refund to reach the gateway makes it refunded.
+    pub(crate) async fn returned(&self, reason: &str) -> laravel::Result<()> {
+        db::table(ORDERS)
+            .filter(col("id").eq(self.id) & col("status").eq(OrderStatus::Paid))
+            .update(values! {
+                status: OrderStatus::Refunding,
+                refund_reason: reason,
+                updated_at: clock::now()?,
+            })
+            .await?;
         Ok(())
     }
 
@@ -275,6 +326,8 @@ pub(crate) async fn create(
                 discount_currency: &discount.currency,
                 total_amount: total.amount,
                 total_currency: &total.currency,
+                refunded_amount: 0,
+                refunded_currency: &total.currency,
                 promo_code_id: promo_code,
                 status: OrderStatus::Pending,
                 gateway: gateway,
@@ -287,11 +340,27 @@ pub(crate) async fn create(
     Order::find_or_fail(id).await
 }
 
+/// Lock the paid order's row and read it, in the caller's transaction, or refuse one that isn't
+/// paid.
+pub(crate) async fn paid(id: i64, action: &'static str) -> laravel::Result<Order> {
+    lock(id).await?;
+    let order = Order::find_or_fail(id).await?;
+    if order.status != OrderStatus::Paid {
+        return Err(Error::OrderNotPaid {
+            order: id,
+            status: order.status.as_str().to_owned(),
+            action,
+        }
+        .into());
+    }
+    Ok(order)
+}
+
 /// Lock the order's row until the transaction ends. Holds are locked before their orders.
 pub(crate) async fn lock(id: i64) -> laravel::Result<()> {
     db::table(ORDERS)
         .filter(col("id").eq(id))
-        .update(values! { attempts: col("attempts") })
+        .update(values! { quantity: col("quantity") })
         .await?;
     Ok(())
 }

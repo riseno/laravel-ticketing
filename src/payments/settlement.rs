@@ -1,13 +1,13 @@
 use laravel::db::{self, col, values};
-use laravel::time::Timestamp;
 
 use super::{LEASE, OFFLINE, Payment, backoff, gateway};
+use crate::Money;
 use crate::database::clock;
 use crate::database::stock::{self, Stock};
-use crate::events::{OrderPaid, OrderRefunded, outbox};
+use crate::events::{OrderPaid, outbox};
 use crate::models::{
-    HoldRecord, HoldStatus, Order, OrderStatus, PromoCode, TicketStatus, TicketType, WaitlistEntry,
-    WaitlistStatus, hold, order, ticket,
+    HoldRecord, HoldStatus, Order, OrderStatus, PromoCode, Refund, RefundStatus, TicketStatus,
+    TicketType, WaitlistEntry, WaitlistStatus, hold, order, refund, ticket,
 };
 
 /// What settling a payment did.
@@ -57,11 +57,19 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                         updated_at: clock::now()?,
                     })
                     .await?;
+                refund::create(
+                    &order,
+                    order.total.amount,
+                    0,
+                    "payment_after_expiry",
+                    RefundStatus::Pending,
+                )
+                .await?;
                 return Ok(Settled::Refund(Order::find_or_fail(order.id).await?));
             }
             if let Some(user) = hold.user_id {
-                // They paid, so they keep them, past their limit if need be...
-                let _ = stock::count_purchase(ticket_type.id, user, hold.quantity, None).await?;
+                // They paid, so they keep them, past their limits if need be...
+                let _ = stock::count_purchase(&ticket_type, user, hold.quantity, false).await?;
             }
             if from != OrderStatus::Pending
                 && let Some(code) = order.promo_code_id
@@ -115,100 +123,132 @@ pub(crate) async fn settle_and_issue(order: &Order, payment: &Payment) -> larave
     .await
 }
 
-/// Record that `order` was refunded at its gateway, in the caller's transaction. An order still
-/// paid, refunded in the gateway's dashboard, has its tickets voided and stock put back too.
+/// Record what the gateway says it has refunded of `order`'s payment in all, `None` for all of
+/// it, in the caller's transaction: a refund made in its dashboard. What's beyond the order's own
+/// refunds is recorded as a refund of money, and a payment refunded in full voids the tickets
+/// left. Comparing totals makes a repeated or out-of-order webhook do nothing.
 pub(crate) async fn refunded(
     order: &Order,
-    refund_id: Option<&str>,
-    reason: &str,
+    amount_refunded: Option<&Money>,
 ) -> laravel::Result<()> {
     order::lock(order.id).await?;
     let order = Order::find_or_fail(order.id).await?;
-    match order.status {
-        OrderStatus::Refunded => return Ok(()),
-        OrderStatus::Refunding => {}
-        OrderStatus::Paid => {
-            db::table(crate::models::ticket::TICKETS)
-                .filter(col("order_id").eq(order.id) & col("status").eq(TicketStatus::Valid))
-                .update(values! { status: TicketStatus::Refunded, updated_at: clock::now()? })
-                .await?;
-            order.give_back().await?;
-        }
-        status => {
-            return Err(laravel::Error::msg(format!(
-                "order {} is {} and not paid yet, so its refund waits",
-                order.id,
-                status.as_str()
-            )));
+    if matches!(order.status, OrderStatus::Pending | OrderStatus::Expired) {
+        return Err(laravel::Error::msg(format!(
+            "order {} is {} and not paid yet, so its refund waits",
+            order.id,
+            order.status.as_str()
+        )));
+    }
+    let total = order.total.amount;
+    let in_all = amount_refunded.map_or(total, |amount| amount.amount.min(total));
+    let extra = in_all - order.refunded.amount;
+    if extra <= 0 {
+        return Ok(());
+    }
+    let full = in_all >= total;
+    let paid = order.status == OrderStatus::Paid;
+    let voided = if full && paid {
+        db::table(ticket::TICKETS)
+            .filter(col("order_id").eq(order.id) & col("status").eq(TicketStatus::Valid))
+            .count()
+            .await?
+    } else {
+        0
+    };
+    let refund = refund::create(
+        &order,
+        extra,
+        voided as usize,
+        "gateway",
+        RefundStatus::Refunded,
+    )
+    .await?;
+    if full {
+        // Nothing more can be refunded, so the order's own refunds still waiting are done too...
+        for pending in Refund::query()
+            .filter(Refund::order_id.eq(order.id) & Refund::status.eq(RefundStatus::Pending))
+            .get()
+            .await?
+        {
+            refund::complete(&pending, None).await?;
         }
     }
-    let reason = order
-        .refund_reason
-        .clone()
-        .unwrap_or_else(|| reason.to_owned());
-    db::table(order::ORDERS)
-        .filter(col("id").eq(order.id) & col("status").eq(order.status))
-        .update(values! {
-            status: OrderStatus::Refunded,
-            refund_reason: &reason,
-            gateway_refund_id: refund_id,
-            refunded_at: clock::now()?,
-            locked_until: None::<Timestamp>,
-            last_error: None::<String>,
-            updated_at: clock::now()?,
-        })
-        .await?;
-    outbox::record(&OrderRefunded {
-        id: outbox::id(),
-        order_id: order.id,
-        user_id: order.user_id,
-        amount: order.total.clone(),
-        reason,
-    })
-    .await
+    if full && paid {
+        // The money's back, so a ticket used at the door is void too, though its seat stays sold...
+        db::table(ticket::TICKETS)
+            .filter(col("order_id").eq(order.id) & col("status").eq(TicketStatus::Valid))
+            .filter(col("checked_in_at").is_not_null())
+            .update(values! { status: TicketStatus::Refunded, refund_id: refund.id, updated_at: clock::now()? })
+            .await?;
+        let tickets = order.returnable(None, "refunded").await?;
+        order
+            .give_back(&tickets, true, TicketStatus::Refunded, Some(refund.id))
+            .await?;
+        order.returned("gateway").await?;
+    }
+    refund::issued(&refund).await?;
+    refund::finish(order.id).await
 }
 
-/// Send a refunding order's refund to its gateway under a lease, and record it. A gateway that
-/// fails is tried again by the sweeper, after a back-off, with the same idempotency key.
+/// Send a pending refund to its gateway under a lease, and record it. A gateway that fails is
+/// tried again by the sweeper, after a back-off, with the same idempotency key. Says whether
+/// this call sent it.
 pub(crate) async fn refund(id: i64) -> laravel::Result<bool> {
-    let claimed = db::table(order::ORDERS)
-        .filter(col("id").eq(id) & col("status").eq(OrderStatus::Refunding))
+    let claimed = db::table(refund::REFUNDS)
+        .filter(col("id").eq(id) & col("status").eq(RefundStatus::Pending))
         .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
         .update(values! { locked_until: clock::later(LEASE)?, attempts: col("attempts") + 1 })
         .await?;
     if claimed == 0 {
         return Ok(false);
     }
-    let order = Order::find_or_fail(id).await?;
-    let sent = if order.gateway == OFFLINE || order.total.amount == 0 {
+    let refund = Refund::find_or_fail(id).await?;
+    let order = Order::find_or_fail(refund.order_id).await?;
+    let sent = if order.gateway == OFFLINE || refund.amount.amount == 0 {
         Ok(None)
     } else {
-        let key = format!("ticketing-order-{id}-refund");
-        gateway().await?.refund(&order, &key).await.map(Some)
+        let key = format!("ticketing-refund-{id}");
+        gateway()
+            .await?
+            .refund(&order, &refund.amount, &key)
+            .await
+            .map(Some)
     };
     match sent {
         Ok(refund_id) => {
             db::transaction_with_attempts(5, async |_| {
-                refunded(&order, refund_id.as_deref(), "requested").await
+                refund::complete(&refund, refund_id.as_deref()).await
             })
-            .await?;
-            Ok(true)
+            .await
         }
         Err(error) => {
-            tracing::warn!(order = id, %error, "A refund couldn't be sent to the gateway yet");
-            db::table(order::ORDERS)
-                .filter(col("id").eq(id))
-                .update(values! { locked_until: clock::later(backoff(order.attempts))?, last_error: error.to_string() })
+            tracing::warn!(refund = id, %error, "A refund couldn't be sent to the gateway yet");
+            db::table(refund::REFUNDS)
+                .filter(col("id").eq(id) & col("status").eq(RefundStatus::Pending))
+                .update(values! { locked_until: clock::later(backoff(refund.attempts))?, last_error: error.to_string() })
                 .await?;
             Ok(false)
         }
     }
 }
 
-/// The refunding orders waiting to be sent to their gateway again.
+/// Send the order's pending refunds, such as a late payment's.
+pub(crate) async fn refund_pending(order: i64) -> laravel::Result<()> {
+    let pending = db::table(refund::REFUNDS)
+        .filter(col("order_id").eq(order) & col("status").eq(RefundStatus::Pending))
+        .pluck("id")
+        .await?;
+    for id in pending {
+        refund(id).await?;
+    }
+    Ok(())
+}
+
+/// The pending refunds waiting to be sent to their gateway again.
 pub(crate) async fn due_refunds(limit: u64) -> laravel::Result<Vec<i64>> {
-    db::table(order::ORDERS)
-        .filter(col("status").eq(OrderStatus::Refunding))
+    db::table(refund::REFUNDS)
+        .filter(col("status").eq(RefundStatus::Pending))
         .filter(col("locked_until").is_null() | col("locked_until").le(clock::now()?))
         .order_by("id")
         .limit(limit)
