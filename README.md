@@ -268,14 +268,16 @@ The database is the only thing servers share, so any of them can serve any reque
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
-The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, 9,999 buyers raced for 2,000 tickets:
+The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, 9,999 buyers raced for 2,000 tickets, standing, or seated in 100 rows of 20 with every buyer after the best seat left:
 
-| Batching | Time | Holds per second | Held | Oversold |
-| --- | --- | --- | --- | --- |
-| off | 3.47 s | 2,882 | 2,000 | 0 |
-| on | 0.35 s | 28,516 | 2,000 | 0 |
+| Tickets | Batching | Time | Holds per second | Held | Oversold |
+| --- | --- | --- | --- | --- | --- |
+| standing | off | 4.44 s | 2,251 | 2,000 | 0 |
+| standing | on | 0.49 s | 20,479 | 2,000 | 0 |
+| seated | off | 5.78 s | 1,730 | 2,000 | 0 |
+| seated | on | 0.67 s | 15,002 | 2,000 | 0 |
 
-With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast.
+With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch.
 
 ## Test your application
 
