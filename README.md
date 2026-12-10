@@ -236,8 +236,10 @@ The load test runs three instances in one process on PostgreSQL 16, in CI's `loa
 
 | Batching | Time | Holds per second | Held | Oversold |
 | --- | --- | --- | --- | --- |
-| off | 4.22 s | 2,369 | 2,000 | 0 |
-| on | 4.14 s | 2,417 | 2,000 | 0 |
+| off | 3.47 s | 2,882 | 2,000 | 0 |
+| on | 0.35 s | 28,516 | 2,000 | 0 |
+
+With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast.
 
 ## Test your application
 
