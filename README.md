@@ -162,7 +162,7 @@ let refund = tickets[0].refund().await?;                             // the firs
 - **Seats**: a ticket type with seats gets the best seats side by side for the whole hold, with `.accessible()` as for any hold.
 - **Bundle pricing**: the bundle's price is split across its ticket types by what they'd cost alone, so each part's `subtotal` and each ticket's `price` is its share, with no cent lost, and a seat costs the bundle's price whatever its own. A promo code takes off the total, as for any hold.
 - **Refunds respect the bundle**: a ticket of a bundle is refunded with the other tickets of that bundle (`ticket.bundle_number`), at what they cost, and their stock comes back to each ticket type and its waitlist. A bundle with a ticket used at the door is refunded only as money, with `.amount(..)`.
-- **On many servers**: a transaction that changes several ticket types sharing a pool locks the ticket types in id order, then the pools, so bundles and holds of their ticket types never wait on each other in a circle. With `TICKETING_BATCH_HOLDS`, a server batches a bundle's holds like any others: one stock update per ticket type per batch, and each bundle hold gets every part or none, in the order they came.
+- **On many servers**: a transaction that changes several ticket types sharing a pool locks the ticket types in id order, then the pools, so bundles and holds of their ticket types never wait on each other in a circle. With `TICKETING_BATCH_HOLDS`, a server batches a bundle's holds like any others: one read of the bundle's ticket types and one stock update per ticket type per batch, and each bundle hold gets every part or none, in the order they came.
 
 ## Hold tickets
 
@@ -339,8 +339,8 @@ The database is the only thing servers share, so any of them can serve any reque
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
 | A buyer joining a waiting room on several servers | a unique `(event_id, user_id)` row, inserted or ignored |
 | Servers letting a waiting room's batch in | `UPDATE ... SET batches = batches + 1 WHERE batches = k` on the room's row, with the batch in that transaction |
-| One admission token on several servers | `UPDATE ... SET used = used + n WHERE used + n <= quantity AND expires_at > now` in each hold's transaction |
-| A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, `UPDATE ... WHERE quantity + n <= max` |
+| One admission token on several servers | the admission's row locked and read in the hold's transaction, its holds counted while `used + n <= quantity` and `expires_at > now` |
+| A user's limit, per type and per event | a unique `(ticket_type_id, user_id)` and `(event_id, user_id)` row each, the type's read under its row lock and the event's locked, its holds counted while `quantity + n <= max` |
 | A payment as its hold expires | both move the hold with `WHERE status = 'active'`, the hold's row locked first |
 | Duplicate and out-of-order webhooks | the gateway and its event id as primary key, and status-guarded transitions; one that arrives too early is retried |
 | A ticket type changed while servers hold with the one they loaded | the stock update also matches its pool, seats and limits, so a stale copy takes nothing |
@@ -355,7 +355,7 @@ The database is the only thing servers share, so any of them can serve any reque
 
 `ticketing:sweep` runs every minute in the scheduler, so `schedule:run` or `schedule:work` must run, as the install section says. It's safe on every server at once, so it doesn't need `on_one_server`. A server that stops mid-checkout leaves its hold and order in the database: the buyer's retry on another server finds the order and the same Stripe session, and Stripe's webhook names the order even if the session's id was never saved.
 
-`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds, their seats and their events are one statement each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it, and each hold's limits per user are still its own. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
+`TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds, their seats and their events are one statement each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it. The buyers' counts against their limits and admissions are read once a batch and shared out the same way, so each hold is still counted on its own, and one that would pass a limit or its admission is refused without stopping the next. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
@@ -372,7 +372,7 @@ The load test runs three instances in one process on PostgreSQL 16, in CI's `loa
 
 Every run held all 2,000, and none was oversold. Through the waiting room, the buyers joined before the sale at about 8,700 a second, were let in at 10,600 to 10,700 a second with 1,000 every 100 ms set, and read their admissions at about 17,800 a second. Runners vary: the same holds measured about two thirds of these on the runner before.
 
-With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch. A signed-in buyer's hold also counts against their limits, four statements of its own that a batch doesn't share yet, and an admission adds one more. A bundle's hold is a hold of each of its ticket types, so a bundle of two costs about two holds, and reading the bundle's ticket types adds a query per hold.
+With batching, 64 holds cost about six statements and one short wait on the ticket type's row, where each hold alone costs as many, so a rush is written about ten times as fast. Seats add two statements, reading the best seats left and claiming them, per batch. Signed-in buyers' holds count against their limits and admissions in three to eight statements a batch, whatever its size. A bundle's hold is a hold of each of its ticket types, so a bundle of two costs about two holds, and the bundle's ticket types are read once a batch.
 
 ## Authorize who acts
 

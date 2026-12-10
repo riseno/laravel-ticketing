@@ -500,7 +500,7 @@ async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt()
                 .pluck("quantity")
                 .await
                 .unwrap();
-            assert_eq!(counted, [2, 0]);
+            assert_eq!(counted, [2]);
             assert_eq!(outbox("TicketsHeld").await, 1);
         })
         .await;

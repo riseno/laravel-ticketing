@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use laravel::db::{self, AssertSqlSafe, Builder, Driver, col, values};
+use laravel::db::{self, AssertSqlSafe, Builder, col, values};
 
+use crate::database::latest;
 use crate::models::hold::Spec;
 use crate::{Error, SeatStatus, TicketType};
 
@@ -51,15 +52,6 @@ fn places() -> Builder {
             "s.companion",
             "s.label",
         ])
-}
-
-/// The query, reading what's committed: MySQL's plain read would see the transaction's snapshot,
-/// which a transaction that read before it locked the ticket type's row took too early.
-fn latest(query: Builder) -> laravel::Result<Builder> {
-    Ok(match db::default_connection()?.driver() {
-        Driver::MySql | Driver::MariaDb => query.shared_lock(),
-        Driver::Postgres | Driver::Sqlite => query,
-    })
 }
 
 /// The seats a batch of holds of one ticket type takes, shared out first come, first served. It

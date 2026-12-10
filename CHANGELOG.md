@@ -10,6 +10,9 @@
 - Promo code discounts are rounded down, and refund shares split, to amounts Stripe takes in ISK, UGX and its three-decimal currencies.
 - The fake gateway's checkout page sends the buyer back to the checkout's own success and cancel URLs, which orders keep.
 - Two migrations: `ticketing_orders` gains `checkout_expires_at`, `success_url` and `cancel_url`, and `ticketing_webhook_events` is keyed by `(gateway, id)`.
+- With `TICKETING_BATCH_HOLDS`, a batch reads its buyers' counts against their limits per user and their admissions once, shares them out in the order its holds came, and writes them in a statement per table, where each signed-in hold took four or five statements of its own. Every limit still holds for each hold, on every server, with batching on, off or mixed.
+- A batch of holds of a bundle reads the bundle's ticket types once, where each hold read them.
+- A batch of holds of a bundle whose ticket types share a pool gives its seated part seats when the bundle's other ticket type took what the pool had left in the batch: such a part was held without seats.
 
 ## 0.1.0
 

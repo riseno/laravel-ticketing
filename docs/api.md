@@ -166,7 +166,7 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | --- | --- | --- |
 | `TICKETING_HOLD_MINUTES` | `10` | How long a hold lasts |
 | `TICKETING_WAITLIST_HOLD_MINUTES` | `15` | How long a waitlist offer lasts |
-| `TICKETING_BATCH_HOLDS` | `false` | Each server writes its holds of a ticket type in batches of up to 64, one stock update per batch, shared out first come, first served when it runs out |
+| `TICKETING_BATCH_HOLDS` | `false` | Each server writes its holds of a ticket type, or of a bundle, in batches of up to 64: one stock update per batch, and the buyers' counts against their limits and admissions read and written once, each shared out first come, first served when it runs out |
 | `TICKETING_QR_KEY` | `APP_KEY` | The key that QR payloads' and admission tokens' signing key is drawn from, the same on every server |
 | `TICKETING_SUCCESS_URL` | `APP_URL/tickets` | Where Stripe sends a buyer who paid |
 | `TICKETING_CANCEL_URL` | `APP_URL` | Where Stripe sends a buyer who left |

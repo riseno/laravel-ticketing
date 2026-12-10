@@ -143,14 +143,18 @@ async fn retake(parts: &[HoldRecord], ticket_types: &[TicketType]) -> laravel::R
             }
             .into());
         }
+        // The admission before the counts, as every transaction takes them, though a limit the
+        // payment would pass is its refusal first...
+        let admitted = match part.admission_id {
+            Some(admission) => waiting_room::recount(admission, part.quantity).await?,
+            None => Ok(()),
+        };
         if let Some(user) = part.user_id
-            && let Err(over) = stock::count_purchase(ticket_type, user, part.quantity, true).await?
+            && let Err(over) = stock::count_purchase(ticket_type, user, part.quantity).await?
         {
             return Err(hold::over_limit(ticket_type, over).await?.into());
         }
-        if let Some(admission) = part.admission_id {
-            waiting_room::recount(admission, part.quantity).await??;
-        }
+        admitted?;
     }
     Ok(())
 }

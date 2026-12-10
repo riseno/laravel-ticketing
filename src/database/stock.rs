@@ -2,12 +2,16 @@
 //! conditional update, run in the caller's transaction, ticket type first and pool second so two
 //! transactions never wait on each other's rows.
 
-use laravel::db::{self, col, values};
+use std::collections::{BTreeMap, BTreeSet};
+
+use laravel::db::{self, Values, col, values};
 
 use crate::TicketType;
+use crate::database::latest;
 
 pub(crate) const TYPES: &str = "ticketing_ticket_types";
 const POOLS: &str = "ticketing_pools";
+const EVENTS: &str = "ticketing_events";
 const PURCHASES: &str = "ticketing_purchases";
 const EVENT_PURCHASES: &str = "ticketing_event_purchases";
 
@@ -201,61 +205,191 @@ pub(crate) enum OverLimit {
     Event { already: i64 },
 }
 
+/// A batch's counts against its buyers' limits, the ticket types' and their event's, a row each,
+/// unique per user: read once before its holds share out their stock, counted in memory hold by
+/// hold in the order they came, as one by one they would be, and written once, a statement per
+/// table. A ticket type's counts change only under its row lock, which the batch holds; the
+/// event's, which holds of its other ticket types change too, are locked first when its limit
+/// rests on them, after the admissions, as every transaction takes them in that order.
+pub(crate) struct Purchases {
+    event: i64,
+    /// The event's limit per user, as the database had it.
+    event_max: Option<i64>,
+    /// Each user's count of each ticket type, by ticket type and user, and of the event, by user.
+    of_types: BTreeMap<(i64, i64), Count>,
+    of_event: BTreeMap<i64, Count>,
+}
+
+/// A user's count: what they had, read where a limit needs it, and what the batch counts on top.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    had: i64,
+    counted: i64,
+}
+
+impl Count {
+    const fn now(self) -> i64 {
+        self.had + self.counted
+    }
+}
+
+impl Purchases {
+    /// Read what `buyers`, each a ticket type of one event and a user, have counted, where a limit
+    /// needs it, the event's locked first.
+    pub(crate) async fn read(buyers: &[(&TicketType, i64)]) -> laravel::Result<Self> {
+        let mut purchases = Self {
+            event: buyers
+                .first()
+                .map_or(0, |(ticket_type, _)| ticket_type.event_id),
+            event_max: None,
+            of_types: BTreeMap::new(),
+            of_event: BTreeMap::new(),
+        };
+        if buyers.is_empty() {
+            return Ok(purchases);
+        }
+        let event = purchases.event;
+        // The event's limit as the database has it now, so one set after sales began counts too...
+        purchases.event_max = db::table(EVENTS)
+            .filter(col("id").eq(event))
+            .value("max_per_user")
+            .await?;
+        let mut limited: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (ticket_type, user) in buyers {
+            if ticket_type.max_per_user.is_some() {
+                limited.entry(ticket_type.id).or_default().push(*user);
+            }
+        }
+        for (ticket_type, users) in limited {
+            let rows: Vec<(i64, i64)> = latest(
+                db::table(PURCHASES)
+                    .select(["user_id", "quantity"])
+                    .filter(col("ticket_type_id").eq(ticket_type) & col("user_id").is_in(users)),
+            )?
+            .get()
+            .await?;
+            for (user, had) in rows {
+                let count = Count { had, counted: 0 };
+                purchases.of_types.insert((ticket_type, user), count);
+            }
+        }
+        if purchases.event_max.is_some() {
+            let users: BTreeSet<i64> = buyers.iter().map(|(_, user)| *user).collect();
+            // Adding nothing takes each row's lock, in user order, as the write does...
+            add(
+                EVENT_PURCHASES,
+                ("event_id", event),
+                users.iter().map(|user| (*user, 0)),
+            )
+            .await?;
+            let rows: Vec<(i64, i64)> = latest(
+                db::table(EVENT_PURCHASES)
+                    .select(["user_id", "quantity"])
+                    .filter(col("event_id").eq(event) & col("user_id").is_in(users)),
+            )?
+            .get()
+            .await?;
+            for (user, had) in rows {
+                purchases.of_event.insert(user, Count { had, counted: 0 });
+            }
+        }
+        Ok(purchases)
+    }
+
+    /// Count `quantity` more of the ticket type for the user, unless it would pass the ticket
+    /// type's limit or then the event's: that one, with what the user had, which counts nothing.
+    pub(crate) fn count(
+        &mut self,
+        ticket_type: &TicketType,
+        user: i64,
+        quantity: i64,
+    ) -> Result<(), OverLimit> {
+        let key = (ticket_type.id, user);
+        let already = self.of_types.get(&key).copied().unwrap_or_default().now();
+        if (ticket_type.max_per_user).is_some_and(|max| already.saturating_add(quantity) > max) {
+            return Err(OverLimit::TicketType { already });
+        }
+        let already = self.of_event.get(&user).copied().unwrap_or_default().now();
+        if (self.event_max).is_some_and(|max| already.saturating_add(quantity) > max) {
+            return Err(OverLimit::Event { already });
+        }
+        self.add(ticket_type, user, quantity);
+        Ok(())
+    }
+
+    /// Count `quantity` fewer of what [`count`](Self::count) counted, for a hold refused after.
+    pub(crate) fn uncount(&mut self, ticket_type: &TicketType, user: i64, quantity: i64) {
+        self.add(ticket_type, user, -quantity);
+    }
+
+    fn add(&mut self, ticket_type: &TicketType, user: i64, quantity: i64) {
+        let of_type = self.of_types.entry((ticket_type.id, user)).or_default();
+        of_type.counted += quantity;
+        self.of_event.entry(user).or_default().counted += quantity;
+    }
+
+    /// Write what the batch counted: a statement for each ticket type, and one for the event.
+    pub(crate) async fn write(&self) -> laravel::Result<()> {
+        let mut of_types: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+        for (&(ticket_type, user), count) in &self.of_types {
+            if count.counted != 0 {
+                of_types
+                    .entry(ticket_type)
+                    .or_default()
+                    .push((user, count.counted));
+            }
+        }
+        for (ticket_type, counts) in of_types {
+            add(PURCHASES, ("ticket_type_id", ticket_type), counts).await?;
+        }
+        let of_event = self.of_event.iter().filter(|(_, count)| count.counted != 0);
+        add(
+            EVENT_PURCHASES,
+            ("event_id", self.event),
+            of_event.map(|(user, count)| (*user, count.counted)),
+        )
+        .await
+    }
+}
+
+/// Add each `(user, n)` to the user's row of `table` for `(column, id)`, inserting the rows that
+/// aren't there, in one statement, which takes the rows' locks in the order given.
+async fn add(
+    table: &str,
+    (column, id): (&str, i64),
+    counts: impl IntoIterator<Item = (i64, i64)>,
+) -> laravel::Result<()> {
+    let rows: Vec<Values> = counts
+        .into_iter()
+        .map(|(user, n)| {
+            Values::new()
+                .set(column, id)
+                .set("user_id", user)
+                .set("quantity", n)
+        })
+        .collect();
+    db::table(table)
+        .upsert(
+            rows,
+            [column, "user_id"],
+            values! { quantity: col(format!("{table}.quantity")) + db::excluded("quantity") },
+        )
+        .await?;
+    Ok(())
+}
+
 /// Count `quantity` more against a user's limits, the ticket type's and then its event's, unless
-/// `limited` and it would pass one. Each count is a row of its own, unique per user, and one
-/// conditional update. A refusal counts nothing, so a batch can carry on past it.
+/// it would pass one, in the caller's transaction after the ticket type's row changed, as a batch
+/// of one: see [`Purchases`]. A refusal counts nothing.
 pub(crate) async fn count_purchase(
     ticket_type: &TicketType,
     user: i64,
     quantity: i64,
-    limited: bool,
 ) -> laravel::Result<Result<(), OverLimit>> {
-    db::table(PURCHASES)
-        .insert_or_ignore(values! { ticket_type_id: ticket_type.id, user_id: user, quantity: 0 })
-        .await?;
-    let of_type = db::table(PURCHASES)
-        .filter(col("ticket_type_id").eq(ticket_type.id) & col("user_id").eq(user));
-    let within = (ticket_type.max_per_user)
-        .filter(|_| limited)
-        .map(|max| col("quantity").le(max - quantity));
-    if of_type
-        .clone()
-        .filter(within)
-        .increment("quantity", quantity)
-        .await?
-        == 0
-    {
-        let already: Option<i64> = of_type.value("quantity").await?;
-        return Ok(Err(OverLimit::TicketType {
-            already: already.unwrap_or(0),
-        }));
-    }
-    let event = ticket_type.event_id;
-    db::table(EVENT_PURCHASES)
-        .insert_or_ignore(values! { event_id: event, user_id: user, quantity: 0 })
-        .await?;
-    let of_event =
-        db::table(EVENT_PURCHASES).filter(col("event_id").eq(event) & col("user_id").eq(user));
-    // The event's limit as the database has it now, so one set after sales began counts too...
-    let within = limited.then(|| {
-        db::raw!(
-            "quantity + {quantity} <= COALESCE((SELECT max_per_user FROM ticketing_events WHERE id = {event}), quantity + {quantity})"
-        )
-    });
-    if of_event
-        .clone()
-        .filter(within)
-        .increment("quantity", quantity)
-        .await?
-        == 0
-    {
-        let already: Option<i64> = of_event.value("quantity").await?;
-        of_type.decrement("quantity", quantity).await?;
-        return Ok(Err(OverLimit::Event {
-            already: already.unwrap_or(0),
-        }));
-    }
-    Ok(Ok(()))
+    let mut purchases = Purchases::read(&[(ticket_type, user)]).await?;
+    let counted = purchases.count(ticket_type, user, quantity);
+    purchases.write().await?;
+    Ok(counted)
 }
 
 /// Count `quantity` fewer against a user's limits, as a hold ends unpaid or tickets are refunded.

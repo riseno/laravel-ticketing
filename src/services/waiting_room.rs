@@ -1,7 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use laravel::db::{self, col, values};
+use laravel::db::{self, AssertSqlSafe, col, values};
 use laravel::time::{ExactDuration, SignedDuration, Timestamp};
 use serde::Serialize;
 
@@ -439,7 +440,7 @@ fn draw() -> i64 {
 
 /// The admission a hold of the event for `user` counts against, from its token, once its
 /// signature, event and buyer are right. The admission itself is counted in the hold's
-/// transaction, by [`take`].
+/// transaction, by [`Admissions`].
 pub(crate) fn verify(event: i64, user: Option<i64>, token: &str) -> laravel::Result<i64> {
     let invalid = |message: &str| -> laravel::Error {
         Error::InvalidAdmission {
@@ -489,24 +490,100 @@ pub(crate) async fn required(event: i64) -> laravel::Result<Error> {
     })
 }
 
-/// Count `n` tickets against the admission, in the hold's transaction, while it lasts by the
-/// database's clock and its holds stay within its quantity. Says whether it counted them: not
-/// when the event's waiting room has closed, as its sale needs no admission then. A refusal
-/// counts nothing.
-pub(crate) async fn take(entry: i64, n: i64, event: i64) -> laravel::Result<Result<bool, Error>> {
-    let taken = db::table(ENTRIES)
-        .filter(col("id").eq(entry) & col("status").eq(EntryStatus::Admitted))
-        .filter(col("expires_at").gt(clock::now()?))
-        .filter(db::raw!("used + {n} <= quantity"))
-        .increment("used", n)
-        .await?;
-    if taken > 0 {
-        return Ok(Ok(true));
+/// A batch's counts against its holds' admissions: read once, their rows locked, before its
+/// holds share out their stock, counted in memory hold by hold in the order they came, and written
+/// once, in one statement.
+pub(crate) struct Admissions {
+    event: i64,
+    /// Each admission let in that lasts by the database's clock: its quantity, and what its holds
+    /// have.
+    live: BTreeMap<i64, (i64, i64)>,
+    /// What the batch counts, by admission.
+    counted: BTreeMap<i64, i64>,
+}
+
+impl Admissions {
+    /// Read and lock the admissions, of the event's waiting room, that holds of a batch count
+    /// against.
+    pub(crate) async fn read(
+        event: i64,
+        entries: impl IntoIterator<Item = i64>,
+    ) -> laravel::Result<Self> {
+        let ids: BTreeSet<i64> = entries.into_iter().collect();
+        let mut admissions = Self {
+            event,
+            live: BTreeMap::new(),
+            counted: BTreeMap::new(),
+        };
+        if ids.is_empty() {
+            return Ok(admissions);
+        }
+        let rows: Vec<(i64, i64, i64)> = db::table(ENTRIES)
+            .select(["id", "quantity", "used"])
+            .filter(col("id").is_in(ids) & col("status").eq(EntryStatus::Admitted))
+            .filter(col("expires_at").gt(clock::now()?))
+            .order_by("id")
+            .lock_for_update()
+            .get()
+            .await?;
+        let rows = rows.into_iter();
+        admissions.live = rows
+            .map(|(id, quantity, used)| (id, (quantity, used)))
+            .collect();
+        Ok(admissions)
     }
-    if !exists(event).await? {
-        return Ok(Ok(false));
+
+    /// Count `n` tickets against the admission while its holds stay within its quantity. Says
+    /// whether it counted them: not when the event's waiting room has closed, as its sale needs no
+    /// admission then. A refusal counts nothing.
+    pub(crate) async fn take(
+        &mut self,
+        entry: i64,
+        n: i64,
+    ) -> laravel::Result<Result<bool, Error>> {
+        if let Some((quantity, used)) = self.live.get_mut(&entry)
+            && used.saturating_add(n) <= *quantity
+        {
+            *used += n;
+            *self.counted.entry(entry).or_default() += n;
+            return Ok(Ok(true));
+        }
+        if !exists(self.event).await? {
+            return Ok(Ok(false));
+        }
+        Ok(Err(match self.live.get(&entry) {
+            Some(&(quantity, used)) => Error::AdmissionUsedUp { quantity, used },
+            None => refusal(entry).await?,
+        }))
     }
-    Ok(Err(refusal(entry).await?))
+
+    /// Give back `n` tickets that [`take`](Self::take) counted, for a hold refused after.
+    pub(crate) fn give_back(&mut self, entry: i64, n: i64) {
+        if let Some((_, used)) = self.live.get_mut(&entry) {
+            *used -= n;
+        }
+        *self.counted.entry(entry).or_default() -= n;
+    }
+
+    /// Write what the batch counted.
+    pub(crate) async fn write(&self) -> laravel::Result<()> {
+        let counted: Vec<(i64, i64)> = (self.counted.iter())
+            .filter(|(_, n)| **n != 0)
+            .map(|(entry, n)| (*entry, *n))
+            .collect();
+        if counted.is_empty() {
+            return Ok(());
+        }
+        // Ids the database gave and counts of tickets, so the SQL is only numbers...
+        let cases: String = (counted.iter())
+            .map(|(entry, n)| format!(" WHEN {entry} THEN {n}"))
+            .collect();
+        db::table(ENTRIES)
+            .filter(col("id").is_in(counted.iter().map(|(entry, _)| *entry).collect::<Vec<_>>()))
+            .update(values! { used: db::raw!(AssertSqlSafe(format!("used + CASE id{cases} END"))) })
+            .await?;
+        Ok(())
+    }
 }
 
 /// Whether the admission lets its buyer in now, by the database's clock, in the caller's
