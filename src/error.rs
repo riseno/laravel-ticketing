@@ -183,9 +183,10 @@ pub enum Error {
     #[error("{event} has no waiting room; hold its tickets without joining one")]
     #[status(404)]
     NoWaitingRoom { event: String },
-    /// The event sells through a waiting room, and the hold has no admission token.
+    /// The event sells through a waiting room, and the hold, or the waitlist join, has no
+    /// admission token.
     #[error(
-        "{event} sells through a waiting room; join it with `event.waiting_room().join(&user)`, and once they're let in, hold with `.for_user(&user).admission(&token)`"
+        "{event} sells through a waiting room; join it with `event.waiting_room().join(&user)`, and once they're let in, hold or join the waitlist with their `.admission(&token)`"
     )]
     #[status(403)]
     AdmissionRequired { event: String },
@@ -209,6 +210,10 @@ pub enum Error {
     #[error("the waiting room can't be set up like that: {message}")]
     #[status(422)]
     InvalidWaitingRoom { message: String },
+    /// A bundle can't be set up, or held, like that.
+    #[error("{bundle} can't be set up or held like that: {message}")]
+    #[status(422)]
+    InvalidBundle { bundle: String, message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error("the payment gateway failed: {0}; the sweeper retries what it can")]
     #[status(502)]
@@ -314,6 +319,7 @@ checks! {
     is_admission_expired => AdmissionExpired,
     is_admission_used_up => AdmissionUsedUp,
     is_invalid_waiting_room => InvalidWaitingRoom,
+    is_invalid_bundle => InvalidBundle,
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,

@@ -5,7 +5,8 @@
 //! conditional update, [`Hold::checkout`] opens a Stripe Checkout Session, Stripe's signed webhook
 //! settles the [`Order`] and issues [`Ticket`]s with HMAC-signed QR codes, and
 //! [`Tickets::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
-//! [`Seat`]s sell reserved seats, chosen from a [`SeatMap`] or picked best first. [`Refund`]s of
+//! [`Seat`]s sell reserved seats, chosen from a [`SeatMap`] or picked best first, and [`Bundle`]s
+//! sell several ticket types together at a price of their own, held all or none. [`Refund`]s of
 //! whole orders, single tickets or some money, transfers, and a [`Waitlist`] that offers returned
 //! stock to the next in line complete the flow. A [`WaitingRoom`] holds a rush back: a fair place
 //! in line, batches let in at its rate, and signed admission tokens that holds need.
@@ -62,10 +63,10 @@ pub use events::{
 #[cfg(feature = "stripe")]
 pub use http::stripe_webhook;
 pub use models::{
-    AddRow, AddSeats, CheckIn, Event, EventSeat, HasTickets, Hold, HoldRecord, HoldRequest,
-    HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode, Refund, RefundRequest,
-    RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus, TicketType, Unpaid, Venue,
-    WaitlistEntry, WaitlistStatus,
+    AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, HasTickets, Hold,
+    HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode,
+    Refund, RefundRequest, RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus,
+    TicketType, Unpaid, Venue, WaitlistEntry, WaitlistStatus,
 };
 pub use money::Money;
 pub use payments::{
@@ -92,7 +93,7 @@ pub use services::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        Admission, Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier, PromoCode,
-        Refund, Seat, Section, Ticket, TicketType, TicketingError, Tickets, Venue,
+        Admission, Bundle, Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier,
+        PromoCode, Refund, Seat, Section, Ticket, TicketType, TicketingError, Tickets, Venue,
     };
 }

@@ -1,7 +1,7 @@
 use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
 
-use crate::{Pool, PromoCode, TicketType, Venue};
+use crate::{Bundle, Pool, PromoCode, TicketType, Venue};
 
 /// Something people buy tickets to: a concert, a conference, a museum's day. Its ticket types,
 /// pools and promo codes are created through it.
@@ -47,4 +47,7 @@ pub struct Event {
     /// Discounts, each with an optional limit on its uses.
     #[has_many]
     pub promo_codes: HasMany<PromoCode>,
+    /// Ticket types sold together, at a price of their own.
+    #[has_many]
+    pub bundles: HasMany<Bundle>,
 }

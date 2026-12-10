@@ -65,7 +65,8 @@ pub trait HasTickets: Model<Key = i64> {
             .get()
     }
 
-    /// The user's active holds, waitlist offers among them, oldest first.
+    /// The user's active holds, waitlist offers among them, oldest first. A hold of a bundle is
+    /// listed once, by the first of its [`parts`](HoldRecord::parts).
     ///
     /// ```no_run
     /// # async fn example(user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
@@ -79,6 +80,7 @@ pub trait HasTickets: Model<Key = i64> {
         async move {
             Ok(HoldRecord::query()
                 .filter(HoldRecord::user_id.eq(user) & HoldRecord::status.eq(HoldStatus::Active))
+                .filter(crate::models::hold::firsts())
                 .order_by(HoldRecord::id)
                 .get()
                 .await?

@@ -383,3 +383,79 @@ concert.waiting_room().close().await?;      // the rush is over: holds need no t
 | A server killed mid-batch, or added | the batch rolls back with its turn; every server's tick is the same conditional update |
 | One token on several servers | `used + n <= quantity` in one conditional update, in each hold's transaction |
 | Expiry, whatever the servers' clocks say | `expires_at` written and compared with the database's clock |
+
+## Pass 2, step 5: bundles
+
+Drafted before the code.
+
+```rust
+// A bundle sells several ticket types together, at one price: both days of a festival, a ticket
+// and a parking pass, dinner and a seat at the show. An add-on, such as parking or a T-shirt, is
+// a ticket type too, with its own capacity, so the business still defines what's sold.
+let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?;
+weekend.add(&saturday).await?;
+weekend.add(&sunday).await?;
+weekend.add(&parking).quantity(1).await?;  // one of each unless it says
+
+// A hold of a bundle holds every ticket type in it, or none.
+let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // or Err(SoldOut) naming what ran out
+for part in hold.parts().await? {
+    println!("{} of ticket type {}", part.quantity, part.ticket_type_id);
+}
+let checkout = hold.checkout().await?;     // 2 × $129, whatever the days and parking cost alone
+
+// Each ticket's price is its share of the bundle's price, and a ticket of a bundle is refunded
+// with the rest of its bundle, at their share.
+let refund = tickets[0].refund().await?;   // the weekend's three tickets of the first bundle
+
+// While an event's waiting room is open, joining its waitlist needs the buyer's admission too.
+ga.waitlist().join(&user).admission(&token).await?; // or Err(AdmissionRequired)
+```
+
+| Concept | Type | Table |
+| --- | --- | --- |
+| Ticket types sold together | `Bundle` (model): `name`, `price`, `add(&ticket_type)` | `ticketing_bundles` |
+| What's in it | `bundle.ticket_types()`, a `#[belongs_to_many]` whose join row, `BundleItem`, has the `quantity` in each bundle | `ticketing_bundle_items` |
+| A hold of a bundle | a `Hold` per ticket type, made together: the first is the one returned, `parts()` lists them all, each with `bundle_id`, `bundle_quantity` and `bundle_hold_id`, the first's id | `ticketing_holds` |
+| A ticket sold in one | `Ticket.bundle_number`: which of its order's bundles it's in | `ticketing_tickets` |
+
+- **A hold of a bundle is a hold per ticket type**, each a normal hold of `bundle_quantity ×` the
+  item's quantity, so every rule a hold keeps it keeps: stock and pools, `max_per_order`, limits
+  per user and per event, price tiers, seats picked best first side by side (with
+  `.accessible()`), and a sale behind a waiting room needs the buyer's admission, which counts
+  every ticket of the bundle. They're made in one transaction through `hold::reserve_all`, which
+  now takes holds of several ticket types: a ticket type's stock update for all the bundle holds
+  of a batch, then each bundle hold, in the order they came, gets every part or gives back the
+  parts it got and is refused with the first part's refusal, as if made one by one. A server
+  batching holds batches a bundle's holds together, one stock update per ticket type per batch.
+- **Lock order**: a transaction that changes several ticket types locks them first, ticket
+  types in id order, then their pools in id order. Every other transaction changes one ticket
+  type before its pool, so none waits for another in a circle. The same goes for a bundle hold's
+  end, payment and refund.
+- **The parts end together**: the first hold's row is locked first, as for any hold, and the
+  parts are moved with `WHERE status = 'active'`; the sweeper finding a part ends them all, once.
+  Checkout, payment and release go through the first hold, and `user.holds()` lists only it.
+  A payment after the parts ran out takes every part's stock again, or none and is refunded.
+- **Bundle pricing**: the bundle's price is split across its ticket types by what they'd cost
+  alone (the price now, a tier's), with no cent lost, and each part's `subtotal` is its share.
+  Checkout charges the sum, with promo codes as for any hold; seats of a bundle cost its price,
+  whatever their own. Each ticket's `price` is its share too, so refunds follow the bundle's
+  price.
+- **Refunds respect the bundle**: a ticket of a bundle is refunded with the other tickets of its
+  bundle (`bundle_number`), so `ticket.refund()` on one ticket of a weekend refunds the weekend,
+  at the shares of what it cost, and its stock comes back to every ticket type. A bundle with a
+  ticket checked in isn't refunded by tickets (`Error::TicketsUsed`); `.amount(..)` refunds money.
+- **Waitlist joins**: `JoinWaitlist::admission(token)`. While the event has a waiting room, a
+  join without a live admission of the buyer's is refused, as a hold would be, so nobody skips
+  the line through the waitlist; joining doesn't count against the admission. Offers stay
+  ungated: they're for those in the waitlist's line.
+- **Errors**: `InvalidBundle { message }`: a bundle with no ticket types, a ticket type of another
+  event or priced in another currency, a quantity under one.
+
+| Race | Guard |
+| --- | --- |
+| Bundle holds on several servers for the last of one of their ticket types | each ticket type's conditional stock update; a bundle hold that misses a part gives back the others in its transaction |
+| Bundle holds, and holds of their ticket types, sharing a pool | ticket types locked in id order, then pools, before any is changed |
+| A bundle hold's parts ending on every server's sweeper | its first hold's row locked (skip-locked), and every part moved `WHERE status = 'active'` |
+| A bundle hold's payment after it ran out, and new buyers | every part's stock taken again in one transaction, or none |
+| Refunds of one bundle on several servers | the order's row locked first, the bundle's tickets voided `WHERE status = 'valid'` |

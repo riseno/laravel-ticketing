@@ -79,7 +79,7 @@ pub(crate) struct Seating {
 
 impl Seating {
     /// Read what `specs`, holds of one seated ticket type, need.
-    pub(crate) async fn read(ticket_type: &TicketType, specs: &[Spec]) -> laravel::Result<Self> {
+    pub(crate) async fn read(ticket_type: &TicketType, specs: &[&Spec]) -> laravel::Result<Self> {
         let chosen: Vec<i64> = specs
             .iter()
             .filter_map(|spec| spec.seats.clone())
@@ -337,8 +337,15 @@ pub(crate) async fn resell(hold: i64, quantity: i64) -> laravel::Result<bool> {
     if i64::try_from(sold).is_ok_and(|sold| sold == quantity) {
         return Ok(true);
     }
-    mark(hold, SeatStatus::Sold, SeatStatus::Available).await?;
+    unsell(hold).await?;
     Ok(false)
+}
+
+/// Put back on sale the seats [`resell`] sold, as another part of the hold couldn't be.
+pub(crate) async fn unsell(hold: i64) -> laravel::Result<()> {
+    mark(hold, SeatStatus::Sold, SeatStatus::Available)
+        .await
+        .map(drop)
 }
 
 /// Put an order's sold seats back on sale: those of `seats`, and with `unissued`, the order, those

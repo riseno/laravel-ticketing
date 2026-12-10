@@ -9,7 +9,7 @@ use crate::database::clock;
 use crate::events::{WaitingRoomAdmitted, outbox};
 use crate::models::ticket::{sign, signed};
 use crate::models::waiting_room::{ENTRIES, Entry, EntryStatus, LATE, ROOMS, Room};
-use crate::{Error, Event, HasTickets, TicketType};
+use crate::{Error, Event, HasTickets};
 
 /// The version prefix of an admission token: `A1.{entry}.{user}.{event}.{signature}`.
 const PREFIX: &str = "A1";
@@ -429,14 +429,10 @@ fn draw() -> i64 {
     i64::try_from((high ^ low) >> 1).map_or(0, |draw| draw.min(LATE - 1))
 }
 
-/// The admission a hold of the ticket type for `user` counts against, from its token, once its
+/// The admission a hold of the event for `user` counts against, from its token, once its
 /// signature, event and buyer are right. The admission itself is counted in the hold's
 /// transaction, by [`take`].
-pub(crate) fn verify(
-    ticket_type: &TicketType,
-    user: Option<i64>,
-    token: &str,
-) -> laravel::Result<i64> {
+pub(crate) fn verify(event: i64, user: Option<i64>, token: &str) -> laravel::Result<i64> {
     let invalid = |message: &str| -> laravel::Error {
         Error::InvalidAdmission {
             message: message.to_owned(),
@@ -444,7 +440,7 @@ pub(crate) fn verify(
         .into()
     };
     let mut parts = signed(token)?.unwrap_or_default().split('.');
-    let (Some(PREFIX), Some(entry), Some(holder), Some(event), None) = (
+    let (Some(PREFIX), Some(entry), Some(holder), Some(signed_event), None) = (
         parts.next(),
         parts.next(),
         parts.next(),
@@ -455,7 +451,7 @@ pub(crate) fn verify(
             "it isn't one this application signed; send the buyer's token as it was given",
         ));
     };
-    if event.parse() != Ok(ticket_type.event_id) {
+    if signed_event.parse() != Ok(event) {
         return Err(invalid(
             "it's for another event; join this event's waiting room",
         ));
@@ -502,24 +498,43 @@ pub(crate) async fn take(entry: i64, n: i64, event: i64) -> laravel::Result<Resu
     if !exists(event).await? {
         return Ok(Ok(false));
     }
+    Ok(Err(refusal(entry).await?))
+}
+
+/// Whether the admission lets its buyer in now, by the database's clock, in the caller's
+/// transaction: a waitlist join of a sale behind a waiting room needs one, and counts nothing.
+pub(crate) async fn check(entry: i64) -> laravel::Result<Result<(), Error>> {
+    let live = db::table(ENTRIES)
+        .filter(col("id").eq(entry) & col("status").eq(EntryStatus::Admitted))
+        .filter(col("expires_at").gt(clock::now()?))
+        .exists()
+        .await?;
+    Ok(if live {
+        Ok(())
+    } else {
+        Err(refusal(entry).await?)
+    })
+}
+
+/// Why an admission didn't count: it was given up, it ran out, or its holds have all it allows.
+async fn refusal(entry: i64) -> laravel::Result<Error> {
     let Some(admission) = Entry::find(entry).await? else {
-        return Ok(Err(Error::InvalidAdmission {
-            message:
-                "the buyer left the waiting room, or joined it again; hold with their new token"
-                    .to_owned(),
-        }));
+        return Ok(Error::InvalidAdmission {
+            message: "the buyer left the waiting room, or joined it again; use their new token"
+                .to_owned(),
+        });
     };
     let lasts = db::table(ENTRIES)
         .filter(col("id").eq(entry) & col("expires_at").gt(clock::now()?))
         .exists()
         .await?;
-    Ok(Err(match admission.expires_at {
+    Ok(match admission.expires_at {
         Some(expired_at) if !lasts => Error::AdmissionExpired { expired_at },
         _ => Error::AdmissionUsedUp {
             quantity: admission.quantity,
             used: admission.used,
         },
-    }))
+    })
 }
 
 /// Give `n` tickets back to the admission, as a hold of it ends unpaid.

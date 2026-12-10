@@ -357,3 +357,36 @@ pub async fn position(event: &Event, user: &User) -> u64 {
         other => panic!("{} isn't waiting: {other:?}", user.name),
     }
 }
+
+/// An event with Saturday and Sunday tickets at $79, `days` of each, parking at $20 for
+/// `parking` cars, and a weekend bundle of one of each at $129.
+pub async fn weekend(days: i64, parking: i64) -> (Event, Bundle, [TicketType; 3]) {
+    let concert = Event::create().name("Rust Fest").await.unwrap();
+    let mut ticket_types = Vec::new();
+    for (name, capacity, price) in [
+        ("Saturday", days, 7900),
+        ("Sunday", days, 7900),
+        ("Parking", parking, 2000),
+    ] {
+        let ticket_type = concert
+            .ticket_types()
+            .create()
+            .name(name)
+            .capacity(capacity)
+            .price(Money::usd(price))
+            .await
+            .unwrap();
+        ticket_types.push(ticket_type);
+    }
+    let weekend = concert
+        .bundles()
+        .create()
+        .name("Weekend")
+        .price(Money::usd(12900))
+        .await
+        .unwrap();
+    for ticket_type in &ticket_types {
+        weekend.add(ticket_type).await.unwrap();
+    }
+    (concert, weekend, ticket_types.try_into().unwrap())
+}

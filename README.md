@@ -8,6 +8,7 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 - [At a glance](#at-a-glance)
 - [Define what's for sale](#define-whats-for-sale)
 - [Sell reserved seats](#sell-reserved-seats)
+- [Sell bundles](#sell-bundles)
 - [Hold tickets](#hold-tickets)
 - [Queue a rush](#queue-a-rush)
 - [Take payment](#take-payment)
@@ -60,6 +61,8 @@ concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await
 let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
 let hold = Tickets::hold_seats(&reserved, seat_ids).for_user(&user).await?;       // or Err(SeatTaken)
 let map = concert.seat_map().await?;                           // JSON for a seat picker
+let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?; // then weekend.add(&ga)
+let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // every ticket type in it, or none
 let admission = concert.waiting_room().join(&user).await?;     // a fair place in line, then a token
 let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
 let checkout = hold.checkout().with_promo("EARLY").await?;    // a Stripe Checkout Session
@@ -133,6 +136,27 @@ println!("{}", hold.seats().await?[0].label);                                 //
 - **Tickets carry their seat**: `ticket.seat_label` is what the gate shows after `Tickets::check_in(..)`, and a ticket's refund is its own seat's share of what was paid. A refund, a cancellation or a hold that ends puts its seats back on sale, and a payment after its hold ran out takes its seats back unless someone else has them.
 - **Adding seats** again adds those not on sale yet, sets the ticket type's `capacity` to its number of seats, and refuses a ticket type that sold or held tickets without seats (`Error::InvalidSeats`).
 
+## Sell bundles
+
+A bundle sells several ticket types together, at a price of its own: both days of a festival, a ticket and parking, dinner and a seat at the show. An add-on, such as parking or a T-shirt, is a ticket type with a capacity of its own, sold in bundles, alone, or both.
+
+```rust
+let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?;
+weekend.add(&saturday).await?;
+weekend.add(&sunday).await?;
+weekend.add(&parking).await?;                                         // one of each, unless .quantity(n)
+
+let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // all of it, or Err(SoldOut) naming what ran out
+let checkout = hold.checkout().with_promo("EARLY").await?;           // 2 × $129, less the code
+let refund = tickets[0].refund().await?;                             // the first weekend's three tickets
+```
+
+- **All or none**: a hold of a bundle is a hold of each ticket type in it, made in one transaction like any hold, so each keeps its stock and pool, `max_per_order`, the limits per user and per event, and, behind a waiting room, the buyer's admission, which counts every ticket of it. If one can't be held, none is, and the refusal is that one's. `hold.parts()` lists them, and checkout, payment, release and expiry take them all.
+- **Seats**: a ticket type with seats gets the best seats side by side for the whole hold, with `.accessible()` as for any hold.
+- **Bundle pricing**: the bundle's price is split across its ticket types by what they'd cost alone, so each part's `subtotal` and each ticket's `price` is its share, with no cent lost, and a seat costs the bundle's price whatever its own. A promo code takes off the total, as for any hold.
+- **Refunds respect the bundle**: a ticket of a bundle is refunded with the other tickets of that bundle (`ticket.bundle_number`), at what they cost, and their stock comes back to each ticket type and its waitlist. A bundle with a ticket used at the door is refunded only as money, with `.amount(..)`.
+- **On many servers**: a transaction that changes several ticket types sharing a pool locks the ticket types in id order, then the pools, so bundles and holds of their ticket types never wait on each other in a circle. With `TICKETING_BATCH_HOLDS`, a server batches a bundle's holds like any others: one stock update per ticket type per batch, and each bundle hold gets every part or none, in the order they came.
+
 ## Hold tickets
 
 A hold sets stock aside for one buyer until it's paid for, released, or runs out.
@@ -169,7 +193,8 @@ concert.waiting_room().close().await?;                          // the rush is o
 - **A fair place**: everyone who joins before `opens_at` gets a place drawn at random, so arriving first, or by a script, gains nothing, and the place shows once the sale opens; who joins later goes to the back. A buyer has one place, however many servers or tabs they join from.
 - **Batches at a rate**: from `opens_at`, `admit` buyers are let in every `every`, in line order: 100 every 10 seconds unless it says. A tick lets them in on every server, and one conditional update on the room's row takes each turn, so each batch is let in once, a server killed mid-batch leaves its turn to the others, and servers can be added at any time. `WaitingRoomAdmitted` tells a listener who's in.
 - **Admission tokens** are signed like QR codes. A hold of a sale with a waiting room needs one, standing or seated (`Error::AdmissionRequired`), for the buyer it was given to (`Error::InvalidAdmission`), until it runs out by the database's clock (`.admission_lasts(..)`, 10 minutes; `Error::AdmissionExpired`). Its holds have at most `max_per_admission` tickets at once, held or bought, of any of the event's ticket types: the event's `max_per_user`, or 4 (`Error::AdmissionUsedUp`). A hold that ends unpaid gives its tickets back.
-- **What it doesn't gate**: the waitlist's offers, holds the package makes for those in that line, and a sale without a waiting room, which sells as before. Once a room closes, its tokens are ignored; a forged one is always refused.
+- **The waitlist**: joining it needs the admission too, `ga.waitlist().join(&user).admission(&token)`, so nobody skips the line through it; joining counts nothing against it. Its offers need none: they're holds the package makes for those in that line.
+- **What it doesn't gate**: a sale without a waiting room, which sells as before. Once a room closes, its tokens are ignored; a forged one is always refused.
 - **Changing it**: `create()` again changes only what it names, such as `.admit(1000)` mid-rush, and `close()` ends it, after which holds need no token.
 
 ## Take payment
@@ -274,6 +299,8 @@ The database is the only thing servers share, so any of them can serve any reque
 | Race | What decides it |
 | --- | --- |
 | Buyers for the last tickets | `UPDATE ... WHERE capacity - sold - held >= n`, on the type and its pool, backed by `CHECK (sold + held <= capacity)` |
+| Bundles, and holds of their ticket types, for the last tickets | each ticket type's conditional update, in one transaction, and a bundle hold that misses one gives back the others; ticket types locked in id order, then their pools |
+| A bundle hold ending on every server | its first part's row locked, and every part moved `WHERE status = 'active'` |
 | Buyers for the same seats | one row per event and seat; the seats read under the ticket type's row lock, which every change to its seats takes first, and claimed by `UPDATE ... WHERE id IN (..) AND status = 'available'`, every row or the transaction rolls back |
 | Stock running out in a batch of holds | what's left read under the type's and pool's row locks, and shared out in the order the holds came |
 | A promo code's last use | `UPDATE ... SET uses = uses + 1 WHERE uses < max_uses` |
@@ -344,7 +371,7 @@ Open `http://localhost:8000`, sign in with a name, hold tickets, pay with the co
 
 ## What isn't supported yet
 
-Bundles, and several prices for one seat, such as an adult's and a child's.
+Several prices for one seat, such as an adult's and a child's; choosing the seats of a bundle, whose holds take the best side by side; and refunding part of a bundle.
 
 ## License
 

@@ -4,6 +4,8 @@
 //! the whole batch, the holds and their events are one insert each, and when the stock runs out
 //! in the batch, what's left goes to its holds first come, first served. The ticket type's row is
 //! locked for one short transaction per batch instead of one per hold, so a rush waits less on it.
+//! Holds of a bundle have a writer per bundle's ticket types, with one stock update per ticket
+//! type per batch.
 //!
 //! It's a speed-up only: a hold made without it is a batch of one, through the same function, so
 //! the database enforces every limit, across servers, whether it's on or off.
@@ -20,24 +22,32 @@ use crate::models::hold::{self, HoldRecord, Spec};
 /// The most holds one transaction writes.
 const BATCH: usize = 64;
 
-type Reply = oneshot::Sender<laravel::Result<HoldRecord>>;
+type Reply = oneshot::Sender<laravel::Result<Vec<HoldRecord>>>;
 
-/// The server's writers, one per ticket type and pool, each started on the first hold of its
-/// stock.
+/// A hold's parts, one per ticket type, and where its answer goes.
+type Request = (Vec<Spec>, Reply);
+
+/// The server's writers, one per stock a hold takes, its ticket types' and pools', each started
+/// on the first hold of it.
 #[derive(Default)]
 pub(crate) struct Batcher {
-    lanes: Mutex<HashMap<Stock, mpsc::UnboundedSender<(Spec, Reply)>>>,
+    lanes: Mutex<HashMap<Vec<Stock>, mpsc::UnboundedSender<Request>>>,
 }
 
-/// Make the hold through this server's writer for its ticket type.
-pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
+/// Make the hold, of one ticket type or a bundle's, through this server's writer for its stock,
+/// and return its parts.
+pub(crate) async fn hold(unit: Vec<Spec>) -> laravel::Result<Vec<HoldRecord>> {
     let batcher = laravel::resolve::<Batcher>().await?;
     let (reply, answer) = oneshot::channel();
-    let mut request = (spec, reply);
+    let mut request = (unit, reply);
     // A writer whose runtime ended is replaced...
     for _ in 0..2 {
-        let stock = Stock::of(&request.0.ticket_type);
-        match batcher.lane(stock).send(request) {
+        let stock: Vec<Stock> = request
+            .0
+            .iter()
+            .map(|spec| Stock::of(&spec.ticket_type))
+            .collect();
+        match batcher.lane(stock.clone()).send(request) {
             Ok(()) => {
                 return answer.await.unwrap_or_else(|_| {
                     Err(laravel::Error::msg(
@@ -46,7 +56,7 @@ pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
                 });
             }
             Err(mpsc::error::SendError(returned)) => {
-                batcher.forget(stock);
+                batcher.forget(&stock);
                 request = returned;
             }
         }
@@ -57,7 +67,7 @@ pub(crate) async fn hold(spec: Spec) -> laravel::Result<HoldRecord> {
 }
 
 impl Batcher {
-    fn lane(&self, stock: Stock) -> mpsc::UnboundedSender<(Spec, Reply)> {
+    fn lane(&self, stock: Vec<Stock>) -> mpsc::UnboundedSender<Request> {
         let mut lanes = self
             .lanes
             .lock()
@@ -72,20 +82,21 @@ impl Batcher {
             .clone()
     }
 
-    fn forget(&self, stock: Stock) {
+    fn forget(&self, stock: &[Stock]) {
         self.lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&stock);
+            .remove(stock);
     }
 }
 
 /// The writer: take whatever holds are waiting, up to a batch, and write them together.
-async fn write(mut receiver: mpsc::UnboundedReceiver<(Spec, Reply)>) {
+async fn write(mut receiver: mpsc::UnboundedReceiver<Request>) {
     let mut batch = Vec::with_capacity(BATCH);
     while receiver.recv_many(&mut batch, BATCH).await > 0 {
-        let (specs, replies): (Vec<Spec>, Vec<Reply>) = batch.drain(..).unzip();
-        match db::transaction_with_attempts(5, async |_| hold::reserve_all(&specs).await).await {
+        let (units, replies): (Vec<Vec<Spec>>, Vec<Reply>) = batch.drain(..).unzip();
+        let units: Vec<&[Spec]> = units.iter().map(Vec::as_slice).collect();
+        match db::transaction_with_attempts(5, async |_| hold::reserve_all(&units).await).await {
             Ok(results) => {
                 for (reply, result) in replies.into_iter().zip(results) {
                     let _ = reply.send(result);

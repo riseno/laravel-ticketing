@@ -9,6 +9,7 @@ use crate::events::{WaitlistOffered, outbox};
 use crate::models::hold::{self, Spec};
 use crate::models::waitlist_entry::ENTRIES;
 use crate::models::{HasTickets, TicketType, WaitlistEntry, WaitlistStatus};
+use crate::services::waiting_room;
 use crate::{Error, TicketingConfig};
 
 /// A ticket type's waitlist: [`TicketType::waitlist`] returns it.
@@ -37,7 +38,9 @@ impl<'a> Waitlist<'a> {
     }
 
     /// Put the user in line, at the back. Joining again while in line, or while holding an
-    /// offer, returns their entry; joining after an offer ended goes to the back again.
+    /// offer, returns their entry; joining after an offer ended goes to the back again. While
+    /// the sale has a waiting room, joining needs the buyer's admission:
+    /// [`admission`](JoinWaitlist::admission).
     ///
     /// ```no_run
     /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
@@ -49,6 +52,7 @@ impl<'a> Waitlist<'a> {
             ticket_type: self.ticket_type,
             user: user.ticketing_id(),
             quantity: 1,
+            admission: None,
         }
     }
 
@@ -172,8 +176,10 @@ impl<'a> Waitlist<'a> {
                 seconds: i64::try_from(lasts.as_secs()).unwrap_or(i64::MAX),
                 waitlist_entry: Some(entry.id),
                 admission: None,
+                bundle: None,
             };
-            match db::transaction(async |_| hold::reserve(&spec).await).await {
+            let hold = db::transaction(async |_| hold::reserve(std::slice::from_ref(&spec)).await);
+            match hold.await.map(|mut parts| parts.swap_remove(0)) {
                 Ok(hold) => {
                     db::table(ENTRIES)
                         .filter(col("id").eq(entry.id))
@@ -233,6 +239,7 @@ pub struct JoinWaitlist<'a> {
     ticket_type: &'a TicketType,
     user: i64,
     quantity: i64,
+    admission: Option<String>,
 }
 
 impl JoinWaitlist<'_> {
@@ -248,12 +255,36 @@ impl JoinWaitlist<'_> {
         self
     }
 
+    /// Join with the buyer's admission from the event's waiting room, which joining needs while
+    /// the sale has one, so nobody skips its line through the waitlist: the token
+    /// [`Admission::Admitted`](crate::Admission::Admitted) gave them, while it lasts. Joining
+    /// counts nothing against it.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets, token: String) -> laravel::Result<()> {
+    /// let entry = ga.waitlist().join(&user).admission(&token).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn admission(mut self, token: impl Into<String>) -> Self {
+        self.admission = Some(token.into());
+        self
+    }
+
     async fn run(self) -> laravel::Result<WaitlistEntry> {
         let ticket_type = self.ticket_type;
         hold::check_quantity(ticket_type, self.quantity)?;
-        let (user, quantity) = (self.user, self.quantity);
+        let (user, quantity, event) = (self.user, self.quantity, ticket_type.event_id);
+        let admission = (self.admission.as_deref())
+            .map(|token| waiting_room::verify(event, Some(user), token))
+            .transpose()?;
         db::transaction_with_attempts(5, async |_| {
             Stock::of(ticket_type).lock().await?;
+            if waiting_room::exists(event).await? {
+                match admission {
+                    Some(entry) => waiting_room::check(entry).await??,
+                    None => return Err(waiting_room::required(event).await?.into()),
+                }
+            }
             let mine = WaitlistEntry::query().filter(
                 WaitlistEntry::ticket_type_id.eq(ticket_type.id) & WaitlistEntry::user_id.eq(user),
             );

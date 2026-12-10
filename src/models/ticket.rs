@@ -11,7 +11,8 @@ use sha2::Sha256;
 
 use crate::database::{clock, seats};
 use crate::events::{TicketCheckedIn, TicketIssued, TicketTransferred, outbox};
-use crate::{Error, Event, HasTickets, Money, Order, TicketType, TicketingConfig};
+use crate::models::refund;
+use crate::{Error, Event, HasTickets, HoldRecord, Money, Order, TicketType, TicketingConfig};
 
 pub(crate) const TICKETS: &str = "ticketing_tickets";
 
@@ -56,9 +57,13 @@ pub struct Ticket {
     pub seat_id: Option<i64>,
     /// Its seat as the ticket prints it, which a check-in shows: `Stalls, row A, seat 12`.
     pub seat_label: Option<String>,
-    /// What it cost before the order's discount, which weighs its share of the order in a refund.
+    /// What it cost before the order's discount, which weighs its share of the order in a refund:
+    /// for a ticket of a bundle, its share of the bundle's price.
     #[embed]
     pub price: Money,
+    /// Which of its order's bundles it's in, from 1, for a ticket of a bundle: it's refunded with
+    /// the others of that bundle.
+    pub bundle_number: Option<i64>,
     /// The secret the QR payload carries. A transfer replaces it.
     #[serde(skip)]
     pub code: String,
@@ -317,36 +322,52 @@ impl<'a> IntoFuture for CheckIn<'a> {
 }
 
 /// Issue `order`'s tickets in the caller's transaction, once: each has its place in the order,
-/// which is unique, so issuing again adds none, and its seat, in seat order. Records
-/// [`TicketIssued`] for each new one.
+/// which is unique, so issuing again adds none, and its seat, in seat order, those of each part
+/// of a bundle's hold in turn. Records [`TicketIssued`] for each new one.
 pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
-    let seats = seats::sold(order.hold_id).await?;
-    let each = order.subtotal.amount / order.quantity.max(1);
+    let parts = HoldRecord::find_or_fail(order.hold_id)
+        .await?
+        .parts()
+        .await?;
     let mut issued = Vec::new();
-    for number in 1..=order.quantity {
-        let seat = usize::try_from(number - 1)
-            .ok()
-            .and_then(|index| seats.get(index));
-        let now = clock::now()?;
-        let added = db::table(TICKETS)
-            .insert_or_ignore(values! {
-                order_id: order.id,
-                event_id: order.event_id,
-                ticket_type_id: order.ticket_type_id,
-                user_id: order.user_id,
-                number: number,
-                seat_id: seat.map(|seat| seat.seat_id),
-                seat_label: seat.map(|seat| seat.label.as_str()),
-                price_amount: seat.and_then(|seat| seat.held_price).unwrap_or(each),
-                price_currency: &order.subtotal.currency,
-                code: laravel::str::random(32),
-                status: TicketStatus::Valid,
-                created_at: now.clone(),
-                updated_at: now,
-            })
-            .await?;
-        if added > 0 {
-            issued.push(number);
+    let mut number = 0;
+    for part in &parts {
+        let seats = seats::sold(part.id).await?;
+        let evenly = vec![1; usize::try_from(part.quantity).unwrap_or(0)];
+        // A bundle's tickets are numbered by bundle, as many of the part's in each as it has...
+        let each = part
+            .bundle_quantity
+            .map(|bundles| (part.quantity / bundles.max(1)).max(1));
+        for nth in 0..part.quantity {
+            number += 1;
+            let seat = usize::try_from(nth).ok().and_then(|index| seats.get(index));
+            // A seat's own price, but in a bundle, each its share of what the part cost...
+            let price = seat
+                .filter(|_| part.bundle_id.is_none())
+                .and_then(|seat| seat.held_price)
+                .unwrap_or_else(|| refund::share(part.subtotal.amount, &evenly, nth + 1));
+            let now = clock::now()?;
+            let added = db::table(TICKETS)
+                .insert_or_ignore(values! {
+                    order_id: order.id,
+                    event_id: order.event_id,
+                    ticket_type_id: part.ticket_type_id,
+                    user_id: order.user_id,
+                    number: number,
+                    seat_id: seat.map(|seat| seat.seat_id),
+                    seat_label: seat.map(|seat| seat.label.as_str()),
+                    price_amount: price,
+                    price_currency: &order.subtotal.currency,
+                    bundle_number: each.map(|each| nth / each + 1),
+                    code: laravel::str::random(32),
+                    status: TicketStatus::Valid,
+                    created_at: now.clone(),
+                    updated_at: now,
+                })
+                .await?;
+            if added > 0 {
+                issued.push(number);
+            }
         }
     }
     let tickets = order.tickets().order_by(Ticket::number).get().await?;

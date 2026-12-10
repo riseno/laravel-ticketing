@@ -4,7 +4,7 @@ use serde::Serialize;
 use crate::models::hold::{self, HoldRecord, HoldRequest, HoldStatus};
 use crate::models::ticket;
 use crate::{
-    CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, WaitlistEntry,
+    Bundle, CheckIn, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, WaitlistEntry,
     WaitlistStatus, payments,
 };
 
@@ -50,6 +50,23 @@ impl Tickets {
         seats: impl IntoIterator<Item = i64>,
     ) -> HoldRequest<'_> {
         HoldRequest::of_seats(ticket_type, seats)
+    }
+
+    /// Start holding `quantity` of a bundle: every ticket type in it, as many of each as the
+    /// bundle has, times `quantity`. Awaiting it holds all of them or none, each as a hold of its
+    /// ticket type would, with its limits, seats picked best first and the buyer's admission, and
+    /// fails with the refusal of the first that can't be held, such as
+    /// [`Error::SoldOut`](crate::Error::SoldOut) naming the ticket type that ran out. Checkout
+    /// charges the bundle's price.
+    ///
+    /// ```no_run
+    /// # async fn example(weekend: laravel_ticketing::Bundle, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = laravel_ticketing::Tickets::hold_bundle(&weekend, 2).for_user(&user).await?;
+    /// let checkout = hold.checkout().await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn hold_bundle(bundle: &Bundle, quantity: i64) -> HoldRequest<'_> {
+        HoldRequest::of_bundle(bundle, quantity)
     }
 
     /// Start checking in the ticket in a scanned QR payload. Awaiting it admits the ticket once:

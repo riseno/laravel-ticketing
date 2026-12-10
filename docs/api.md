@@ -1,6 +1,6 @@
 # API reference
 
-Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Admission`, `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Seat`, `Section`, `Ticket`, `TicketType`, `TicketingError`, `Tickets` and `Venue`. Each item's doc comment has an example.
+Every public item of `laravel-ticketing`, by what it's for. `use laravel_ticketing::prelude::*;` brings in `Admission`, `Bundle`, `Error`, `Event`, `HasTickets`, `Hold`, `Money`, `Order`, `Pool`, `PriceTier`, `PromoCode`, `Refund`, `Seat`, `Section`, `Ticket`, `TicketType`, `TicketingError`, `Tickets` and `Venue`. Each item's doc comment has an example.
 
 ## Setup
 
@@ -17,14 +17,15 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `venue()`, `seat_map()`, `waiting_room()`; `max_per_user` caps a user across its types |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `bundles()`, `venue()`, `seat_map()`, `waiting_room()`; `max_per_user` caps a user across its types |
 | `TicketType` | `ticketing_ticket_types` | `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`; codes are stored in capitals |
-| `HoldRecord` | `ticketing_holds` | `seats()`; `subtotal`, what checkout charges, each seat at its own price; `admission_id`, the waiting room admission it counts against; `Hold` wraps it |
-| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back |
-| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()`; `seat_id` and `seat_label` for a seat, `price`, which weighs its refund share |
+| `HoldRecord` | `ticketing_holds` | `seats()`, `parts()`; `subtotal`, what checkout charges, each seat at its own price, or for a part of a bundle's hold its share of the bundle's price; `admission_id`, the waiting room admission it counts against; `bundle_id`, `bundle_quantity` and `bundle_hold_id`, the first part's id, for a hold of a bundle; `Hold` wraps it |
+| `Bundle` | `ticketing_bundles` | `ticket_types()`, whose `joined()` reads each with its `BundleItem`, the join row, with its `quantity` in one bundle; `add(&ticket_type)`, an `AddToBundle` with `.quantity(n)`; `price`, what one bundle costs |
+| `Order` | `ticketing_orders` | `refund()`, `cancel()`, `tickets()`, `refunds()`; `refunded` is what its refunds gave back; `bundle_id` for a bundle's, whose `quantity` is all its tickets |
+| `Ticket` | `ticketing_tickets` | `qr_code()`, `transfer_to(&user)`, `refund()`; `seat_id` and `seat_label` for a seat, `price`, which weighs its refund share, its share of the bundle's price for a bundle's; `bundle_number`, which of its order's bundles it's in, refunded together |
 | `Refund` | `ticketing_refunds` | `tickets()`, `order()`; `amount`, `quantity`, `reason`, `status`, `last_error` |
 | `WaitlistEntry` | `ticketing_waitlist_entries` | `hold()` |
 | `Venue` | `ticketing_venues` | `sections()` |
@@ -42,6 +43,7 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | --- | --- |
 | `Tickets::hold(&ticket_type, quantity)` | A `HoldRequest`: `.for_user(&user)`, `.expires_in(span)`, `.accessible()`, `.admission(token)`, then await for a `Hold`. For a ticket type with seats, the best side by side; for a sale with a waiting room, the buyer's admission token is needed |
 | `Tickets::hold_seats(&ticket_type, seat_ids)` | A `HoldRequest` for these seats, one ticket each: all of them, or a refusal |
+| `Tickets::hold_bundle(&bundle, quantity)` | A `HoldRequest` for every ticket type in the bundle, `quantity` times what one has: a hold of each, made together, or the first one's refusal; the `Hold` is the first, and `parts()` lists them |
 | `ticket_type.add_seats(&section)` | An `AddSeats`: `.rows(names)`, `.price(money)`, then await for how many went on sale; those on sale already are left as they are |
 | `event.seat_map()` | A `SeatMap { event_id, venue_id, sections }` of `MapSection { id, name, rows }`, `MapRow { name, seats }` and `MapSeat { id, number, label, x, y, accessible, companion, ticket_type_id, price, status }`, with `is_available()`; it serializes to JSON |
 | `event.waiting_room()` | The event's `WaitingRoom`: `create()`, `join(&user)` and `admission(&user)` (an `Admission`, or `None` when not in line), `leave(&user)`, `close()` |
@@ -53,9 +55,9 @@ Statuses: `HoldStatus` (`Active`, `Paid`, `Expired`, `Released`), `OrderStatus` 
 | `Unpaid`, `Paid` | The hold's states |
 | `Checkout` | From `hold.checkout()`: `.with_promo(code)`, `.email(address)`, `.idempotency_key(key)`, `.success_url(url)`, `.cancel_url(url)`, then await for a `CheckoutSession { order, session_id, url }` |
 | `Payment::offline(reference)` | A payment taken outside a gateway, for `hold.pay` |
-| `order.refund()`, `ticket.refund()` | A `RefundRequest`: `.tickets(&tickets)`, `.amount(money)`, then await for a `Refund`. Without either, everything left of the order; `.amount` alone is money only, with the tickets kept |
+| `order.refund()`, `ticket.refund()` | A `RefundRequest`: `.tickets(&tickets)`, `.amount(money)`, then await for a `Refund`. Without either, everything left of the order; `.amount` alone is money only, with the tickets kept. A ticket of a bundle is refunded with the others of its bundle |
 | `Tickets::check_in(payload)` | A `CheckIn`: `.at_gate(gate)`, `.for_event(&event)`, then await for the `Ticket` |
-| `Waitlist` | From `ticket_type.waitlist()`: `join(&user)` (a `JoinWaitlist` with `.quantity(n)`), `leave(&user)`, `position(&user)`, `waiting()` |
+| `Waitlist` | From `ticket_type.waitlist()`: `join(&user)` (a `JoinWaitlist` with `.quantity(n)` and `.admission(token)`, which a sale with a waiting room needs), `leave(&user)`, `position(&user)`, `waiting()` |
 | `Tickets::sweep()` | Expires holds, retries webhooks and refunds, issues missing tickets; returns a `Sweep` |
 | `Tickets::stats(&event)` | Each ticket type's and pool's `Stats` |
 
@@ -131,11 +133,12 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 | `CompanionSeat { seat }` | 422 | A chosen companion seat, without an accessible seat |
 | `InvalidSeats { message }` | 422 | A row without seats or named twice, seats of another venue, a price in another currency, or seats for a ticket type that sold without them |
 | `NoWaitingRoom { event }` | 404 | Joining the waiting room of an event without one |
-| `AdmissionRequired { event }` | 403 | A hold without an admission token, of a sale with a waiting room |
+| `AdmissionRequired { event }` | 403 | A hold or a waitlist join without an admission token, of a sale with a waiting room |
 | `InvalidAdmission { message }` | 403 | A forged token, another event's or another buyer's, or one given up by leaving or joining again |
 | `AdmissionExpired { expired_at }` | 410 | A hold with an admission whose time ran out |
 | `AdmissionUsedUp { quantity, used }` | 422 | A hold past what the admission's holds may have |
 | `InvalidWaitingRoom { message }` | 422 | A waiting room that lets nobody in, or for no time |
+| `InvalidBundle { bundle, message }` | 422 | A bundle with no ticket types, a ticket type of another event or in another currency, or a quantity under one in it |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |
@@ -167,4 +170,4 @@ Written to `ticketing_outbox` in the transaction that made the change, then disp
 
 ## Tables
 
-`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`, `ticketing_waiting_rooms` (one per event, with its turn), `ticketing_waiting_room_entries` (one per event and buyer: their place, then their admission).
+`ticketing_venues`, `ticketing_sections`, `ticketing_seats`, `ticketing_event_seats` (one per event and seat on sale), `ticketing_events`, `ticketing_pools`, `ticketing_ticket_types`, `ticketing_price_tiers`, `ticketing_promo_codes`, `ticketing_purchases` (each user's count per type), `ticketing_event_purchases` (and per event), `ticketing_holds`, `ticketing_orders`, `ticketing_refunds`, `ticketing_idempotency_keys`, `ticketing_tickets`, `ticketing_waitlist_entries`, `ticketing_webhook_events`, `ticketing_outbox`, `ticketing_inbox`, `ticketing_waiting_rooms` (one per event, with its turn), `ticketing_waiting_room_entries` (one per event and buyer: their place, then their admission), `ticketing_bundles`, `ticketing_bundle_items` (one per bundle and ticket type in it, with how many).

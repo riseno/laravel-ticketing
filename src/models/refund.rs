@@ -104,7 +104,7 @@ impl RefundRequest {
 
     /// Refund only these tickets of the order, each at its share of the order's total: the total
     /// split by ticket, as each was priced, so the shares of every ticket add up to the total,
-    /// discount included.
+    /// discount included. A ticket of a bundle is refunded with the other tickets of its bundle.
     ///
     /// ```no_run
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
@@ -154,10 +154,12 @@ impl RefundRequest {
         }
         // Neither tickets nor an amount is everything left; an amount alone is money only...
         let everything = self.tickets.is_none() && self.amount.is_none();
-        let tickets = if self.tickets.is_some() || everything {
-            order
-                .returnable(self.tickets.as_deref(), "refunded")
-                .await?
+        let named = match &self.tickets {
+            Some(ids) if order.bundle_id.is_some() => Some(with_their_bundles(&order, ids).await?),
+            named => named.clone(),
+        };
+        let tickets = if named.is_some() || everything {
+            order.returnable(named.as_deref(), "refunded").await?
         } else {
             Vec::new()
         };
@@ -362,7 +364,8 @@ pub(crate) async fn issued(refund: &Refund) -> laravel::Result<()> {
 
 impl Ticket {
     /// Refund this ticket: void it, put its stock back on sale, and send its share of the
-    /// order's total back to the buyer. `.amount(..)` refunds another amount instead.
+    /// order's total back to the buyer. `.amount(..)` refunds another amount instead. A ticket of
+    /// a bundle is refunded with the other tickets of its bundle, as the bundle was sold whole.
     ///
     /// ```no_run
     /// # async fn example(ticket: laravel_ticketing::Ticket) -> laravel::Result<()> {
@@ -373,6 +376,23 @@ impl Ticket {
     pub fn refund(&self) -> RefundRequest {
         RefundRequest::new(self.order_id, Some(vec![self.id]))
     }
+}
+
+/// The tickets `ids` names, with the other tickets of the bundles they're in, as a bundle is
+/// refunded whole.
+async fn with_their_bundles(order: &Order, ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    let bundles = db::table(TICKETS)
+        .select(["bundle_number"])
+        .filter(col("order_id").eq(order.id) & col("id").is_in(ids.to_vec()));
+    let mut all: Vec<i64> = order
+        .tickets()
+        .filter(Ticket::bundle_number.is_in(bundles))
+        .pluck(Ticket::id)
+        .await?;
+    all.extend(ids);
+    all.sort_unstable();
+    all.dedup();
+    Ok(all)
 }
 
 /// What each ticket of the order weighs in its refund share, by number: its price, or one each
@@ -394,7 +414,7 @@ async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
 /// What ticket `number` paid of `total`, when each ticket weighs its `weights`, by number: the
 /// total split by weight, so the shares of every ticket add up to the total, with no cent lost to
 /// rounding.
-fn share(total: i64, weights: &[i64], number: i64) -> i64 {
+pub(crate) fn share(total: i64, weights: &[i64], number: i64) -> i64 {
     let upto = |n: i64| -> i128 {
         weights
             .iter()

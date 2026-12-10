@@ -81,7 +81,13 @@ impl Stock {
     /// takes them: PostgreSQL's `FOR UPDATE` would also wait on the key-share locks its foreign key
     /// checks put on the pool, and two transactions waiting on each other's would deadlock.
     pub(crate) async fn available(self, lock: bool) -> laravel::Result<i64> {
-        let mut left = i64::MAX;
+        let (left, pool) = self.left(lock).await?;
+        Ok(pool.map_or(left, |pool| left.min(pool)))
+    }
+
+    /// What's left of the ticket type, and of its pool, read as [`Stock::available`] reads them.
+    pub(crate) async fn left(self, lock: bool) -> laravel::Result<(i64, Option<i64>)> {
+        let mut left = Vec::with_capacity(2);
         for (table, id) in self.rows() {
             let mut row = db::table(table).filter(col("id").eq(id));
             if lock {
@@ -91,9 +97,9 @@ impl Stock {
                 row = row.shared_lock();
             }
             let available: Option<i64> = row.value(db::raw!("capacity - sold - held")).await?;
-            left = left.min(available.unwrap_or(0));
+            left.push(available.unwrap_or(0).max(0));
         }
-        Ok(left.max(0))
+        Ok((left[0], left.get(1).copied()))
     }
 
     /// Give `quantity` held back to available, as a hold expires or is released.
@@ -141,6 +147,31 @@ impl Stock {
             .filter(col("id").eq(self.ticket_type))
             .update(values! { held: col("held") })
             .await?;
+        Ok(())
+    }
+
+    /// Lock the rows of several stocks, given in ticket type id order, until the transaction
+    /// ends, before any of them changes: every ticket type's, then every pool's. Every
+    /// transaction that changes one stock changes its ticket type before its pool, so with
+    /// several taken in this order, no two transactions wait on each other's rows. Without pools,
+    /// changing them in the order given is that order, so it locks nothing.
+    pub(crate) async fn lock_all(stocks: &[Self]) -> laravel::Result<()> {
+        let mut pools: Vec<i64> = stocks.iter().filter_map(|stock| stock.pool).collect();
+        if pools.is_empty() {
+            return Ok(());
+        }
+        let mut types: Vec<i64> = stocks.iter().map(|stock| stock.ticket_type).collect();
+        for ids in [&mut types, &mut pools] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let types = types.into_iter().map(|id| (TYPES, id));
+        for (table, id) in types.chain(pools.into_iter().map(|id| (POOLS, id))) {
+            db::table(table)
+                .filter(col("id").eq(id))
+                .update(values! { held: col("held") })
+                .await?;
+        }
         Ok(())
     }
 }

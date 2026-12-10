@@ -2470,8 +2470,36 @@ async fn holds_of_a_sale_with_a_waiting_room_need_the_buyers_own_admission_stand
                 None
             );
 
-            // The waitlist's offers need none, and once the room closes, no hold does...
-            let entry = ga.waitlist().join(&abigail).quantity(2).await.unwrap();
+            // Joining the waitlist needs the buyer's live admission too, so nobody skips the line
+            // through it...
+            let join = async |token: Option<&str>| {
+                let join = ga.waitlist().join(&abigail).quantity(2);
+                match token {
+                    Some(token) => join.admission(token).await,
+                    None => join.await,
+                }
+            };
+            assert!(matches!(
+                refused(join(None).await),
+                Error::AdmissionRequired { .. }
+            ));
+            let admitted = async || {
+                concert.waiting_room().join(&abigail).await.unwrap();
+                common::next_turn(&concert).await;
+                WaitingRoom::admit().await.unwrap();
+                common::token(&concert, &abigail).await
+            };
+            let abigails = admitted().await;
+            assert!(invalid(refused(join(Some(&token)).await)));
+            common::run_out_admission(&concert, &abigail).await;
+            assert!(matches!(
+                refused(join(Some(&abigails)).await),
+                Error::AdmissionExpired { .. }
+            ));
+
+            // ...though its offers need none, and once the room closes, no hold does...
+            let abigails = admitted().await;
+            let entry = join(Some(&abigails)).await.unwrap();
             assert_eq!(entry.status, WaitlistStatus::Offered, "stock was there");
             last.release().await.unwrap();
             assert!(concert.waiting_room().close().await.unwrap());
@@ -2640,6 +2668,434 @@ async fn an_admissions_tickets_come_back_when_a_hold_runs_out_and_count_again_wh
                     used: 2
                 }
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_holds_every_ticket_type_in_it_or_none_and_is_refunded_a_bundle_at_a_time() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, weekend, [saturday, sunday, parking]) = common::weekend(10, 3).await;
+            let (taylor, abigail) = (user("Taylor").await, user("Abigail").await);
+            let stock = async |ticket_type: &TicketType| {
+                let ticket_type = fresh(ticket_type).await;
+                (ticket_type.held, ticket_type.sold)
+            };
+
+            // Two weekends are a hold of each ticket type, made together, each part priced at
+            // its share of the bundle's price, by what it costs alone...
+            let hold = Tickets::hold_bundle(&weekend, 2)
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            let parts = hold.parts().await.unwrap();
+            let held: Vec<_> = parts
+                .iter()
+                .map(|part| (part.ticket_type_id, part.quantity, part.subtotal.amount))
+                .collect();
+            assert_eq!(
+                held,
+                [
+                    (saturday.id, 2, 11_450),
+                    (sunday.id, 2, 11_450),
+                    (parking.id, 2, 2_900)
+                ]
+            );
+            assert!(parts.iter().all(|part| part.bundle_id == Some(weekend.id)
+                && part.bundle_quantity == Some(2)
+                && part.bundle_hold_id == Some(hold.id)));
+            assert_eq!(taylor.holds().await.unwrap().len(), 1, "listed once");
+            assert_eq!(outbox("TicketsHeld").await, 3);
+
+            // ...or none of them, refused as the one that ran out would be...
+            assert_eq!(
+                refused(Tickets::hold_bundle(&weekend, 2).for_user(&abigail).await),
+                Error::SoldOut {
+                    ticket_type: "Parking".into(),
+                    requested: 2,
+                    available: 1
+                }
+            );
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(stock(ticket_type).await, (2, 0));
+            }
+            let counted: Option<i64> = db::table("ticketing_event_purchases")
+                .filter(col("user_id").eq(abigail.id))
+                .value("quantity")
+                .await
+                .unwrap();
+            assert_eq!(counted.unwrap_or(0), 0, "the refusal counted nothing");
+
+            // Checkout charges the bundle's price, and each ticket costs its share...
+            let (order, tickets, _) = bought(&cluster, &hold).await;
+            assert_eq!(
+                (order.quantity, order.bundle_id, order.total.clone()),
+                (6, Some(weekend.id), Money::usd(25_800))
+            );
+            let issued: Vec<_> = tickets
+                .iter()
+                .map(|ticket| {
+                    (
+                        ticket.ticket_type_id,
+                        ticket.price.amount,
+                        ticket.bundle_number,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                issued,
+                [
+                    (saturday.id, 5_725, Some(1)),
+                    (saturday.id, 5_725, Some(2)),
+                    (sunday.id, 5_725, Some(1)),
+                    (sunday.id, 5_725, Some(2)),
+                    (parking.id, 1_450, Some(1)),
+                    (parking.id, 1_450, Some(2)),
+                ]
+            );
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(stock(ticket_type).await, (0, 2));
+            }
+
+            // A ticket of a bundle is refunded with the rest of its bundle, at what it cost...
+            let refund = tickets[4].refund().await.unwrap();
+            assert_eq!(
+                (refund.amount.clone(), refund.quantity),
+                (Money::usd(12_900), 3)
+            );
+            let voided: Vec<i64> = refund
+                .tickets()
+                .order_by(Ticket::number)
+                .pluck(Ticket::number)
+                .await
+                .unwrap();
+            assert_eq!(voided, [1, 3, 5]);
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(stock(ticket_type).await, (0, 1));
+            }
+            assert_eq!(
+                Order::find_or_fail(order.id).await.unwrap().status,
+                OrderStatus::Paid
+            );
+            assert!(matches!(
+                refused(order.refund().tickets(&tickets[..1]).await),
+                Error::TicketVoid { .. }
+            ));
+
+            // ...and the last bundle refunds the order...
+            let refund = order.refund().tickets(&tickets[1..2]).await.unwrap();
+            assert_eq!((refund.amount, refund.quantity), (Money::usd(12_900), 3));
+            assert_eq!(
+                Order::find_or_fail(order.id).await.unwrap().status,
+                OrderStatus::Refunded
+            );
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(stock(ticket_type).await, (0, 0));
+                assert_eq!(consistent(&fresh(ticket_type).await).await.unwrap(), Ok(()));
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_is_made_of_its_events_ticket_types_and_refused_when_it_cant_be_held() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, weekend, [saturday, _sunday, parking]) = common::weekend(10, 3).await;
+            let invalid = |error: Error, says: &str| {
+                matches!(&error, Error::InvalidBundle { bundle, message } if bundle == "Weekend" && message.contains(says))
+                    || panic!("{error:?}")
+            };
+
+            // Putting a ticket type in again changes how many each bundle has...
+            weekend.add(&parking).quantity(2).await.unwrap();
+            let contents: Vec<_> = weekend
+                .ticket_types()
+                .joined()
+                .get()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|ticket_type| (ticket_type.name.clone(), ticket_type.join.quantity))
+                .collect();
+            assert_eq!(
+                contents,
+                [
+                    ("Saturday".to_owned(), 1),
+                    ("Sunday".to_owned(), 1),
+                    ("Parking".to_owned(), 2)
+                ]
+            );
+            assert_eq!(
+                refused(Tickets::hold_bundle(&weekend, 2).await),
+                Error::SoldOut {
+                    ticket_type: "Parking".into(),
+                    requested: 4,
+                    available: 3
+                }
+            );
+
+            let (_other, theirs) = common::concert(10).await;
+            assert!(invalid(refused(weekend.add(&theirs).await), "another event's"));
+            assert!(invalid(
+                refused(weekend.add(&saturday).quantity(0).await),
+                "at least one"
+            ));
+            let programme = concert
+                .ticket_types()
+                .create()
+                .name("Programme")
+                .capacity(10)
+                .price(Money::eur(500))
+                .await
+                .unwrap();
+            assert!(invalid(refused(weekend.add(&programme).await), "one currency"));
+            let empty = concert
+                .bundles()
+                .create()
+                .name("Weekend")
+                .price(Money::usd(100))
+                .await
+                .unwrap();
+            assert!(invalid(
+                refused(Tickets::hold_bundle(&empty, 1).await),
+                "no ticket types"
+            ));
+            assert_eq!(
+                refused(Tickets::hold_bundle(&weekend, 0).await),
+                Error::InvalidQuantity { quantity: 0 }
+            );
+            let refusal = Tickets::hold_bundle(&empty, 1).await.unwrap_err();
+            assert!(refusal.is_invalid_bundle());
+            assert_eq!(fresh(&saturday).await.held, 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundles_parts_keep_every_limit_and_end_or_are_paid_together() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (mut concert, weekend, [saturday, mut sunday, parking]) =
+                common::weekend(10, 1).await;
+            let (taylor, abigail) = (user("Taylor").await, user("Abigail").await);
+            update!(sunday {
+                max_per_user: Some(1)
+            })
+            .await
+            .unwrap();
+            let counted = async |user: &common::User, table: &str| {
+                db::table(table)
+                    .filter(col("user_id").eq(user.id))
+                    .sum::<i64>("quantity")
+                    .await
+                    .unwrap()
+                    .unwrap_or(0)
+            };
+
+            // A part past its limit refuses the hold, and the others count nothing...
+            assert_eq!(
+                refused(Tickets::hold_bundle(&weekend, 2).for_user(&taylor).await),
+                Error::UserLimitExceeded {
+                    ticket_type: "Sunday".into(),
+                    max: 1,
+                    already: 0
+                }
+            );
+            assert_eq!(counted(&taylor, "ticketing_purchases").await, 0);
+            assert_eq!(fresh(&saturday).await.held, 0);
+            // ...and the event's limit counts every part...
+            update!(concert {
+                max_per_user: Some(2)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                refused(Tickets::hold_bundle(&weekend, 1).for_user(&taylor).await),
+                Error::EventLimitExceeded {
+                    max: 2,
+                    already: 2,
+                    ..
+                }
+            ));
+            assert_eq!(counted(&taylor, "ticketing_event_purchases").await, 0);
+            update!(concert {
+                max_per_user: None::<i64>
+            })
+            .await
+            .unwrap();
+
+            // Released, every part's stock comes back, and its waitlist is offered it...
+            let hold = Tickets::hold_bundle(&weekend, 1)
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            assert_eq!(counted(&taylor, "ticketing_event_purchases").await, 3);
+            let entry = parking.waitlist().join(&abigail).await.unwrap();
+            assert_eq!(entry.status, WaitlistStatus::Waiting);
+            hold.release().await.unwrap();
+            assert_eq!(outbox("HoldReleased").await, 3);
+            assert_eq!(counted(&taylor, "ticketing_event_purchases").await, 0);
+            let entry = entry.fresh().await.unwrap().unwrap();
+            assert_eq!(entry.status, WaitlistStatus::Offered);
+            assert_eq!(
+                (fresh(&saturday).await.held, fresh(&sunday).await.held),
+                (0, 0)
+            );
+            entry
+                .hold()
+                .await
+                .unwrap()
+                .unwrap()
+                .release()
+                .await
+                .unwrap();
+
+            // Run out, the sweeper ends every part, once, when the first's time is up...
+            let hold = Tickets::hold_bundle(&weekend, 1)
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            run_out(hold.parts().await.unwrap()[1].id).await;
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 0);
+            run_out(hold.id).await;
+            assert_eq!(Tickets::sweep().await.unwrap().expired_holds, 1);
+            assert_eq!(outbox("HoldExpired").await, 3);
+            let parts = hold.parts().await.unwrap();
+            assert!(parts.iter().all(|part| part.status == HoldStatus::Expired));
+            assert!(Hold::find_active(parts[1].id).await.unwrap().is_none());
+
+            // ...and a payment after takes every part's stock again while it's there...
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(order.tickets().count().await.unwrap(), 3);
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(fresh(ticket_type).await.sold, 1);
+            }
+            order.refund().await.unwrap();
+
+            // ...or none of it, refunded, when one part's has gone since...
+            let hold = Tickets::hold_bundle(&weekend, 1)
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            let _parked = Tickets::hold(&parking, 1).await.unwrap();
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Refunded);
+            assert_eq!(
+                (fresh(&saturday).await.sold, fresh(&sunday).await.sold),
+                (0, 0),
+                "the days it could have had stayed on sale"
+            );
+            for ticket_type in [&saturday, &sunday, &parking] {
+                assert_eq!(consistent(&fresh(ticket_type).await).await.unwrap(), Ok(()));
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_with_seats_gets_the_best_side_by_side_and_behind_a_waiting_room_an_admission() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, reserved, _stalls) = common::seated(2, 10).await;
+            let dinner = concert
+                .ticket_types()
+                .create()
+                .name("Dinner")
+                .capacity(20)
+                .price(Money::usd(3000))
+                .await
+                .unwrap();
+            let night = concert
+                .bundles()
+                .create()
+                .name("Dinner and a show")
+                .price(Money::usd(6900))
+                .await
+                .unwrap();
+            night.add(&reserved).await.unwrap();
+            night.add(&dinner).await.unwrap();
+            let (taylor, abigail) = (user("Taylor").await, user("Abigail").await);
+
+            // Its seats are the best left side by side, and cost its price, whatever their own...
+            let hold = Tickets::hold_bundle(&night, 2)
+                .for_user(&taylor)
+                .await
+                .unwrap();
+            assert_eq!(
+                labels(&hold).await,
+                ["Stalls, row A, seat 5", "Stalls, row A, seat 6"]
+            );
+            let (_order, tickets, _) = bought(&cluster, &hold).await;
+            let issued: Vec<_> = tickets
+                .iter()
+                .map(|ticket| (ticket.seat_label.as_deref(), ticket.price.amount))
+                .collect();
+            assert_eq!(
+                issued,
+                [
+                    (Some("Stalls, row A, seat 5"), 4_279),
+                    (Some("Stalls, row A, seat 6"), 4_279),
+                    (None, 2_621),
+                    (None, 2_621),
+                ]
+            );
+
+            // Behind a waiting room, a hold of it needs an admission, which counts all of it...
+            concert
+                .waiting_room()
+                .create()
+                .max_per_admission(4)
+                .await
+                .unwrap();
+            assert!(matches!(
+                refused(Tickets::hold_bundle(&night, 1).for_user(&abigail).await),
+                Error::AdmissionRequired { .. }
+            ));
+            concert.waiting_room().join(&abigail).await.unwrap();
+            WaitingRoom::admit().await.unwrap();
+            let token = common::token(&concert, &abigail).await;
+            let hold = Tickets::hold_bundle(&night, 2)
+                .for_user(&abigail)
+                .admission(&token)
+                .await
+                .unwrap();
+            assert_eq!(
+                refused(
+                    Tickets::hold_bundle(&night, 1)
+                        .for_user(&abigail)
+                        .admission(&token)
+                        .await
+                ),
+                Error::AdmissionUsedUp {
+                    quantity: 4,
+                    used: 4
+                }
+            );
+            assert_eq!(
+                (fresh(&reserved).await.held, fresh(&dinner).await.held),
+                (2, 2)
+            );
+            hold.release().await.unwrap();
+            let used: Option<i64> = db::table("ticketing_waiting_room_entries")
+                .filter(col("user_id").eq(abigail.id))
+                .value("used")
+                .await
+                .unwrap();
+            assert_eq!(used, Some(0));
+            assert_eq!(consistent(&fresh(&reserved).await).await.unwrap(), Ok(()));
         })
         .await;
 }

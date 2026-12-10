@@ -1,3 +1,4 @@
+pub(crate) mod bundle;
 pub(crate) mod event;
 pub(crate) mod event_seat;
 pub(crate) mod has_tickets;
@@ -15,6 +16,7 @@ pub(crate) mod venue;
 pub(crate) mod waiting_room;
 pub(crate) mod waitlist_entry;
 
+pub use bundle::{AddToBundle, Bundle, BundleItem};
 pub use event::Event;
 pub use event_seat::{AddSeats, EventSeat, SeatStatus};
 pub use has_tickets::HasTickets;

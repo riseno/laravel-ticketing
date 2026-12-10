@@ -7,7 +7,7 @@ use crate::database::clock;
 use crate::models::hold;
 use crate::models::order::{self, ORDERS, OrderStatus};
 use crate::payments::{self, CheckoutRequest, OFFLINE, Settled};
-use crate::{Error, Hold, Order, PromoCode, TicketType, TicketingConfig};
+use crate::{Bundle, Error, Hold, Order, PromoCode, TicketType, TicketingConfig};
 
 const KEYS: &str = "ticketing_idempotency_keys";
 
@@ -159,11 +159,17 @@ impl<'a> Checkout<'a> {
         if order.total.amount == 0 {
             return free(order, urls.success).await;
         }
-        let ticket_type = TicketType::find_or_fail(order.ticket_type_id).await?;
         let event = crate::Event::find_or_fail(order.event_id).await?;
+        let (quantity, name) = match (hold.bundle_id, hold.bundle_quantity) {
+            (Some(bundle), Some(quantity)) => (quantity, Bundle::find_or_fail(bundle).await?.name),
+            _ => {
+                let ticket_type = TicketType::find_or_fail(order.ticket_type_id).await?;
+                (order.quantity, ticket_type.name)
+            }
+        };
         let session = gateway
             .create_checkout(&CheckoutRequest {
-                description: format!("{} × {} — {}", order.quantity, ticket_type.name, event.name),
+                description: format!("{quantity} × {name} — {}", event.name),
                 success_url: urls.success,
                 cancel_url: urls.cancel,
                 idempotency_key: format!("ticketing-order-{}-checkout", order.id),
@@ -210,7 +216,7 @@ impl<'a> Checkout<'a> {
             Some(order) => order,
             None => {
                 hold::live(hold.id).await??;
-                let subtotal = hold.subtotal.clone();
+                let (quantity, subtotal) = hold.whole().await?;
                 let (discount, promo) = match &self.promo {
                     Some(code) => {
                         let promo = PromoCode::claim(hold.event_id, code).await?;
@@ -220,6 +226,7 @@ impl<'a> Checkout<'a> {
                 };
                 order::create(
                     hold,
+                    quantity,
                     self.email.as_deref(),
                     &subtotal,
                     &discount,

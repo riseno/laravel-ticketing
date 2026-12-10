@@ -39,25 +39,22 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         return Ok(Settled::Already(order));
     }
     let hold = HoldRecord::find_or_fail(order.hold_id).await?;
-    let ticket_type = TicketType::find_or_fail(hold.ticket_type_id).await?;
-    let stock = Stock::of(&ticket_type);
+    // Every part of the hold, one per ticket type for a bundle's, is paid for together...
+    let parts = hold.parts().await?;
+    let ticket_types = hold::ticket_types(&parts).await?;
     let late = match hold.status {
         HoldStatus::Active => {
-            stock.convert(hold.quantity).await?;
-            if ticket_type.seated {
-                seats::sell(hold.id).await?;
+            for (part, ticket_type) in parts.iter().zip(&ticket_types) {
+                Stock::of(ticket_type).convert(part.quantity).await?;
+                if ticket_type.seated {
+                    seats::sell(part.id).await?;
+                }
             }
             false
         }
         HoldStatus::Paid => return Ok(Settled::Already(order)),
         HoldStatus::Expired | HoldStatus::Released => {
-            let mut resold = stock.sell(hold.quantity).await?;
-            // The seats it paid for, unless someone has held them since...
-            if resold && ticket_type.seated && !seats::resell(hold.id, hold.quantity).await? {
-                stock.restock(hold.quantity).await?;
-                resold = false;
-            }
-            if !resold {
+            if !resell(&parts, &ticket_types).await? {
                 db::table(order::ORDERS)
                     .filter(col("id").eq(order.id) & col("status").eq(from))
                     .update(values! {
@@ -77,12 +74,14 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                 .await?;
                 return Ok(Settled::Refund(Order::find_or_fail(order.id).await?));
             }
-            if let Some(user) = hold.user_id {
-                // They paid, so they keep them, past their limits if need be...
-                let _ = stock::count_purchase(&ticket_type, user, hold.quantity, false).await?;
-            }
-            if let Some(admission) = hold.admission_id {
-                waiting_room::recount(admission, hold.quantity).await?;
+            for (part, ticket_type) in parts.iter().zip(&ticket_types) {
+                if let Some(user) = part.user_id {
+                    // They paid, so they keep them, past their limits if need be...
+                    let _ = stock::count_purchase(ticket_type, user, part.quantity, false).await?;
+                }
+                if let Some(admission) = part.admission_id {
+                    waiting_room::recount(admission, part.quantity).await?;
+                }
             }
             if from != OrderStatus::Pending
                 && let Some(code) = order.promo_code_id
@@ -96,7 +95,9 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
             true
         }
     };
-    hold::transition(hold.id, hold.status, HoldStatus::Paid).await?;
+    for part in &parts {
+        hold::transition(part.id, hold.status, HoldStatus::Paid).await?;
+    }
     db::table(order::ORDERS)
         .filter(col("id").eq(order.id) & col("status").eq(from))
         .update(values! {
@@ -122,6 +123,31 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
     })
     .await?;
     Ok(Settled::Paid(Order::find_or_fail(order.id).await?))
+}
+
+/// Take the stock of a hold's parts again, with their seats, for a payment that came after the
+/// hold ended: every part's, or none, as someone may have held some of it since. Says whether it
+/// did.
+async fn resell(parts: &[HoldRecord], ticket_types: &[TicketType]) -> laravel::Result<bool> {
+    for (resold, (part, ticket_type)) in parts.iter().zip(ticket_types).enumerate() {
+        let stock = Stock::of(ticket_type);
+        let mut sold = stock.sell(part.quantity).await?;
+        // The seats it paid for, unless someone has held them since...
+        if sold && ticket_type.seated && !seats::resell(part.id, part.quantity).await? {
+            stock.restock(part.quantity).await?;
+            sold = false;
+        }
+        if !sold {
+            for (part, ticket_type) in parts.iter().zip(ticket_types).take(resold) {
+                Stock::of(ticket_type).restock(part.quantity).await?;
+                if ticket_type.seated {
+                    seats::unsell(part.id).await?;
+                }
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Settle the payment and issue the tickets in one transaction of their own.

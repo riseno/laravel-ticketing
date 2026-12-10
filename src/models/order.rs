@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::database::stock::{self, Stock};
 use crate::database::{clock, seats};
 use crate::events::{OrderCancelled, outbox};
-use crate::{
-    Error, HoldRecord, Money, Refund, RefundRequest, Ticket, TicketStatus, TicketType, Waitlist,
-};
+use crate::models::hold;
+use crate::{Error, HoldRecord, Money, Refund, RefundRequest, Ticket, TicketStatus, Waitlist};
 
 pub(crate) const ORDERS: &str = "ticketing_orders";
 
@@ -51,7 +50,11 @@ pub struct Order {
     pub ticket_type_id: i64,
     pub user_id: Option<i64>,
     pub email: Option<String>,
+    /// How many tickets it's for: of every ticket type in its bundle, for a bundle's.
     pub quantity: i64,
+    /// The bundle it's for, for the order of a hold of a bundle, whose `ticket_type_id` is the
+    /// first of the bundle's.
+    pub bundle_id: Option<i64>,
     #[embed]
     pub subtotal: Money,
     #[embed]
@@ -205,11 +208,21 @@ impl Order {
         refund: Option<i64>,
     ) -> laravel::Result<bool> {
         let ticket_rows = db::table(crate::models::ticket::TICKETS);
-        let returned_before = ticket_rows
-            .clone()
-            .filter(col("order_id").eq(self.id) & col("status").ne(TicketStatus::Valid))
-            .count()
+        // Each part of its hold, one per ticket type for a bundle's, gets its own back...
+        let parts = HoldRecord::find_or_fail(self.hold_id)
+            .await?
+            .parts()
             .await?;
+        let mut returned_before = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let returned = ticket_rows
+                .clone()
+                .filter(col("order_id").eq(self.id) & col("status").ne(TicketStatus::Valid))
+                .filter(col("ticket_type_id").eq(part.ticket_type_id))
+                .count()
+                .await?;
+            returned_before.push(i64::try_from(returned).unwrap_or(i64::MAX));
+        }
         let ids: Vec<i64> = tickets.iter().map(|ticket| ticket.id).collect();
         if !ids.is_empty() {
             ticket_rows
@@ -217,26 +230,34 @@ impl Order {
                 .update(values! { status: to, refund_id: refund, updated_at: clock::now()? })
                 .await?;
         }
-        let returned_before = i64::try_from(returned_before).unwrap_or(i64::MAX);
-        let count = i64::try_from(ids.len()).unwrap_or(i64::MAX);
-        let back = if all {
-            self.quantity - returned_before
-        } else {
-            count
-        };
-        if back > 0 {
-            let ticket_type = TicketType::find_or_fail(self.ticket_type_id).await?;
-            Stock::of(&ticket_type).restock(back).await?;
+        let ticket_types = hold::ticket_types(&parts).await?;
+        for ((part, ticket_type), returned) in parts.iter().zip(&ticket_types).zip(&returned_before)
+        {
+            let voided: Vec<&Ticket> = tickets
+                .iter()
+                .filter(|ticket| ticket.ticket_type_id == ticket_type.id)
+                .collect();
+            let back = if all {
+                part.quantity - returned
+            } else {
+                i64::try_from(voided.len()).unwrap_or(i64::MAX)
+            };
+            if back <= 0 {
+                continue;
+            }
+            Stock::of(ticket_type).restock(back).await?;
             if ticket_type.seated {
-                let voided: Vec<i64> = tickets.iter().filter_map(|ticket| ticket.seat_id).collect();
-                seats::give_back(self.hold_id, &voided, all.then_some(self.id)).await?;
+                let seats: Vec<i64> = voided.iter().filter_map(|ticket| ticket.seat_id).collect();
+                seats::give_back(part.id, &seats, all.then_some(self.id)).await?;
             }
             if let Some(user) = self.user_id {
-                stock::uncount_purchase(&ticket_type, user, back).await?;
+                stock::uncount_purchase(ticket_type, user, back).await?;
             }
-            Waitlist::offer(&ticket_type).await?;
+            Waitlist::offer(ticket_type).await?;
         }
-        Ok(all || returned_before + count >= self.quantity)
+        let returned: i64 = returned_before.iter().sum();
+        let count = i64::try_from(ids.len()).unwrap_or(i64::MAX);
+        Ok(all || returned + count >= self.quantity)
     }
 
     /// Mark the paid order refunding, as its last ticket was refunded, in the caller's
@@ -272,16 +293,9 @@ impl Order {
         if let Some(order) = Self::first_where(Self::hold_id.eq(hold.id)).await? {
             return Ok(order);
         }
-        let subtotal = hold.subtotal.clone();
-        create(
-            hold,
-            None,
-            &subtotal,
-            &subtotal.with_amount(0),
-            None,
-            gateway,
-        )
-        .await
+        let (quantity, subtotal) = hold.whole().await?;
+        let discount = subtotal.with_amount(0);
+        create(hold, quantity, None, &subtotal, &discount, None, gateway).await
     }
 }
 
@@ -304,9 +318,10 @@ impl OrderStatus {
     }
 }
 
-/// Insert a pending order for `hold`, in the caller's transaction.
+/// Insert a pending order for `hold`'s `quantity` tickets, in the caller's transaction.
 pub(crate) async fn create(
     hold: &HoldRecord,
+    quantity: i64,
     email: Option<&str>,
     subtotal: &Money,
     discount: &Money,
@@ -323,7 +338,8 @@ pub(crate) async fn create(
                 ticket_type_id: hold.ticket_type_id,
                 user_id: hold.user_id,
                 email: email,
-                quantity: hold.quantity,
+                quantity: quantity,
+                bundle_id: hold.bundle_id,
                 subtotal_amount: subtotal.amount,
                 subtotal_currency: &subtotal.currency,
                 discount_amount: discount.amount,
