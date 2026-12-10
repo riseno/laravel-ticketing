@@ -216,7 +216,14 @@ The database is the only thing servers share, so any of them can serve any reque
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
-Load test, three instances in one process on PostgreSQL 16, the CI job `load` (`cargo test --release --test distributed load -- --ignored --nocapture`): see the latest CI run's output. On a laptop, in a debug build, it took 6,000 holds for 1,000 tickets at about 1,870 holds a second with batching off and 1,730 with it on, with exactly 1,000 held both times.
+The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, 9,999 buyers raced for 2,000 tickets:
+
+| Batching | Time | Holds per second | Held | Oversold |
+| --- | --- | --- | --- | --- |
+| off | 4.22 s | 2,369 | 2,000 | 0 |
+| on | 4.14 s | 2,417 | 2,000 | 0 |
+
+The database is the limit here, so the batcher gains little: each hold still costs its own savepoint.
 
 ## Test your application
 
