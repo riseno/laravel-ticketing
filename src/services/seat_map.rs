@@ -21,6 +21,7 @@ use crate::{Event, Money, SeatStatus, Section, TicketType};
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SeatMap {
     pub event_id: i64,
     pub venue_id: Option<i64>,
@@ -29,6 +30,7 @@ pub struct SeatMap {
 
 /// A section of a [`SeatMap`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct MapSection {
     pub id: i64,
     pub name: String,
@@ -37,14 +39,16 @@ pub struct MapSection {
 
 /// A row of a [`MapSection`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct MapRow {
     pub name: String,
     pub seats: Vec<MapSeat>,
 }
 
-/// A seat of a [`MapRow`]: its id for [`Tickets::hold_seats`](crate::Tickets::hold_seats), where
+/// A seat of a [`MapRow`]: its id for [`TicketType::hold_seats`](crate::TicketType::hold_seats), where
 /// it is, and for an event that sells it, its ticket type, price and status.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct MapSeat {
     pub id: i64,
     pub number: String,

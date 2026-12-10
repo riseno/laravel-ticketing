@@ -22,6 +22,7 @@ use crate::{Error, Event, Money};
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_promo_codes", hooks)]
+#[non_exhaustive]
 pub struct PromoCode {
     pub id: i64,
     pub event_id: i64,

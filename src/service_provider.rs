@@ -5,18 +5,22 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::prelude::*;
 
+use crate::http::fake_checkout;
+use crate::payments::fake::CHECKOUT;
 use crate::services::batcher::Batcher;
-use crate::{FakeGateway, Outbox, PaymentGateway, WaitingRoom, console};
+use crate::{Error, FakeGateway, Outbox, PaymentGateway, WaitingRoom, console};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers ticketing: the `ticketing_*` migrations, the gateway, the Stripe webhook route, the
-/// `ticketing:*` commands, the sweeper every minute, and two ticks every second on every server
-/// and queue worker: the outbox's publisher, and the waiting rooms' batches.
+/// `ticketing:*` commands, the sweeper every minute in the scheduler, and two ticks every second
+/// on every server and queue worker: the outbox's publisher, and the waiting rooms' batches.
 ///
 /// The gateway is the one [`gateway`](Self::gateway) gives, or else Stripe when `STRIPE_SECRET`
-/// is set, or else [`FakeGateway`], which the application can resolve to pay its sessions. In
-/// production the fake stops the application from starting.
+/// is set, or else [`FakeGateway`], which the application can resolve to pay its sessions. With
+/// the fake, outside production, the provider also routes its checkout page,
+/// `/ticketing/fake-checkout/{session}`, where a buyer pays or cancels. In production the fake
+/// stops the application from starting.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -68,7 +72,28 @@ impl ServiceProvider for TicketingServiceProvider {
         app.migrations().add(migrations());
         app.instance(Batcher::default());
         let gateway = self.gateway.clone().unwrap_or_else(|| default_gateway(app));
+        // The fake's checkout page, so a server without Stripe's keys takes payments. Never in
+        // production, where the fake doesn't start either...
+        if gateway.name() == "fake" && !app.config().app.env.is_production() {
+            app.routing().routes(|route| {
+                let page = format!("{CHECKOUT}/{{session}}");
+                route.get(&page, fake_checkout::show);
+                route.post(&format!("{page}/pay"), fake_checkout::pay);
+                route.post(&format!("{page}/cancel"), fake_checkout::cancel);
+            });
+        }
         app.instance_as::<dyn PaymentGateway>(gateway);
+        // A refusal tells a JSON client what it is and why, in words for the buyer, and leaves
+        // the developer's message, which names the calls to make, to the log...
+        app.errors().render(|refusal: &Error, request, status| {
+            if status.is_server_error() {
+                return None;
+            }
+            tracing::debug!(error = refusal.code(), "{refusal}");
+            request
+                .expects_json()
+                .then(|| (status, Json(refusal.body())).into_response())
+        });
         console::register(app);
         app.schedule().command("ticketing:sweep").every_minute();
         app.ticks()

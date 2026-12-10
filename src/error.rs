@@ -1,18 +1,25 @@
 use laravel::errors::Status;
 use laravel::time::Timestamp;
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::Money;
 
-/// Why a ticketing call was refused. Each message says what to do next.
+/// Why a ticketing call was refused. Its `Display` is for the developer, and says what to do
+/// next in code; [`message`](Self::message) is for the buyer or staff, in plain words, and
+/// [`code`](Self::code) names it for a client.
 ///
-/// `?` turns it into `laravel::Error`, with the status each variant names. [`TicketingError`]
-/// checks which it is, and [`Error::from_laravel`] gets it back to match on its fields:
+/// `?` turns it into `laravel::Error`, with the status each variant names. A request that expects
+/// JSON gets `{"message": .., "error": .., ..}`: the plain message, the code, and the refusal's
+/// fields, such as `available` for `sold_out`, and the developer's message is logged at `debug`.
+/// [`TicketingError`] checks which it is, and [`Error::from_laravel`] gets it back to match on its
+/// fields:
 ///
 /// ```no_run
 /// use laravel_ticketing::prelude::*;
 ///
 /// # async fn example(ga: TicketType) -> laravel::Result<()> {
-/// match Tickets::hold(&ga, 2).await {
+/// match ga.hold(2).await {
 ///     Ok(hold) => { /* check out */ }
 ///     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
 ///     Err(error) => match Error::from_laravel(&error) {
@@ -22,12 +29,13 @@ use crate::Money;
 /// }
 /// # Ok(()) }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Status)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Status, Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Error {
     /// Fewer are left than the hold asked for.
     #[error(
-        "only {available} of {ticket_type} left, and {requested} were asked for; hold fewer, or join the waitlist with `ticket_type.waitlist().join(&user)`"
+        "only {available} of {ticket_type} left, and {requested} {} asked for; hold fewer, or join the waitlist with `ticket_type.waitlist().join(&user)`", was(*requested)
     )]
     #[status(409)]
     SoldOut {
@@ -59,7 +67,7 @@ pub enum Error {
     },
     /// The user already holds or bought as many of the event's tickets as they may.
     #[error(
-        "{event} allows {max} tickets per person, of any type, and this user already holds or bought {already}"
+        "{event} allows {} per person, of any type, and this user already holds or bought {already}", tickets(*max)
     )]
     #[status(422)]
     EventLimitExceeded {
@@ -116,7 +124,7 @@ pub enum Error {
     #[status(409)]
     NotTheHolder { ticket: i64 },
     /// The order isn't paid, so there's nothing to refund or cancel.
-    #[error("order {order} is {status}, so it can't be {action}")]
+    #[error("order {order} {}", not_paid(status, action))]
     #[status(409)]
     OrderNotPaid {
         order: i64,
@@ -145,7 +153,7 @@ pub enum Error {
     InvalidRefund { order: i64, message: String },
     /// Another buyer holds or bought one of the seats.
     #[error(
-        "{} already held or bought by someone else; choose other seats, or hold the best left with `Tickets::hold(&ticket_type, n)`", seats.join(" and ")
+        "{} already held or bought by someone else; choose other seats, or hold the best left with `ticket_type.hold(n)`", seats.join(" and ")
     )]
     #[status(409)]
     SeatTaken { seats: Vec<String> },
@@ -155,7 +163,7 @@ pub enum Error {
     SeatNotForSale { ticket_type: String, seat: i64 },
     /// No block of that many seats side by side is left.
     #[error(
-        "no {requested} seats side by side{} are left in {ticket_type}; hold fewer, or choose seats from the seat map with `Tickets::hold_seats`", if *accessible { " with an accessible seat" } else { "" }
+        "no {requested} seats side by side{} are left in {ticket_type}; hold fewer, or choose seats from the seat map with `ticket_type.hold_seats(ids)`", if *accessible { " with an accessible seat" } else { "" }
     )]
     #[status(409)]
     NoSeatsTogether {
@@ -186,7 +194,7 @@ pub enum Error {
     /// The event sells through a waiting room, and the hold, or the waitlist join, has no
     /// admission token.
     #[error(
-        "{event} sells through a waiting room; join it with `event.waiting_room().join(&user)`, and once they're let in, hold or join the waitlist with their `.admission(&token)`"
+        "{event} sells through a waiting room: the buyer joins it, and once let in, holds or joins the waitlist with the token of their admission"
     )]
     #[status(403)]
     AdmissionRequired { event: String },
@@ -202,7 +210,7 @@ pub enum Error {
     AdmissionExpired { expired_at: Timestamp },
     /// The admission's holds already have as many tickets as it allows.
     #[error(
-        "this admission allows {quantity} tickets, and its holds have {used}; hold no more than {}, or release a hold", (quantity - used).max(0)
+        "this admission allows {}, and its holds have {used}; hold no more than {}, or release a hold", tickets(*quantity), (quantity - used).max(0)
     )]
     #[status(422)]
     AdmissionUsedUp { quantity: i64, used: i64 },
@@ -215,7 +223,9 @@ pub enum Error {
     #[status(422)]
     InvalidBundle { bundle: String, message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
-    #[error("the payment gateway failed: {0}; the sweeper retries what it can")]
+    #[error(
+        "the payment gateway failed: {0}; a checkout can be tried again, and the sweeper sends refunds and expiries again"
+    )]
     #[status(502)]
     Gateway(String),
     /// A webhook's signature doesn't match its body.
@@ -228,6 +238,147 @@ pub enum Error {
 }
 
 impl Error {
+    /// What to tell the buyer, or staff at the door or the box office, in plain words: no code,
+    /// unlike the developer's `Display`. It's the `message` a JSON client gets.
+    ///
+    /// ```
+    /// use laravel_ticketing::Error;
+    ///
+    /// let sold_out = Error::SoldOut { ticket_type: "VIP".into(), requested: 3, available: 2 };
+    /// assert_eq!(sold_out.message(), "Only 2 VIP tickets left.");
+    /// assert!(sold_out.to_string().contains("ticket_type.waitlist().join(&user)"));
+    /// ```
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::SoldOut {
+                ticket_type,
+                available: 0,
+                ..
+            } => format!("{ticket_type} is sold out."),
+            Self::SoldOut {
+                ticket_type,
+                available,
+                ..
+            } => format!("Only {available} {ticket_type} {} left.", are(*available, "ticket", "tickets")),
+            Self::NotOnSale { ticket_type } => format!("{ticket_type} isn't on sale right now."),
+            Self::InvalidQuantity { .. } => "Choose at least one ticket.".to_owned(),
+            Self::OrderLimitExceeded { ticket_type, max } => {
+                format!("You can choose up to {max} {ticket_type} at a time.")
+            }
+            Self::UserLimitExceeded {
+                ticket_type,
+                max,
+                already,
+            } => format!("You can have up to {max} {ticket_type}, and you have {already} already."),
+            Self::EventLimitExceeded { event, max, already } => format!(
+                "You can have up to {} for {event}, and you have {already} already.",
+                tickets(*max)
+            ),
+            Self::HoldExpired { .. } => {
+                "Your tickets were held for you until now, and went back on sale. Choose them again."
+                    .to_owned()
+            }
+            Self::HoldClosed { status, .. } if status == "paid" => {
+                "These tickets are paid for already.".to_owned()
+            }
+            Self::HoldClosed { .. } => {
+                "These tickets aren't held for you any more. Choose them again.".to_owned()
+            }
+            Self::PromoCodeNotFound { code } => format!("The code {code} isn't valid for this event."),
+            Self::PromoCodeUsedUp { code, .. } => format!("The code {code} has been used up."),
+            Self::PromoCodeExpired { code } => format!("The code {code} has expired."),
+            Self::IdempotencyKeyReused { .. } => {
+                "This checkout was for other tickets. Start a new checkout.".to_owned()
+            }
+            Self::AlreadyCheckedIn { at, gate } => format!(
+                "This ticket was checked in at {at}{}.",
+                gate.as_ref().map(|gate| format!(" at gate {gate}")).unwrap_or_default()
+            ),
+            Self::InvalidTicket => "This isn't a valid ticket.".to_owned(),
+            Self::TicketVoid { status, .. } => {
+                format!("This ticket was {status}, so it doesn't admit anyone.")
+            }
+            Self::WrongEvent { .. } => "This ticket is for another event.".to_owned(),
+            Self::NotTheHolder { .. } => "This ticket belongs to someone else now.".to_owned(),
+            Self::OrderNotPaid { status, action, .. } => {
+                format!("This order {}.", not_paid(status, action))
+            }
+            Self::TicketsUsed { action, .. } => format!(
+                "A ticket of this order was used at the door, so the order can't be {action}."
+            ),
+            Self::RefundTooLarge { refundable, .. } => {
+                format!("This order has {refundable} left to refund.")
+            }
+            Self::InvalidRefund { message, .. } => format!("This refund can't be made: {message}."),
+            Self::SeatTaken { seats } => format!(
+                "{} {} taken. Choose other seats.",
+                seats.join(" and "),
+                if seats.len() == 1 { "is" } else { "are" }
+            ),
+            Self::SeatNotForSale { ticket_type, .. } => {
+                format!("That seat isn't on sale as {ticket_type}. Choose a seat from the map.")
+            }
+            Self::NoSeatsTogether {
+                ticket_type,
+                requested,
+                accessible,
+            } => format!(
+                "There aren't {requested} seats together{} left in {ticket_type}. Choose fewer, or pick seats from the map.",
+                if *accessible { " with an accessible seat" } else { "" }
+            ),
+            Self::AccessibleSeat { seat } => format!(
+                "{seat} is kept for someone who needs an accessible seat. Choose another seat."
+            ),
+            Self::CompanionSeat { seat } => format!(
+                "{seat} is for the companion of someone in an accessible seat. Choose it with the accessible seat beside it, or choose another."
+            ),
+            Self::InvalidSeats { message } => format!("The seats can't be set up like that: {message}."),
+            Self::NoWaitingRoom { event } => format!("{event} has no waiting room."),
+            Self::AdmissionRequired { event } => format!(
+                "{event} sells through a waiting room. Join it, and you can buy once you're let in."
+            ),
+            Self::InvalidAdmission { message } => {
+                format!("This admission can't be used: {message}.")
+            }
+            Self::AdmissionExpired { .. } => {
+                "Your time to buy ran out. Join the waiting room again.".to_owned()
+            }
+            Self::AdmissionUsedUp { quantity, used } => format!(
+                "Your admission allows {}, and you have {used} already.",
+                tickets(*quantity)
+            ),
+            Self::InvalidWaitingRoom { message } => {
+                format!("The waiting room can't be set up like that: {message}.")
+            }
+            Self::InvalidBundle { bundle, message } => {
+                format!("{bundle} can't be set up or held like that: {message}.")
+            }
+            Self::Gateway(_) => {
+                "The payment provider couldn't be reached. Try again in a moment.".to_owned()
+            }
+            Self::InvalidSignature(_) => "The webhook's signature doesn't match.".to_owned(),
+            Self::NotConfigured(_) => "Ticketing isn't set up yet.".to_owned(),
+        }
+    }
+
+    /// The body a JSON client gets: the plain [`message`](Self::message), the
+    /// [`code`](Self::code) as `error`, and the refusal's fields but a `message` of its own,
+    /// which the plain message says.
+    pub(crate) fn body(&self) -> Value {
+        let mut body = json!({ "message": self.message(), "error": self.code() });
+        if let Ok(Value::Object(tagged)) = serde_json::to_value(self)
+            && let Some((_, Value::Object(fields))) = tagged.into_iter().next()
+        {
+            for (field, value) in fields {
+                if field != "message" {
+                    body[field] = value;
+                }
+            }
+        }
+        body
+    }
+
     /// The ticketing error inside a `laravel::Error`, when it is one.
     ///
     /// ```
@@ -253,7 +404,7 @@ macro_rules! checks {
         /// use laravel_ticketing::prelude::*;
         ///
         /// # async fn example(ga: TicketType, user: impl HasTickets) -> laravel::Result<()> {
-        /// match Tickets::hold(&ga, 2).for_user(&user).await {
+        /// match ga.hold(2).for_user(&user).await {
         ///     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
         ///     Err(error) if error.is_user_limit_exceeded() || error.is_event_limit_exceeded() => {
         ///         /* say how many they have */
@@ -273,6 +424,23 @@ macro_rules! checks {
                 /// ```
                 fn $method(&self) -> bool;
             )*
+        }
+
+        impl Error {
+            /// The refusal's name for a client, as JSON's `error` gives it: its variant in snake
+            /// case, as its check has it, such as `sold_out` for [`is_sold_out`](TicketingError::is_sold_out).
+            ///
+            /// ```
+            /// use laravel_ticketing::Error;
+            ///
+            /// assert_eq!(Error::InvalidTicket.code(), "invalid_ticket");
+            /// ```
+            #[must_use]
+            pub fn code(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => &stringify!($method)[3..],)*
+                }
+            }
         }
 
         impl TicketingError for laravel::Error {
@@ -323,4 +491,212 @@ checks! {
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,
+}
+
+/// "was" for one, "were" for more.
+const fn was(n: i64) -> &'static str {
+    if n == 1 { "was" } else { "were" }
+}
+
+/// `singular` for one, `plural` for more.
+const fn are(n: i64, singular: &'static str, plural: &'static str) -> &'static str {
+    if n == 1 { singular } else { plural }
+}
+
+/// "1 ticket", "2 tickets".
+fn tickets(n: i64) -> String {
+    format!("{n} {}", are(n, "ticket", "tickets"))
+}
+
+/// Why an order in `status` can't be `action`, after "order 12 " or "This order ".
+fn not_paid(status: &str, action: &str) -> String {
+    match status {
+        _ if status == action => format!("is {status} already"),
+        "refunding" => format!("is being refunded, so it can't be {action}"),
+        _ => format!("is {status}, so it can't be {action}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One of each refusal.
+    fn every() -> Vec<Error> {
+        let at: Timestamp = "2026-12-10T19:30:00Z".parse().unwrap();
+        let text = || "it can't".to_owned();
+        vec![
+            Error::SoldOut {
+                ticket_type: "VIP".into(),
+                requested: 1,
+                available: 0,
+            },
+            Error::SoldOut {
+                ticket_type: "VIP".into(),
+                requested: 3,
+                available: 1,
+            },
+            Error::NotOnSale {
+                ticket_type: "VIP".into(),
+            },
+            Error::InvalidQuantity { quantity: 0 },
+            Error::OrderLimitExceeded {
+                ticket_type: "VIP".into(),
+                max: 4,
+            },
+            Error::UserLimitExceeded {
+                ticket_type: "VIP".into(),
+                max: 4,
+                already: 4,
+            },
+            Error::EventLimitExceeded {
+                event: "Rust Fest".into(),
+                max: 1,
+                already: 1,
+            },
+            Error::HoldExpired { hold: 1 },
+            Error::HoldClosed {
+                hold: 1,
+                status: "paid".into(),
+            },
+            Error::HoldClosed {
+                hold: 1,
+                status: "released".into(),
+            },
+            Error::PromoCodeNotFound {
+                code: "EARLY".into(),
+            },
+            Error::PromoCodeUsedUp {
+                code: "EARLY".into(),
+                max_uses: 1,
+            },
+            Error::PromoCodeExpired {
+                code: "EARLY".into(),
+            },
+            Error::IdempotencyKeyReused { key: "k".into() },
+            Error::AlreadyCheckedIn {
+                at,
+                gate: Some("North".into()),
+            },
+            Error::InvalidTicket,
+            Error::TicketVoid {
+                ticket: 1,
+                status: "refunded".into(),
+            },
+            Error::WrongEvent { ticket: 1 },
+            Error::NotTheHolder { ticket: 1 },
+            Error::OrderNotPaid {
+                order: 2,
+                status: "refunded".into(),
+                action: "refunded",
+            },
+            Error::OrderNotPaid {
+                order: 2,
+                status: "refunding".into(),
+                action: "cancelled",
+            },
+            Error::TicketsUsed {
+                order: 2,
+                action: "refunded",
+            },
+            Error::RefundTooLarge {
+                order: 2,
+                requested: Money::usd(2),
+                refundable: Money::usd(1),
+            },
+            Error::InvalidRefund {
+                order: 2,
+                message: text(),
+            },
+            Error::SeatTaken {
+                seats: vec!["Stalls, row A, seat 1".into()],
+            },
+            Error::SeatNotForSale {
+                ticket_type: "VIP".into(),
+                seat: 1,
+            },
+            Error::NoSeatsTogether {
+                ticket_type: "VIP".into(),
+                requested: 2,
+                accessible: true,
+            },
+            Error::AccessibleSeat { seat: "A1".into() },
+            Error::CompanionSeat { seat: "A2".into() },
+            Error::InvalidSeats { message: text() },
+            Error::NoWaitingRoom {
+                event: "Rust Fest".into(),
+            },
+            Error::AdmissionRequired {
+                event: "Rust Fest".into(),
+            },
+            Error::InvalidAdmission { message: text() },
+            Error::AdmissionExpired { expired_at: at },
+            Error::AdmissionUsedUp {
+                quantity: 1,
+                used: 1,
+            },
+            Error::InvalidWaitingRoom { message: text() },
+            Error::InvalidBundle {
+                bundle: "Weekend".into(),
+                message: text(),
+            },
+            Error::Gateway("card_declined".into()),
+            Error::InvalidSignature("no v1".into()),
+            Error::NotConfigured("set APP_KEY"),
+        ]
+    }
+
+    #[test]
+    fn tells_buyers_in_plain_words_and_names_each_refusal() {
+        for error in every() {
+            let message = error.message();
+            assert!(
+                !message.contains(['`', '(', '&', ';']) && message.ends_with('.'),
+                "{message}"
+            );
+            assert!(
+                error
+                    .code()
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+            );
+            assert!(
+                !error.to_string().contains("1 were") && !error.to_string().contains("1 tickets")
+            );
+        }
+        assert_eq!(
+            Error::OrderNotPaid {
+                order: 2,
+                status: "refunded".into(),
+                action: "refunded"
+            }
+            .to_string(),
+            "order 2 is refunded already"
+        );
+    }
+
+    #[test]
+    fn gives_json_clients_the_code_and_the_fields() {
+        let body = Error::AlreadyCheckedIn {
+            at: "2026-12-10T19:30:00Z".parse().unwrap(),
+            gate: Some("North".into()),
+        }
+        .body();
+        assert_eq!(body["error"], "already_checked_in");
+        assert_eq!(body["gate"], "North");
+        assert_eq!(body["at"], "2026-12-10T19:30:00Z");
+        assert_eq!(
+            body["message"],
+            "This ticket was checked in at 2026-12-10T19:30:00Z at gate North."
+        );
+        let body = Error::InvalidAdmission {
+            message: "it's for another event".into(),
+        }
+        .body();
+        assert_eq!(
+            body["message"],
+            "This admission can't be used: it's for another event."
+        );
+        assert_eq!(Error::InvalidTicket.body()["error"], "invalid_ticket");
+    }
 }

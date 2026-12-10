@@ -41,6 +41,7 @@ pub struct Checkout<'a> {
 
 /// An order with somewhere to pay for it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CheckoutSession {
     pub order: Order,
     /// The gateway's session id.
@@ -170,6 +171,7 @@ impl<'a> Checkout<'a> {
                 success_url: urls.success,
                 cancel_url: urls.cancel,
                 idempotency_key: format!("ticketing-order-{}-checkout", order.id),
+                expires_at: hold.expires_at,
                 order: order.clone(),
             })
             .await?;
@@ -254,28 +256,31 @@ impl<'a> Checkout<'a> {
 }
 
 /// The URLs the gateway sends the buyer back to.
-struct Urls {
-    success: String,
-    cancel: String,
+pub(crate) struct Urls {
+    pub(crate) success: String,
+    pub(crate) cancel: String,
 }
 
-impl From<&Checkout<'_>> for Urls {
-    fn from(checkout: &Checkout<'_>) -> Self {
+impl Urls {
+    /// These, or else the configured ones.
+    pub(crate) fn or_configured(success: Option<String>, cancel: Option<String>) -> Self {
         let config = laravel::config();
         let ticketing = config.section::<TicketingConfig>();
         let app = config.app.url.trim_end_matches('/');
         Self {
-            success: checkout
-                .success_url
-                .clone()
+            success: success
                 .or_else(|| ticketing.success_url.clone())
                 .unwrap_or_else(|| format!("{app}/tickets")),
-            cancel: checkout
-                .cancel_url
-                .clone()
+            cancel: cancel
                 .or_else(|| ticketing.cancel_url.clone())
                 .unwrap_or_else(|| app.to_owned()),
         }
+    }
+}
+
+impl From<&Checkout<'_>> for Urls {
+    fn from(checkout: &Checkout<'_>) -> Self {
+        Self::or_configured(checkout.success_url.clone(), checkout.cancel_url.clone())
     }
 }
 

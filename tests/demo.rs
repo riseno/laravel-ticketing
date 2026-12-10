@@ -1,5 +1,5 @@
 //! The demo, end to end through its pages: sign in, hold, check out with a promo code through the
-//! fake gateway, see the tickets' QR codes, and check one in twice.
+//! fake gateway's page, see the tickets' QR codes, and check one in twice.
 
 #[path = "../examples/ticketing-demo/app.rs"]
 mod app;
@@ -73,13 +73,8 @@ async fn the_demo_sells_a_ticket_and_admits_it_once() {
         .header("location")
         .unwrap()
         .replace("http://localhost", "");
-    app.get(&pay)
-        .acting_as(&user)
-        .await
-        .assert_ok()
-        .assert_see("62.40 USD");
-    app.post(&pay)
-        .acting_as(&user)
+    app.get(&pay).await.assert_ok().assert_see("Pay 62.40 USD");
+    app.post(format!("{pay}/pay"))
         .await
         .assert_redirect_to("/tickets");
 
@@ -90,7 +85,7 @@ async fn the_demo_sells_a_ticket_and_admits_it_once() {
         .assert_see("data:image/svg+xml");
     let payload = app
         .scope(async || {
-            let tickets = user.tickets().await.unwrap();
+            let tickets = user.tickets().get().await.unwrap();
             assert_eq!(tickets.len(), 2);
             let sold: i64 = db::table("ticketing_ticket_types")
                 .filter(col("id").eq(ga.id))

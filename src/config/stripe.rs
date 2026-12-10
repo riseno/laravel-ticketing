@@ -12,6 +12,7 @@ use laravel::time::ExactDuration;
 /// let webhook = laravel::config().section::<StripeConfig>().webhook_path.clone();
 /// ```
 #[derive(Clone, Section)]
+#[non_exhaustive]
 pub struct StripeConfig {
     /// The secret key, `sk_test_...` in test mode, read from `STRIPE_SECRET`. Without it, the
     /// application uses [`FakeGateway`](crate::FakeGateway).

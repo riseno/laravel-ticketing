@@ -2,13 +2,14 @@
 //! order. Every webhook is stored once under its gateway's event id, and handled under a lease, so
 //! a duplicate does nothing and a crash leaves it for the sweeper.
 
-mod fake;
+pub(crate) mod fake;
 mod settlement;
 #[cfg(feature = "stripe")]
 mod stripe;
 mod webhooks;
 
 use async_trait::async_trait;
+use laravel::time::Timestamp;
 
 use crate::{Money, Order};
 
@@ -78,6 +79,7 @@ pub trait PaymentGateway: Send + Sync + 'static {
 
 /// What [`PaymentGateway::create_checkout`] opens a session for.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CheckoutRequest {
     pub order: Order,
     /// The line the buyer sees, such as `2 × General admission — Rust Fest`.
@@ -86,6 +88,10 @@ pub struct CheckoutRequest {
     pub cancel_url: String,
     /// The same for every attempt at this order's checkout.
     pub idempotency_key: String,
+    /// When the hold runs out, by the database's clock: the session should close then, or as
+    /// soon after as the gateway allows, so it can't be paid long after its tickets went back on
+    /// sale.
+    pub expires_at: Timestamp,
 }
 
 /// A checkout session a gateway opened.
@@ -96,7 +102,7 @@ pub struct GatewaySession {
     pub url: String,
 }
 
-/// A payment taken for a hold: by a gateway, or outside one.
+/// A payment taken for a hold: by a gateway, or outside one, with [`offline`](Self::offline).
 ///
 /// ```
 /// use laravel_ticketing::Payment;
@@ -105,6 +111,7 @@ pub struct GatewaySession {
 /// assert_eq!(cash.gateway, "offline");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Payment {
     /// The gateway's name, or `offline`.
     pub gateway: String,

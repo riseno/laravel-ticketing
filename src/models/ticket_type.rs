@@ -3,7 +3,7 @@ use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
 
 use crate::database::clock;
-use crate::{Event, EventSeat, Money, Pool, PriceTier, Waitlist};
+use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, Waitlist};
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
 /// time slot, a shared [`Pool`], [`PriceTier`]s, limits per order and per user, and seats.
@@ -42,6 +42,7 @@ use crate::{Event, EventSeat, Money, Pool, PriceTier, Waitlist};
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_ticket_types")]
+#[non_exhaustive]
 pub struct TicketType {
     pub id: i64,
     pub event_id: i64,
@@ -84,6 +85,36 @@ pub struct TicketType {
 }
 
 impl TicketType {
+    /// Start holding `quantity` of the ticket type: the best seats side by side for a ticket type
+    /// with seats. Awaiting it takes the stock in one conditional update, or fails with
+    /// [`Error::SoldOut`](crate::Error::SoldOut), so no number of buyers on any number of servers
+    /// takes more than there is.
+    ///
+    /// ```no_run
+    /// use laravel::prelude::*;
+    ///
+    /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn hold(&self, quantity: i64) -> HoldRequest<'_> {
+        HoldRequest::new(self, quantity)
+    }
+
+    /// Start holding these seats of a ticket type with seats, by their ids, as the seat map gives
+    /// them: one ticket each. Awaiting it holds every one of them or none, and fails with
+    /// [`Error::SeatTaken`](crate::Error::SeatTaken), naming the seats another buyer has, on any
+    /// number of servers.
+    ///
+    /// ```no_run
+    /// # async fn example(reserved: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = reserved.hold_seats([12, 13]).for_user(&user).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn hold_seats(&self, seats: impl IntoIterator<Item = i64>) -> HoldRequest<'_> {
+        HoldRequest::of_seats(self, seats)
+    }
+
     /// What's left to hold, as of when the ticket type was loaded. A shared [`Pool`] may have
     /// less.
     ///

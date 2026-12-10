@@ -41,6 +41,7 @@ pub enum SeatStatus {
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_event_seats")]
+#[non_exhaustive]
 pub struct EventSeat {
     pub id: i64,
     pub event_id: i64,

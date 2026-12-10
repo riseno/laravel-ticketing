@@ -7,8 +7,8 @@ use laravel::model::{self, create, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use laravel::view::View;
+use laravel_ticketing::TicketingServiceProvider;
 use laravel_ticketing::prelude::*;
-use laravel_ticketing::{FakeGateway, TicketingServiceProvider};
 use qrcode::QrCode;
 use qrcode::render::svg;
 
@@ -48,7 +48,7 @@ pub fn configure() -> ApplicationBuilder {
 #[model]
 #[derive(Authenticatable)]
 pub struct User {
-    pub id: i64,
+    pub id: u64,
     pub name: String,
     pub email: String,
     #[serde(skip)]
@@ -66,8 +66,6 @@ fn routes(route: &mut Router) {
     route.post("/login", login);
     route.get("/check-in", check_in_page);
     route.post("/check-in", check_in);
-    route.get("/ticketing/fake-checkout/{session}", fake_checkout);
-    route.post("/ticketing/fake-checkout/{session}", fake_pay);
     route.post("/holds", hold);
     route.get("/holds/{hold}", show_hold);
     route.post("/holds/{hold}/checkout", checkout);
@@ -195,19 +193,17 @@ pub async fn hold(
     Valid(input): Valid<HoldTickets>,
 ) -> laravel::Result<Redirect> {
     let ticket_type = TicketType::find_or_fail(input.ticket_type_id).await?;
-    match Tickets::hold(&ticket_type, input.quantity)
-        .for_user(&*user)
-        .await
-    {
+    match ticket_type.hold(input.quantity).for_user(&*user).await {
         Ok(hold) => Ok(Redirect::to(format!("/holds/{}", hold.id))),
         Err(error) => refused(error),
     }
 }
 
-/// Back to the page with the refusal's message, or the error itself when it isn't one.
+/// Back to the page with the refusal's message for the buyer, or the error itself when it isn't
+/// one.
 fn refused(error: laravel::Error) -> laravel::Result<Redirect> {
     match Error::from_laravel(&error) {
-        Some(refusal) => Ok(Redirect::back().with("status", refusal.to_string())),
+        Some(refusal) => Ok(Redirect::back().with("status", refusal.message())),
         None => Err(error),
     }
 }
@@ -215,7 +211,7 @@ fn refused(error: laravel::Error) -> laravel::Result<Redirect> {
 /// The user's active hold with this id.
 async fn their_hold(user: &User, id: i64) -> laravel::Result<Hold> {
     let hold = Hold::find_active(id).await?.or_abort(404)?;
-    laravel::abort_if(hold.user_id != Some(user.id), 404)?;
+    laravel::abort_if(hold.user_id != Some(user.ticketing_id()), 404)?;
     Ok(hold)
 }
 
@@ -236,7 +232,8 @@ pub struct CheckoutForm {
     pub promo: Option<String>,
 }
 
-/// `POST /holds/{hold}/checkout`: on to Stripe Checkout, or to the fake's page.
+/// `POST /holds/{hold}/checkout`: on to Stripe Checkout, or without its keys to the fake
+/// gateway's page, which the provider routes.
 pub async fn checkout(
     user: Authenticated<User>,
     Params(id): Params<i64>,
@@ -280,31 +277,10 @@ pub async fn join_waitlist(
     Ok(Redirect::to("/").with("status", status))
 }
 
-/// `GET /ticketing/fake-checkout/{session}`: the fake gateway's payment page, without Stripe keys.
-pub async fn fake_checkout(Params(session_id): Params<String>) -> laravel::Result<View> {
-    let order = Order::first_where(Order::gateway_session_id.eq(&session_id))
-        .await?
-        .or_abort(404)?;
-    let total = order.total.to_string();
-    Ok(view(
-        "demo::fake_checkout",
-        data! { session_id, order, total },
-    ))
-}
-
-/// `POST /ticketing/fake-checkout/{session}`: pay, which sends the webhook Stripe would.
-pub async fn fake_pay(
-    gateway: Inject<FakeGateway>,
-    Params(session): Params<String>,
-) -> laravel::Result<Redirect> {
-    gateway.pay(&session).await?;
-    Ok(Redirect::to("/tickets").with("status", "Paid."))
-}
-
 /// `GET /tickets`: the user's tickets, each with its QR code.
 pub async fn tickets(user: Authenticated<User>) -> laravel::Result<View> {
     let mut cards = Vec::new();
-    for ticket in user.tickets().await? {
+    for ticket in user.tickets().get().await? {
         let payload = ticket.qr_code()?;
         let svg = QrCode::new(payload.as_bytes())
             .map_err(|error| laravel::Error::msg(error.to_string()))?

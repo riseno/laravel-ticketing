@@ -19,6 +19,7 @@ use laravel::time::Timestamp;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_seats")]
+#[non_exhaustive]
 pub struct Seat {
     pub id: i64,
     pub venue_id: i64,

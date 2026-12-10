@@ -49,7 +49,7 @@ async fn rush(batching: [bool; 3]) {
 
     let results = race(&cluster, 300, |_| {
         let ga = Arc::clone(&ga);
-        Box::pin(async move { Tickets::hold(&ga, 1).await.map(|hold| hold.id) })
+        Box::pin(async move { ga.hold(1).await.map(|hold| hold.id) })
     })
     .await;
 
@@ -167,7 +167,7 @@ async fn a_batch_that_runs_out_shares_what_is_left_in_the_order_its_holds_came()
         );
         holds.push(tokio::spawn(async move {
             app.scope(async || {
-                let hold = Tickets::hold(&ga, quantity).expires_in(minutes.minutes());
+                let hold = ga.hold(quantity).expires_in(minutes.minutes());
                 match buyer {
                     Some(buyer) => hold.for_user(&buyers[buyer]).await,
                     None => hold.await,
@@ -312,7 +312,7 @@ async fn servers_batching_and_not_share_a_pool_fairly_and_keep_every_limit() {
         let (types, buyers) = (Arc::clone(&types), Arc::clone(&buyers));
         let (ticket_type, quantity, buyer) = ask(i);
         Box::pin(async move {
-            let hold = Tickets::hold(&types[ticket_type], quantity);
+            let hold = types[ticket_type].hold(quantity);
             match buyer {
                 Some(buyer) => hold.for_user(&buyers[buyer]).await,
                 None => hold.await,
@@ -416,8 +416,8 @@ async fn two_buyers_on_two_servers_race_for_a_promo_codes_last_use() {
                     .max_uses(1)
                     .await
                     .unwrap();
-                let first = Tickets::hold(&ga, 1).await.unwrap();
-                let second = Tickets::hold(&ga, 1).await.unwrap();
+                let first = ga.hold(1).await.unwrap();
+                let second = ga.hold(1).await.unwrap();
                 (Arc::new(vec![first, second]), ga)
             })
             .await;
@@ -459,7 +459,7 @@ async fn checked_out_and_run_out(cluster: &Cluster, capacity: i64) -> (TicketTyp
     cluster
         .on(0, async || {
             let (_concert, ga) = concert(capacity).await;
-            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let hold = ga.hold(2).await.unwrap();
             let session = hold.checkout().await.unwrap().session_id;
             run_out(hold.id).await;
             (ga, hold, session)
@@ -513,7 +513,7 @@ async fn a_payment_racing_its_expiry_and_another_buyer_sells_the_stock_once() {
             cluster.on(2, async || {
                 // Another buyer tries until the expired hold's stock is back or sold...
                 for _ in 0..50 {
-                    match Tickets::hold(&ga, 2).await {
+                    match ga.hold(2).await {
                         Ok(hold) => return Some(hold),
                         Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
                     }
@@ -578,7 +578,7 @@ async fn one_webhook_delivered_to_three_servers_at_once_is_handled_once() {
     let (ga, hold) = cluster
         .on(0, async || {
             let (_concert, ga) = concert(10).await;
-            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let hold = ga.hold(2).await.unwrap();
             (ga, hold)
         })
         .await;
@@ -621,7 +621,7 @@ async fn an_expired_session_and_its_payment_arriving_together_end_paid() {
         let (ga, hold) = cluster
             .on(0, async || {
                 let (_concert, ga) = concert(10).await;
-                (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+                (ga.clone(), ga.hold(2).await.unwrap())
             })
             .await;
         let session = cluster
@@ -657,7 +657,7 @@ async fn two_gates_on_two_servers_scanning_one_ticket_admit_it_once() {
         let scan = cluster
             .on(0, async || {
                 let (concert, ga) = concert(10).await;
-                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                let hold = ga.hold(1).await.unwrap();
                 let order = common::buy(&cluster, &hold).await.order;
                 let ticket = order.tickets().first().await.unwrap().unwrap();
                 Arc::new((concert, ticket.qr_code().unwrap()))
@@ -695,7 +695,7 @@ async fn the_sweeper_running_on_every_server_at_once_expires_each_hold_once() {
         .on(0, async || {
             let (_concert, ga) = concert(100).await;
             for _ in 0..60 {
-                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                let hold = ga.hold(1).await.unwrap();
                 run_out(hold.id).await;
             }
             ga
@@ -724,7 +724,7 @@ async fn a_server_dropped_mid_checkout_leaves_another_to_finish_it() {
     let (ga, hold) = cluster
         .on(0, async || {
             let (_concert, ga) = concert(10).await;
-            (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+            (ga.clone(), ga.hold(2).await.unwrap())
         })
         .await;
 
@@ -763,7 +763,7 @@ async fn a_session_opened_by_a_server_that_died_before_saving_it_is_still_paid()
     let (ga, hold) = cluster
         .on(0, async || {
             let (_concert, ga) = concert(10).await;
-            (ga.clone(), Tickets::hold(&ga, 2).await.unwrap())
+            (ga.clone(), ga.hold(2).await.unwrap())
         })
         .await;
     let checkout = cluster.on(0, async || hold.checkout().await.unwrap()).await;
@@ -810,7 +810,7 @@ async fn a_sweeper_issuing_an_order_another_server_is_refunding_issues_no_ticket
         .on(0, async || {
             let (_concert, ga) = concert(10).await;
             // Paid at the box office, its tickets not issued yet...
-            let hold = Tickets::hold(&ga, 2).await.unwrap();
+            let hold = ga.hold(2).await.unwrap();
             let paid = hold.pay(Payment::offline("cash")).await.unwrap();
             (ga, paid.order().clone())
         })
@@ -861,19 +861,13 @@ async fn servers_whose_clocks_disagree_expire_holds_by_the_databases_clock() {
             let (_concert, ga) = concert(10).await;
             (
                 ga.clone(),
-                Tickets::hold(&ga, 1)
-                    .expires_in(10.minutes())
-                    .await
-                    .unwrap(),
+                ga.hold(1).expires_in(10.minutes()).await.unwrap(),
             )
         })
         .await;
     let behind_hold = cluster
         .on(2, async || {
-            Tickets::hold(&ga, 1)
-                .expires_in(10.minutes())
-                .await
-                .unwrap()
+            ga.hold(1).expires_in(10.minutes()).await.unwrap()
         })
         .await;
     let gap = (ahead_hold.expires_at.as_second() - behind_hold.expires_at.as_second()).abs();
@@ -895,9 +889,7 @@ async fn servers_whose_clocks_disagree_expire_holds_by_the_databases_clock() {
     );
 
     let quick = cluster
-        .on(2, async || {
-            Tickets::hold(&ga, 1).expires_in(1.second()).await.unwrap()
-        })
+        .on(2, async || ga.hold(1).expires_in(1.second()).await.unwrap())
         .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
@@ -958,7 +950,7 @@ async fn events_outlive_a_crash_between_commit_and_publish_and_reach_consumers_o
     let (ga, hold) = cluster
         .on(0, async || {
             let (_concert, ga) = concert(10).await;
-            (ga.clone(), Tickets::hold(&ga, 3).await.unwrap())
+            (ga.clone(), ga.hold(3).await.unwrap())
         })
         .await;
     cluster
@@ -1030,7 +1022,7 @@ async fn the_outbox_publishes_each_event_once_with_every_server_publishing() {
         .on(0, async || {
             let (_concert, ga) = concert(100).await;
             for _ in 0..40 {
-                let _hold = Tickets::hold(&ga, 1).await.unwrap();
+                let _hold = ga.hold(1).await.unwrap();
             }
         })
         .await;
@@ -1054,7 +1046,7 @@ async fn the_waitlist_is_offered_once_when_servers_release_stock_at_once() {
             let (_concert, ga) = concert(5).await;
             let mut holds = Vec::new();
             for _ in 0..5 {
-                let hold = Tickets::hold(&ga, 1).await.unwrap();
+                let hold = ga.hold(1).await.unwrap();
                 run_out(hold.id).await;
                 holds.push(hold);
             }
@@ -1112,12 +1104,7 @@ async fn a_hold_refused_on_one_server_takes_nothing_from_another() {
     let (ga, taylor) = (Arc::new(ga), Arc::new(taylor));
     let results = race(&cluster, 10, |_| {
         let (ga, taylor) = (Arc::clone(&ga), Arc::clone(&taylor));
-        Box::pin(async move {
-            Tickets::hold(&ga, 1)
-                .for_user(&*taylor)
-                .await
-                .map(|hold| hold.id)
-        })
+        Box::pin(async move { ga.hold(1).for_user(&*taylor).await.map(|hold| hold.id) })
     })
     .await;
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 2);
@@ -1162,7 +1149,8 @@ async fn a_users_event_limit_holds_across_ticket_types_and_servers() {
     let results = race(&cluster, 15, |i| {
         let (types, taylor) = (Arc::clone(&types), Arc::clone(&taylor));
         Box::pin(async move {
-            Tickets::hold(&types[i % 3], 1)
+            (types[i % 3])
+                .hold(1)
                 .for_user(&*taylor)
                 .await
                 .map(|hold| hold.id)
@@ -1203,7 +1191,7 @@ async fn paid_order(
     cluster
         .on(0, async || {
             let (_concert, ga) = concert(capacity).await;
-            let hold = Tickets::hold(&ga, quantity).await.unwrap();
+            let hold = ga.hold(quantity).await.unwrap();
             let order = common::buy(cluster, &hold).await.order;
             let tickets = order
                 .tickets()
@@ -1435,7 +1423,7 @@ async fn each_seat_once(ticket_type: &TicketType, holds: &[Hold]) -> Vec<Vec<Sea
     let mut seats = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for hold in holds {
-        let mine = hold.seats().await.unwrap();
+        let mine = hold.seats().get().await.unwrap();
         assert_eq!(mine.len() as i64, hold.quantity, "a seat for each ticket");
         for seat in &mine {
             assert!(seen.insert(seat.id), "{} is in two holds", seat.label);
@@ -1470,9 +1458,11 @@ async fn buyers_on_three_servers_choosing_the_same_seats_get_each_seat_once() {
     let pair = |i: usize| [10 * (i % 2) + i % 9, 10 * (i % 2) + i % 9 + 1];
     let results = race(&cluster, 240, |i| {
         let (reserved, seats) = (Arc::clone(&reserved), Arc::clone(&seats));
-        Box::pin(
-            async move { Tickets::hold_seats(&reserved, pair(i).map(|seat| seats[seat].id)).await },
-        )
+        Box::pin(async move {
+            reserved
+                .hold_seats(pair(i).map(|seat| seats[seat].id))
+                .await
+        })
     })
     .await;
 
@@ -1481,7 +1471,9 @@ async fn buyers_on_three_servers_choosing_the_same_seats_get_each_seat_once() {
         match result {
             Ok(hold) => {
                 let wanted: Vec<i64> = pair(i).iter().map(|seat| seats[*seat].id).collect();
-                let got = cluster.on(0, async || hold.seats().await.unwrap()).await;
+                let got = cluster
+                    .on(0, async || hold.seats().get().await.unwrap())
+                    .await;
                 assert_eq!(got.iter().map(|seat| seat.id).collect::<Vec<_>>(), wanted);
                 holds.push(hold);
             }
@@ -1510,7 +1502,7 @@ async fn the_best_seats_rushed_on_three_servers_go_side_by_side_once_each() {
     let reserved = Arc::new(reserved);
     let results = race(&cluster, 100, |_| {
         let reserved = Arc::clone(&reserved);
-        Box::pin(async move { Tickets::hold(&reserved, 2).await })
+        Box::pin(async move { reserved.hold(2).await })
     })
     .await;
     let (holds, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
@@ -1594,7 +1586,7 @@ async fn seated_and_standing_holds_on_three_servers_share_a_pool_and_keep_every_
         let (types, buyers) = (Arc::clone(&types), Arc::clone(&buyers));
         let (ticket_type, quantity, buyer) = ask(i);
         Box::pin(async move {
-            let hold = Tickets::hold(&types[ticket_type], quantity);
+            let hold = types[ticket_type].hold(quantity);
             match buyer {
                 Some(buyer) => hold.for_user(&buyers[buyer]).await,
                 None => hold.await,
@@ -1674,7 +1666,7 @@ async fn seats_the_sweepers_release_on_every_server_are_held_again_once() {
             let reserved = common::seated(2, 10).await.1;
             let mut old = Vec::new();
             for _ in 0..10 {
-                let hold = Tickets::hold(&reserved, 2).await.unwrap();
+                let hold = reserved.hold(2).await.unwrap();
                 run_out(hold.id).await;
                 old.push(hold.id);
             }
@@ -1690,7 +1682,7 @@ async fn seats_the_sweepers_release_on_every_server_are_held_again_once() {
                 return None;
             }
             for _ in 0..500 {
-                match Tickets::hold(&reserved, 1).await {
+                match reserved.hold(1).await {
                     Ok(hold) => return Some(hold),
                     Err(error) if error.is_sold_out() => {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1737,7 +1729,7 @@ async fn seats_released_on_every_server_go_to_the_waitlist_side_by_side_and_to_b
                     .await
                     .unwrap()
                 {
-                    holds.push(Tickets::hold_seats(&reserved, [seat]).await.unwrap());
+                    holds.push(reserved.hold_seats([seat]).await.unwrap());
                 }
                 // Every other seat comes back, so none is beside another, and the line waits
                 // for pairs...
@@ -1763,7 +1755,7 @@ async fn seats_released_on_every_server_go_to_the_waitlist_side_by_side_and_to_b
                     return None;
                 }
                 for _ in 0..20 {
-                    match Tickets::hold(&reserved, 1).await {
+                    match reserved.hold(1).await {
                         Ok(hold) => return Some(hold),
                         Err(error) if error.is_sold_out() => {
                             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1780,7 +1772,7 @@ async fn seats_released_on_every_server_go_to_the_waitlist_side_by_side_and_to_b
                 let mut all: Vec<Hold> = results.into_iter().flatten().collect();
                 for user in &waiting {
                     for offer in user.holds().await.unwrap() {
-                        let pair = offer.seats().await.unwrap();
+                        let pair = offer.seats().get().await.unwrap();
                         assert_eq!(pair[0].position + 1, pair[1].position, "side by side");
                         all.push(offer);
                     }
@@ -1799,7 +1791,7 @@ async fn a_late_payment_and_a_new_buyer_racing_for_its_seats_sell_them_once() {
             .on(0, async || {
                 let (_concert, reserved, stalls) = common::seated(1, 2).await;
                 let seats: Vec<i64> = stalls.seats().pluck(Seat::id).await.unwrap();
-                let hold = Tickets::hold_seats(&reserved, seats.clone()).await.unwrap();
+                let hold = reserved.hold_seats(seats.clone()).await.unwrap();
                 let session = hold.checkout().await.unwrap().session_id;
                 run_out(hold.id).await;
                 (reserved, hold, session, seats)
@@ -1811,7 +1803,7 @@ async fn a_late_payment_and_a_new_buyer_racing_for_its_seats_sell_them_once() {
             cluster.on(1, async || gateway.pay(&session).await.unwrap()),
             cluster.on(2, async || {
                 for _ in 0..50 {
-                    match Tickets::hold_seats(&reserved, seats.clone()).await {
+                    match reserved.hold_seats(seats.clone()).await {
                         Ok(hold) => return Some(hold),
                         Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
                     }
@@ -1866,7 +1858,7 @@ async fn a_seat_refunded_on_one_server_is_held_again_once_on_the_others() {
         let (reserved, ticket) = cluster
             .on(0, async || {
                 let reserved = common::seated(1, 3).await.1;
-                let hold = Tickets::hold(&reserved, 3).await.unwrap();
+                let hold = reserved.hold(3).await.unwrap();
                 let order = common::buy(&cluster, &hold).await.order;
                 let ticket = order
                     .tickets()
@@ -1888,7 +1880,7 @@ async fn a_seat_refunded_on_one_server_is_held_again_once_on_the_others() {
                     return None;
                 }
                 for _ in 0..50 {
-                    match Tickets::hold_seats(&reserved, [seat]).await {
+                    match reserved.hold_seats([seat]).await {
                         Ok(hold) => return Some(hold),
                         Err(error) if error.is_seat_taken() || error.is_sold_out() => {
                             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -2326,10 +2318,7 @@ async fn one_admission_used_on_three_servers_at_once_never_holds_more_than_its_q
             } else {
                 &*reserved
             };
-            Tickets::hold(ticket_type, 1)
-                .for_user(buyer)
-                .admission(token)
-                .await
+            ticket_type.hold(1).for_user(buyer).admission(token).await
         }) as std::pin::Pin<Box<dyn Future<Output = laravel::Result<Hold>> + Send>>
     };
 
@@ -2444,14 +2433,9 @@ async fn holds_without_an_admission_take_nothing_of_a_sale_behind_a_waiting_room
                 &*reserved
             };
             let hold = match i % 3 {
-                0 => {
-                    Tickets::hold(ticket_type, 1)
-                        .for_user(buyer)
-                        .admission(token)
-                        .await
-                }
-                1 => Tickets::hold(ticket_type, 1).for_user(buyer).await,
-                _ => Tickets::hold(ticket_type, 1).await,
+                0 => ticket_type.hold(1).for_user(buyer).admission(token).await,
+                1 => ticket_type.hold(1).for_user(buyer).await,
+                _ => ticket_type.hold(1).await,
             };
             (i % 3, hold.map(|hold| hold.quantity))
         })
@@ -2525,20 +2509,13 @@ async fn admissions_and_turns_keep_the_databases_time_whatever_the_servers_clock
         .await;
     cluster
         .on(1, async || {
-            let _hold = Tickets::hold(&ga, 1)
-                .for_user(buyer)
-                .admission(&token)
-                .await
-                .unwrap();
+            let _hold = ga.hold(1).for_user(buyer).admission(&token).await.unwrap();
         })
         .await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
     cluster
         .on(2, async || {
-            let late = Tickets::hold(&ga, 1)
-                .for_user(buyer)
-                .admission(&token)
-                .await;
+            let late = ga.hold(1).for_user(buyer).admission(&token).await;
             assert!(late.unwrap_err().is_admission_expired());
             assert_eq!(
                 concert.waiting_room().admission(buyer).await.unwrap(),
@@ -2634,9 +2611,9 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
             let (ticket_types, bundles, buyers) = &*shared;
             let buyer = &buyers[i % buyers.len()];
             let hold = match i % 5 {
-                0..3 => Tickets::hold_bundle(&bundles[i % 5], 1 + i64::from(i % 2 == 0)),
-                3 => Tickets::hold(&ticket_types[0], 1),
-                _ => Tickets::hold(&ticket_types[2], 1),
+                0..3 => (bundles[i % 5]).hold(1 + i64::from(i % 2 == 0)),
+                3 => ticket_types[0].hold(1),
+                _ => ticket_types[2].hold(1),
             };
             let hold = if i % 3 == 0 {
                 hold.await
@@ -2772,7 +2749,7 @@ async fn a_batch_of_bundle_holds_gives_each_every_part_or_none_in_the_order_they
         );
         holds.push(tokio::spawn(async move {
             app.scope(async || {
-                let hold = Tickets::hold_bundle(&bundle, quantity);
+                let hold = bundle.hold(quantity);
                 match buyer {
                     Some(buyer) => hold.for_user(&buyers[buyer]).await,
                     None => hold.await,
@@ -2902,8 +2879,7 @@ async fn a_batch_of_bundle_holds_shares_out_a_pool_its_ticket_types_share_as_if_
     for _ in 0..4 {
         let (app, both) = (cluster.apps[0].clone(), Arc::clone(&both));
         holds.push(tokio::spawn(async move {
-            app.scope(async || Tickets::hold_bundle(&both, 1).await)
-                .await
+            app.scope(async || both.hold(1).await).await
         }));
         // So they reach the writer in this order, with room for a slow runner...
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2953,7 +2929,7 @@ async fn the_sweeper_on_every_server_ends_each_bundle_hold_and_all_its_parts_onc
         .on(0, async || {
             let (_concert, weekend, ticket_types) = common::weekend(40, 40).await;
             for _ in 0..20 {
-                let hold = Tickets::hold_bundle(&weekend, 2).await.unwrap();
+                let hold = weekend.hold(2).await.unwrap();
                 run_out(hold.id).await;
             }
             ticket_types
@@ -2991,7 +2967,7 @@ async fn a_late_bundle_payment_and_a_buyer_racing_for_one_of_its_parts_sell_it_o
         let (ticket_types, hold, session) = cluster
             .on(0, async || {
                 let (_concert, weekend, ticket_types) = common::weekend(10, 1).await;
-                let hold = Tickets::hold_bundle(&weekend, 1).await.unwrap();
+                let hold = weekend.hold(1).await.unwrap();
                 let session = hold.checkout().await.unwrap().session_id;
                 run_out(hold.id).await;
                 (ticket_types, hold, session)
@@ -3004,7 +2980,7 @@ async fn a_late_bundle_payment_and_a_buyer_racing_for_one_of_its_parts_sell_it_o
             cluster.on(1, async || gateway.pay(&session).await.unwrap()),
             cluster.on(2, async || {
                 for _ in 0..50 {
-                    match Tickets::hold(parking, 1).await {
+                    match parking.hold(1).await {
                         Ok(hold) => return Some(hold),
                         Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
                     }
@@ -3048,7 +3024,7 @@ async fn tickets_of_one_bundle_refunded_on_two_servers_refund_it_once() {
         let (ticket_types, order, tickets) = cluster
             .on(0, async || {
                 let (_concert, weekend, ticket_types) = common::weekend(10, 10).await;
-                let hold = Tickets::hold_bundle(&weekend, 2).await.unwrap();
+                let hold = weekend.hold(2).await.unwrap();
                 let order = common::buy(&cluster, &hold).await.order;
                 let tickets = order
                     .tickets()
@@ -3126,9 +3102,9 @@ async fn an_admission_on_three_servers_holds_bundles_and_tickets_within_its_quan
             let (weekend, ticket_types, buyers, tokens) = &*shared;
             let (buyer, token) = (&buyers[i % 6], &tokens[i % 6]);
             let hold = if i / 6 < 2 {
-                Tickets::hold_bundle(weekend, 1)
+                weekend.hold(1)
             } else {
-                Tickets::hold(&ticket_types[0], 1)
+                ticket_types[0].hold(1)
             };
             let hold = hold.for_user(buyer).admission(token).await;
             if let (Ok(hold), true) = (&hold, i % 4 == 0) {
@@ -3433,8 +3409,8 @@ async fn rush_of_buyers(tickets: i64, buyers: usize, sale: Sale, batching: bool,
                 (Arc::clone(&sold), Arc::clone(&users), Arc::clone(&tokens));
             Box::pin(async move {
                 let mut hold = match &sold.1 {
-                    Some(bundle) => Tickets::hold_bundle(bundle, 1),
-                    None => Tickets::hold(&sold.0[0], 1),
+                    Some(bundle) => bundle.hold(1),
+                    None => sold.0[0].hold(1),
                 }
                 .expires_in(10.minutes());
                 if who != Buyers::Guests {

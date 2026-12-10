@@ -1,75 +1,28 @@
 use laravel::db::{self, col};
 use serde::Serialize;
 
-use crate::models::hold::{self, HoldRecord, HoldRequest, HoldStatus};
+use crate::models::hold::{self, HoldRecord, HoldStatus};
 use crate::models::ticket;
 use crate::{
-    Bundle, Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError,
-    WaitlistEntry, WaitlistStatus, payments,
+    Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError, WaitlistEntry,
+    WaitlistStatus, payments,
 };
 
-/// Where ticketing starts: holds, the sweeper and stats. A check-in starts at its event, with
-/// [`Event::check_in`].
+/// The work that isn't any one model's: the sweeper and stats. A hold starts at its ticket type
+/// or bundle, with [`TicketType::hold`], [`TicketType::hold_seats`] and [`Bundle::hold`](crate::Bundle::hold), and a
+/// check-in at its event, with [`Event::check_in`].
 ///
 /// ```no_run
-/// use laravel::prelude::*;
 /// use laravel_ticketing::Tickets;
 ///
-/// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
-/// let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+/// # async fn example(concert: laravel_ticketing::Event) -> laravel::Result<()> {
 /// let sweep = Tickets::sweep().await?;
+/// let stats = Tickets::stats(&concert).await?;
 /// # Ok(()) }
 /// ```
 pub struct Tickets;
 
 impl Tickets {
-    /// Start holding `quantity` of the ticket type. Awaiting it takes the stock in one
-    /// conditional update, or fails with [`Error::SoldOut`](crate::Error::SoldOut), so no number
-    /// of buyers on any number of servers takes more than there is.
-    ///
-    /// ```no_run
-    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold(&ga, 2).await?;
-    /// # Ok(()) }
-    /// ```
-    pub const fn hold(ticket_type: &TicketType, quantity: i64) -> HoldRequest<'_> {
-        HoldRequest::new(ticket_type, quantity)
-    }
-
-    /// Start holding these seats of a ticket type with seats, by their ids, as the seat map gives
-    /// them: one ticket each. Awaiting it holds every one of them or none, and fails with
-    /// [`Error::SeatTaken`](crate::Error::SeatTaken), naming the seats another buyer has, on any
-    /// number of servers.
-    ///
-    /// ```no_run
-    /// # async fn example(reserved: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold_seats(&reserved, [12, 13]).for_user(&user).await?;
-    /// # Ok(()) }
-    /// ```
-    pub fn hold_seats(
-        ticket_type: &TicketType,
-        seats: impl IntoIterator<Item = i64>,
-    ) -> HoldRequest<'_> {
-        HoldRequest::of_seats(ticket_type, seats)
-    }
-
-    /// Start holding `quantity` of a bundle: every ticket type in it, as many of each as the
-    /// bundle has, times `quantity`. Awaiting it holds all of them or none, each as a hold of its
-    /// ticket type would, with its limits, seats picked best first and the buyer's admission, and
-    /// fails with the refusal of the first that can't be held, such as
-    /// [`Error::SoldOut`](crate::Error::SoldOut) naming the ticket type that ran out. Checkout
-    /// charges the bundle's price.
-    ///
-    /// ```no_run
-    /// # async fn example(weekend: laravel_ticketing::Bundle, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold_bundle(&weekend, 2).for_user(&user).await?;
-    /// let checkout = hold.checkout().await?;
-    /// # Ok(()) }
-    /// ```
-    pub const fn hold_bundle(bundle: &Bundle, quantity: i64) -> HoldRequest<'_> {
-        HoldRequest::of_bundle(bundle, quantity)
-    }
-
     /// Do the work that time and failures leave: expire holds whose time is up, handle webhooks
     /// that failed, send refunds the gateway refused, and issue tickets a crash left unissued.
     /// The scheduler runs it every minute, and `ticketing:sweep` now. It's safe on every server
@@ -193,6 +146,7 @@ const ROUNDS: usize = 50;
 
 /// What a sweep did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Sweep {
     /// Holds whose time was up, ended by this sweep.
     pub expired_holds: u64,
@@ -206,6 +160,7 @@ pub struct Sweep {
 
 /// A ticket type's or pool's stock, for [`Tickets::stats`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Stats {
     pub name: String,
     /// Whether this is a pool rather than a ticket type.

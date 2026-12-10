@@ -16,6 +16,7 @@ use crate::{Money, TicketType};
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_price_tiers")]
+#[non_exhaustive]
 pub struct PriceTier {
     pub id: i64,
     pub ticket_type_id: i64,

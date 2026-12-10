@@ -12,6 +12,7 @@ use laravel::time::ExactDuration;
 /// let hold_for = laravel::config().section::<TicketingConfig>().hold_for;
 /// ```
 #[derive(Clone, Section)]
+#[non_exhaustive]
 pub struct TicketingConfig {
     /// How long a hold lasts when it doesn't say, read in minutes from `TICKETING_HOLD_MINUTES`.
     #[env("TICKETING_HOLD_MINUTES", minutes, default = 10)]

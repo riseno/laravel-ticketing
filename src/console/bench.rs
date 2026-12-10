@@ -4,7 +4,7 @@ use laravel::console::{Console, clap};
 use laravel::prelude::*;
 
 use crate::services::tickets;
-use crate::{Error, Event, Money, TicketType, Tickets};
+use crate::{Error, Event, Money, TicketType};
 
 /// Race buyers for a new event's tickets, report holds per second, and check none were
 /// oversold. It writes to the database it runs on, then deletes its event.
@@ -80,6 +80,7 @@ impl BenchCommand {
 /// What [`bench`] measured.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct BenchReport {
     pub attempts: usize,
     pub held: i64,
@@ -112,20 +113,14 @@ pub async fn bench(
 ) -> laravel::Result<BenchReport> {
     let started = Instant::now();
     let outcomes = laravel::task::map(0..buyers, concurrency.max(1), async |_| {
-        Ok::<_, laravel::Error>(
-            match Tickets::hold(ticket_type, 1).expires_in(10.minutes()).await {
-                Ok(_hold) => 0,
-                Err(error)
-                    if matches!(Error::from_laravel(&error), Some(Error::SoldOut { .. })) =>
-                {
-                    1
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "A bench hold failed");
-                    2
-                }
-            },
-        )
+        Ok::<_, laravel::Error>(match ticket_type.hold(1).expires_in(10.minutes()).await {
+            Ok(_hold) => 0,
+            Err(error) if matches!(Error::from_laravel(&error), Some(Error::SoldOut { .. })) => 1,
+            Err(error) => {
+                tracing::warn!(%error, "A bench hold failed");
+                2
+            }
+        })
     })
     .await?;
     Ok(BenchReport {

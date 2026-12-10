@@ -84,6 +84,20 @@ impl Stripe {
     }
 }
 
+/// When the session closes, in seconds since the epoch: when the hold runs out, but Stripe wants
+/// 30 minutes to a day from when the session opens. Counted from when the order was made, so
+/// that a retry with the order's idempotency key sends Stripe the same value, as a key must,
+/// leaving ten minutes for the retry; an order older than that, which Stripe can't have opened a
+/// session for in time, counts from now.
+fn expires_at(request: &CheckoutRequest) -> i64 {
+    const MINUTE: i64 = 60;
+    let made = request.order.created_at.as_second();
+    let now = laravel::now().timestamp().as_second();
+    let soonest = (made + 40 * MINUTE).max(now + 31 * MINUTE);
+    let latest = (made + 24 * 60 * MINUTE - MINUTE).max(soonest);
+    request.expires_at.as_second().clamp(soonest, latest)
+}
+
 fn field(name: &str, value: impl ToString) -> (String, String) {
     (name.to_owned(), value.to_string())
 }
@@ -114,6 +128,7 @@ impl PaymentGateway for Stripe {
             field("client_reference_id", order.id),
             field(&format!("metadata[{ORDER}]"), order.id),
             field(&format!("payment_intent_data[metadata][{ORDER}]"), order.id),
+            field("expires_at", expires_at(request)),
             field("line_items[0][quantity]", quantity),
             field("line_items[0][price_data][currency]", &order.total.currency),
             field("line_items[0][price_data][unit_amount]", unit_amount),

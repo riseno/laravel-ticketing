@@ -39,12 +39,13 @@ pub enum TicketStatus {
 /// use laravel_ticketing::HasTickets;
 ///
 /// # async fn example(user: impl HasTickets, friend: impl HasTickets) -> laravel::Result<()> {
-/// let tickets = user.tickets().await?;
+/// let tickets = user.tickets().get().await?;
 /// let payload = tickets[0].qr_code()?;
 /// let moved = tickets[0].transfer_to(&friend).await?;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_tickets")]
+#[non_exhaustive]
 pub struct Ticket {
     pub id: i64,
     pub order_id: i64,

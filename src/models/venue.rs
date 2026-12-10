@@ -16,6 +16,7 @@ use crate::Section;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_venues")]
+#[non_exhaustive]
 pub struct Venue {
     pub id: i64,
     pub name: String,

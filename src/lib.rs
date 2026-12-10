@@ -1,7 +1,7 @@
 //! Ticketing for Laravel Rust, where the business defines what a ticket is.
 //!
 //! [`Event`]s, [`TicketType`]s, shared [`Pool`]s, [`PriceTier`]s and [`PromoCode`]s are models,
-//! created with the framework's builders. [`Tickets::hold`] sets stock aside for a buyer in one
+//! created with the framework's builders. [`TicketType::hold`] sets stock aside for a buyer in one
 //! conditional update, [`Hold::checkout`] opens a Stripe Checkout Session, Stripe's signed webhook
 //! settles the [`Order`] and issues [`Ticket`]s with HMAC-signed QR codes, and
 //! [`Event::check_in`] admits each ticket once. [`Venue`]s laid out in [`Section`]s and rows of
@@ -29,7 +29,7 @@
 //!     .capacity(500)
 //!     .price(Money::usd(4900))
 //!     .await?;
-//! let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+//! let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 //! let checkout = hold.checkout().with_promo("EARLY").await?;
 //! // Send the buyer to checkout.url; Stripe's webhook issues the tickets.
 //! # Ok(()) }
@@ -46,6 +46,7 @@ mod money;
 mod payments;
 mod service_provider;
 mod services;
+pub mod testing;
 
 pub use async_trait::async_trait;
 #[cfg(feature = "stripe")]
@@ -66,7 +67,7 @@ pub use models::{
     AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, HasTickets, Hold,
     HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode,
     Refund, RefundRequest, RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus,
-    TicketType, Unpaid, Venue, WaitlistEntry, WaitlistStatus,
+    TicketType, Unpaid, UserKey, Venue, WaitlistEntry, WaitlistStatus,
 };
 pub use money::Money;
 pub use payments::{

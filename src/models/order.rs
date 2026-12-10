@@ -44,6 +44,7 @@ pub enum OrderStatus {
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_orders")]
+#[non_exhaustive]
 pub struct Order {
     pub id: i64,
     pub hold_id: i64,

@@ -40,7 +40,7 @@ impl HasTickets for User {}
 pub struct Cluster {
     pub apps: Vec<Application>,
     pub gateway: FakeGateway,
-    url: String,
+    pub url: String,
     database: Database,
 }
 
@@ -161,6 +161,27 @@ pub fn configure(url: &str, gateway: FakeGateway) -> ApplicationBuilder {
         .with_migrations(migrations())
 }
 
+/// An instance on the cluster's database with Stripe for its gateway, as `STRIPE_SECRET` makes
+/// it, in `env`.
+pub fn with_stripe(cluster: &Cluster, env: &str) -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", cluster.url.as_str()),
+            ("DB_MAX_CONNECTIONS", "4"),
+            ("APP_KEY", APP_KEY),
+            ("APP_URL", "http://tickets.test"),
+            ("APP_ENV", env),
+            ("STRIPE_SECRET", "sk_test_123"),
+            ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
+        ])
+        .with_providers(|providers| {
+            providers.add(TicketingServiceProvider::new());
+        })
+        .with_migrations(migrations())
+        .create()
+}
+
 /// `n` instances on a new, migrated database.
 pub async fn cluster(n: usize) -> Cluster {
     cluster_with(n, |builder, _| builder).await
@@ -262,6 +283,7 @@ pub async fn seat(section: &Section, row: &str, number: &str) -> Seat {
 /// Each seat's labels a hold has, in order.
 pub async fn labels(hold: &Hold) -> Vec<String> {
     hold.seats()
+        .get()
         .await
         .unwrap()
         .into_iter()

@@ -41,7 +41,7 @@ const CHUNK: usize = 500;
 ///
 /// concert.waiting_room().join(&user).await?;
 /// if let Some(Admission::Admitted { token, .. }) = concert.waiting_room().admission(&user).await? {
-///     let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?;
+///     let hold = ga.hold(2).for_user(&user).admission(&token).await?;
 /// }
 /// # Ok(()) }
 /// ```
@@ -466,7 +466,7 @@ pub(crate) fn verify(event: i64, user: Option<i64>, token: &str) -> laravel::Res
     }
     if holder.parse().ok() != user {
         return Err(invalid(
-            "it was given to another buyer; hold with `.for_user(&user)` for the buyer who joined",
+            "it was given to another buyer; hold for the buyer who joined",
         ));
     }
     entry

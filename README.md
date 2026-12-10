@@ -46,7 +46,13 @@ Register the provider, implement `HasTickets` for your user, then run `migrate`:
 impl laravel_ticketing::HasTickets for User {}
 ```
 
-The provider adds the `ticketing_*` tables, the Stripe webhook route, the `ticketing:*` commands, the sweeper every minute, the outbox's publisher, and the waiting rooms' batches. The default `stripe` feature brings Stripe; without `STRIPE_SECRET` the application uses the fake gateway, which refuses to start in production.
+The `User` that `laravel new` generates, keyed by a `u64`, works as it is, and so does one keyed by an `i64`. The package's rows keep the user's id as an `i64`, `user.ticketing_id()`, so compare a hold's or a ticket's `user_id` with that.
+
+The provider adds the `ticketing_*` tables, the Stripe webhook route, the `ticketing:*` commands, the sweeper every minute, the outbox's publisher, and the waiting rooms' batches. Its migrations are named `0001_01_02_*`, so they run after the framework's own `0001_01_01_*` and before yours, whatever your migrations' dates, and yours may change the `ticketing_*` tables.
+
+The sweeper runs in the scheduler, so run `schedule:run` every minute from cron, or `schedule:work` in development: without it, a hold that ran out keeps its tickets from other buyers. The outbox's publisher and the waiting rooms' batches are ticks, which `serve` and `queue:work` run on their own.
+
+The default `stripe` feature brings Stripe. Without `STRIPE_SECRET` the application uses the fake gateway, which takes no money and refuses to start in production. Outside production, its checkout URL is a page the provider serves, `/ticketing/fake-checkout/{session}`, which shows the order and pays or cancels it, so a development server takes payments without Stripe's keys.
 
 ## At a glance
 
@@ -59,17 +65,17 @@ let ga = concert.ticket_types().create()
     .name("General admission").capacity(500).price(Money::usd(4900)).await?;
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
 
-let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
-let hold = Tickets::hold_seats(&reserved, seat_ids).for_user(&user).await?;       // or Err(SeatTaken)
-let map = concert.seat_map().await?;                           // JSON for a seat picker
+let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
+let hold = reserved.hold_seats(seat_ids).for_user(&user).await?;     // or Err(SeatTaken)
+let map = concert.seat_map().await?;                                 // JSON for a seat picker
 let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?; // then weekend.add(&ga)
-let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // every ticket type in it, or none
-let admission = concert.waiting_room().join(&user).await?;     // a fair place in line, then a token
-let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
-let checkout = hold.checkout().with_promo("EARLY").await?;    // a Stripe Checkout Session
+let hold = weekend.hold(2).for_user(&user).await?;                   // every ticket type in it, or none
+let admission = concert.waiting_room().join(&user).await?;           // a fair place in line, then a token
+let hold = ga.hold(2).for_user(&user).admission(&token).await?;      // or Err(AdmissionRequired)
+let checkout = hold.checkout().with_promo("EARLY").await?;           // a Stripe Checkout Session
 // Redirect to checkout.url. Stripe's webhook, at /stripe/webhook, issues the tickets.
 
-let tickets = user.tickets().await?;
+let tickets = user.tickets().get().await?;
 let payload = tickets[0].qr_code()?;                            // HMAC-signed
 tickets[0].transfer_to(&friend).await?;
 concert.check_in(&scanned).at_gate("A").await?;               // Err(AlreadyCheckedIn) the second time
@@ -77,7 +83,7 @@ tickets[1].refund().await?;                                     // one ticket, a
 order.refund().await?;                                          // everything left
 ga.waitlist().join(&user).await?;
 
-match Tickets::hold(&ga, 2).await {
+match ga.hold(2).await {
     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
     result => { /* ... */ }
 }
@@ -122,10 +128,10 @@ reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the f
 reserved.add_seats(&stalls).await?;                                     // the rest, at the type's
 
 let map = concert.seat_map().await?;                                    // return Json(map) to the seat picker
-let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).await?; // these seats, or Err(SeatTaken)
-let hold = Tickets::hold(&reserved, 2).for_user(&user).await?;                // the best 2 side by side
-let hold = Tickets::hold(&reserved, 2).accessible().await?;                   // with an accessible seat
-println!("{}", hold.seats().await?[0].label);                                 // "Stalls, row A, seat 12"
+let hold = reserved.hold_seats([a12, a13]).for_user(&user).await?;      // these seats, or Err(SeatTaken)
+let hold = reserved.hold(2).for_user(&user).await?;                     // the best 2 side by side
+let hold = reserved.hold(2).accessible().await?;                        // with an accessible seat
+println!("{}", hold.seats().get().await?[0].label);                     // "Stalls, row A, seat 12"
 ```
 
 - **The seat map** has the venue's sections, rows from the front and seats from the left, each with its id, label, `x` and `y`, whether it's accessible or a companion seat, and for this event its ticket type, price and status.
@@ -147,7 +153,7 @@ weekend.add(&saturday).await?;
 weekend.add(&sunday).await?;
 weekend.add(&parking).await?;                                         // one of each, unless .quantity(n)
 
-let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // all of it, or Err(SoldOut) naming what ran out
+let hold = weekend.hold(2).for_user(&user).await?;                    // all of it, or Err(SoldOut) naming what ran out
 let checkout = hold.checkout().with_promo("EARLY").await?;           // 2 × $129, less the code
 let refund = tickets[0].refund().await?;                             // the first weekend's three tickets
 ```
@@ -163,7 +169,7 @@ let refund = tickets[0].refund().await?;                             // the firs
 A hold sets stock aside for one buyer until it's paid for, released, or runs out.
 
 ```rust
-let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 println!("{} held until {}", hold.quantity, hold.expires_at);
 hold.release().await?; // or let it run out
 ```
@@ -172,7 +178,15 @@ The hold is one `UPDATE ... SET held = held + 2 WHERE capacity - sold - held >= 
 
 Without `expires_in`, a hold lasts `TICKETING_HOLD_MINUTES` (10). `user.holds()` lists a user's active holds.
 
-Every refusal is an `Error` whose message says what to do next. `error.is_sold_out()`, `error.is_user_limit_exceeded()`, `error.is_event_limit_exceeded()` and one check for each other refusal tell them apart, and `Error::from_laravel(&error)` gets the refusal back to match on its fields.
+Every refusal is an `Error`. `error.is_sold_out()`, `error.is_user_limit_exceeded()`, `error.is_event_limit_exceeded()` and one check for each other refusal tell them apart, and `Error::from_laravel(&error)` gets the refusal back to match on its fields.
+
+A refusal has two messages. Its `Display` is for you, and names the call to make next. `refusal.message()` is for the buyer, or for staff at the door, in plain words: show that one. A request that expects JSON gets the plain message, the refusal's code, and its fields, with the refusal's status:
+
+```json
+{"message": "Only 2 General admission tickets left.", "error": "sold_out", "ticket_type": "General admission", "requested": 3, "available": 2}
+```
+
+The code is the check's name without `is_`, and `refusal.code()` gives it. `SeatTaken` has the seats' labels, `AlreadyCheckedIn` its `at` and `gate`, and so on, as `docs/api.md` lists. The developer's message goes to the log at `debug`. A page gets the framework's error page for the status.
 
 ## Queue a rush
 
@@ -188,7 +202,7 @@ match concert.waiting_room().join(&user).await? {               // and again, as
     Admission::Expired => { /* their time ran out: joining again goes to the back */ }
     _ => {}                                                     // a state a later version adds
 }
-let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?;
+let hold = ga.hold(2).for_user(&user).admission(&token).await?;
 concert.waiting_room().close().await?;                          // the rush is over
 ```
 
@@ -209,6 +223,8 @@ return Ok(Redirect::to(checkout.url));
 ```
 
 - **Stripe** is the gateway when `STRIPE_SECRET` is set. Set `STRIPE_WEBHOOK_SECRET` and point an endpoint at `/stripe/webhook` (or `STRIPE_WEBHOOK_PATH`) for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `charge.refunded` and `refund.failed`. In test mode, `stripe listen --forward-to localhost:8000/stripe/webhook` prints the secret.
+- **The session closes with its hold**: checkout gives the gateway the hold's end as `expires_at`. Stripe keeps a session open for 30 minutes at least, so a shorter hold's session closes 40 minutes after its order was made, and the sweeper expires it sooner, when the hold runs out.
+- **Without Stripe's keys**, the fake gateway's page at `checkout.url` pays the session, or cancels it, which gives the hold back, as Stripe's checkout would. It isn't routed in production, or with any other gateway.
 - **Idempotent both ways**: a repeat checkout of a hold, or of an `.idempotency_key(..)`, returns the same order and session, and every call to Stripe carries a key of the order's. A signed-in buyer's keys are their own, so another buyer can't take one from them. Each webhook is stored once under Stripe's event id, so a repeat does nothing.
 - **Only its own sessions**: the webhook settles a session only when the package opened it, which names its order in the session's metadata. A Payment Link's `client_reference_id`, which a buyer can set in its URL, pays nothing, and an event of an account connected to the platform is ignored. Give each application its own Stripe account, as two that share one would each see the other's sessions.
 - **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there and the buyer's limits and admission allow them, as a hold would now. When they don't, it's refunded automatically, with `refund_reason = "payment_after_expiry"`. Stripe's delayed methods, such as SEPA and ACH debits, pay late as a rule.
@@ -222,7 +238,7 @@ return Ok(Redirect::to(checkout.url));
 Tickets are issued when the order is paid, each with a code that a signed QR payload carries.
 
 ```rust
-for ticket in user.tickets().await? {
+for ticket in user.tickets().get().await? { // a query, as order.tickets() and hold.seats() are
     let payload = ticket.qr_code()?; // "T1.{id}.{code}.{hmac}": draw it as a QR code
 }
 let ticket = ticket.transfer_to(&friend).await?; // the old payload stops working
@@ -281,19 +297,29 @@ Stock comes back when a hold expires or is released, or an order is refunded or 
 
 ## React to what happened
 
-The domain events are written to an outbox in the transaction that made the change, and published as Laravel events.
+The domain events are written to an outbox in the transaction that made the change, and published as Laravel events. This emails a buyer their tickets once their order is paid:
 
 ```rust
+use laravel::event::listener;
+use laravel_ticketing::prelude::*;
+use laravel_ticketing::{Inbox, OrderPaid};
+
 #[listener(queued)]
-async fn email_ticket(issued: Event<TicketIssued>) -> laravel::Result<()> {
-    Inbox::once("email-ticket", &issued.id, async || {
-        // Email ticket issued.ticket_id...
+async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Result<()> {
+    Inbox::once("email-tickets", &paid.id, async || {
+        let order = Order::find_or_fail(paid.order_id).await?;
+        for ticket in order.tickets().get().await? {
+            // Attach ticket.qr_code()? to the email...
+        }
         Ok(())
     })
     .await?;
     Ok(())
 }
 ```
+
+- **The listener names `laravel::event::Event` in full**, because the prelude's `Event` is the package's model, the event tickets are sold for. Importing both under one name doesn't compile, so a file that uses the model writes the framework's event wrapper out.
+- **An order's tickets exist when `OrderPaid` is published** for a payment through the gateway's webhook, or a free checkout: they're issued in the transaction that settles the payment. A box office's `hold.pay(..)` is settled first and issued by `.issue()` in a transaction of its own, so a listener there may find none yet; its `TicketIssued` events come with them.
 
 `TicketsHeld`, `HoldExpired`, `HoldReleased`, `OrderPaid`, `TicketIssued`, `TicketTransferred`, `TicketCheckedIn`, `RefundIssued`, `RefundFailed`, `OrderRefunded`, `OrderCancelled`, `WaitlistOffered` and `WaitingRoomAdmitted` each carry an `id`. A tick publishes them every second on every server and queue worker, and `ticketing:outbox:publish` does it once. A crash between the commit and the publish leaves the row to publish later, so nothing is lost; a crash between the publish and its mark publishes it again, so delivery is at least once, and `Inbox::once` makes a consumer act on each id once.
 
@@ -323,7 +349,7 @@ The database is the only thing servers share, so any of them can serve any reque
 | Sweepers and publishers on every server | each row claimed by a conditional update with a lease, and found with `FOR UPDATE SKIP LOCKED` on PostgreSQL and MySQL |
 | Clock skew | expiry written and compared with the database's clock |
 
-`ticketing:sweep` runs every minute in the scheduler. It's safe on every server at once, so it doesn't need `on_one_server`. A server that stops mid-checkout leaves its hold and order in the database: the buyer's retry on another server finds the order and the same Stripe session, and Stripe's webhook names the order even if the session's id was never saved.
+`ticketing:sweep` runs every minute in the scheduler, so `schedule:run` or `schedule:work` must run, as the install section says. It's safe on every server at once, so it doesn't need `on_one_server`. A server that stops mid-checkout leaves its hold and order in the database: the buyer's retry on another server finds the order and the same Stripe session, and Stripe's webhook names the order even if the session's id was never saved.
 
 `TICKETING_BATCH_HOLDS=true` funnels each server's holds of a ticket type through one task that writes up to 64 at once: one conditional `UPDATE` takes the stock for the whole batch, and the holds, their seats and their events are one statement each. When the stock runs out in a batch, what's left goes to its holds in the order they came: a hold that doesn't fit is `SoldOut` without stopping a smaller one behind it, and each hold's limits per user are still its own. A hold made without it is a batch of one, through the same code, so servers with it on and off can share a database.
 
@@ -350,10 +376,10 @@ The package decides what's true of a sale: stock, limits, statuses and signature
 
 | Call | Check first |
 | --- | --- |
-| `Hold::find_active(id)`, then `checkout()` or `release()` | `hold.user_id == Some(user.id)`. A guest's hold has no user, so keep its id in the guest's session rather than taking one from the request |
-| `ticket.qr_code()`, `ticket.transfer_to(&friend)` | `ticket.user_id == Some(user.id)` |
-| `entry.hold()` of a waitlist entry | `entry.user_id == user.id` |
-| A buyer's own `order.refund()` or `ticket.refund()` | `order.user_id == Some(user.id)`, and leave out tickets they gave away: a refund voids a transferred ticket and pays its buyer back |
+| `Hold::find_active(id)`, then `checkout()` or `release()` | `hold.user_id == Some(user.ticketing_id())`. A guest's hold has no user, so keep its id in the guest's session rather than taking one from the request |
+| `ticket.qr_code()`, `ticket.transfer_to(&friend)` | `ticket.user_id == Some(user.ticketing_id())` |
+| `entry.hold()` of a waitlist entry | `entry.user_id == user.ticketing_id()` |
+| A buyer's own `order.refund()` or `ticket.refund()` | `order.user_id == Some(user.ticketing_id())`, and leave out tickets they gave away: a refund voids a transferred ticket and pays its buyer back |
 | `hold.pay(..)`, `order.cancel()`, refunds for others, `event.check_in(..)`, `Tickets::stats(..)` and the `ticketing:*` commands | Staff only |
 | `.for_user(&user)`, `waiting_room().join(&user)`, `waitlist().join(&user)` | The signed-in user, never an id the request names |
 | `.expires_in(..)`, `.success_url(..)`, `.cancel_url(..)` | Your own values, never the request's: a buyer would hold for a year, or be sent elsewhere after paying |
@@ -365,21 +391,48 @@ A few more things are yours to decide:
 
 ## Test your application
 
-`FakeGateway` stands in for Stripe, and its webhooks go through the same code a real payment does.
+`FakeGateway` stands in for Stripe, and its webhooks go through the same code a real payment does. Without `STRIPE_SECRET` in the test environment, the provider registered in `app::configure()` uses one, which a test resolves:
 
 ```rust
-let gateway = FakeGateway::new();
-let app = Application::configure()
-    .with_providers(|providers| providers.add(TicketingServiceProvider::new().gateway(gateway.clone())))
-    .create();
+#[laravel::test]
+async fn buying_a_ticket(app: Application) -> laravel::Result<()> {
+    let gateway = app.resolve::<FakeGateway>().await;
 
-let checkout = hold.checkout().await?;
-gateway.pay(&checkout.session_id).await?;              // checkout.session.completed
-Webhooks::receive(gateway.refunded_webhook(&id)).await?; // charge.refunded, in full
-assert_eq!(gateway.refunds().len(), 1);
+    let checkout = ga.hold(2).for_user(&user).await?.checkout().await?;
+    gateway.pay(&checkout.session_id).await?;                         // checkout.session.completed
+    Webhooks::receive(gateway.refunded_webhook(&checkout.session_id)).await?; // charge.refunded, in full
+    assert_eq!(user.tickets().count().await?, 0);
+    Ok(())
+}
 ```
 
-`gateway.fail(true)` makes every call fail, as an outage would, and `gateway.partly_refunded_webhook(&id, amount)` is a partial refund made in the dashboard. `sign_stripe_webhook` signs a recorded Stripe payload for the webhook route. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
+A test that builds its own application can share one fake between its instances: `TicketingServiceProvider::new().gateway(gateway.clone())`. `gateway.fail(true)` makes every call fail, as an outage would, and `gateway.partly_refunded_webhook(&id, amount)` is a partial refund made in the dashboard. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
+
+**Time.** Holds run out, refunds are sent again and waiting rooms let batches in by the database's clock. `refresh_database` runs each test in one transaction, which stops that clock (PostgreSQL's `now()` is the transaction's start), and `app.travel(..)` moves only the application's clock. `laravel_ticketing::testing::travel(span)` lets `span` pass for the package's timers instead, then the sweeper and the waiting room's turn do what they would:
+
+```rust
+let hold = ga.hold(2).expires_in(10.minutes()).await?;
+testing::travel(11.minutes()).await?;
+assert_eq!(Tickets::sweep().await?.expired_holds, 1);  // its tickets are back on sale
+
+testing::travel(1.hours()).await?;                     // past a refund's back-off
+assert_eq!(Tickets::sweep().await?.refunds, 1);
+
+testing::travel(10.seconds()).await?;                  // a room's next turn, every 10 s
+WaitingRoom::admit().await?;                           // as the tick would
+```
+
+It moves each stored time the package compares with the clock back by `span`: holds' ends, refunds' and webhooks' back-offs, waiting rooms' openings and turns, admissions' ends, price tiers' and promo codes' windows. It's refused in production.
+
+**Stripe's webhook.** `sign_stripe_webhook(body, secret, timestamp)` signs a recorded Stripe payload for the route, with `STRIPE_WEBHOOK_SECRET` the test's. The package acts only on sessions it opened, which it names in their metadata, so a payload to replay needs it:
+
+| Event | Where the order is named |
+| --- | --- |
+| `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired` | `data.object.metadata.ticketing_order_id`, with the session's `id`, `payment_intent`, `payment_status` (`paid`), `amount_total` and `currency` |
+| `charge.refunded` | `data.object.metadata.ticketing_order_id`, which Stripe copies from the payment intent, with `payment_intent`, `amount_refunded` and `currency` |
+| `refund.failed` | `data.object.metadata.ticketing_order_id`, with the refund's `id` |
+
+The order's id is a string, as Stripe sends metadata, and an event with an `account` is ignored. `tests/webhooks/checkout.session.completed.json` in this repository is a recorded one.
 
 The package's own suite runs several `Application`s on one database, as separate servers: `cargo test` on SQLite, and on PostgreSQL or MySQL with `TEST_DATABASE_URL` and the driver's feature, as CI does.
 
@@ -393,7 +446,7 @@ cargo run --example ticketing-demo -- migrate
 cargo run --example ticketing-demo -- serve
 ```
 
-Open `http://localhost:8000`, sign in with a name, hold tickets, pay with the code `EARLY`, then paste a ticket's payload into the check-in page twice. For Stripe test mode, put `STRIPE_SECRET=sk_test_...` and `STRIPE_WEBHOOK_SECRET=whsec_...` in `.env`, and run `stripe listen --forward-to localhost:8000/stripe/webhook`.
+Open `http://localhost:8000`, sign in with a name, hold tickets, check out with the code `EARLY` and pay on the fake gateway's page, then paste a ticket's payload into the check-in page twice. For Stripe test mode, put `STRIPE_SECRET=sk_test_...` and `STRIPE_WEBHOOK_SECRET=whsec_...` in `.env`, and run `stripe listen --forward-to localhost:8000/stripe/webhook`.
 
 ## What isn't supported yet
 

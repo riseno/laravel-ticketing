@@ -43,6 +43,7 @@ pub enum RefundStatus {
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_refunds")]
+#[non_exhaustive]
 pub struct Refund {
     pub id: i64,
     pub order_id: i64,

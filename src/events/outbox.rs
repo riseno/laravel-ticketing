@@ -152,11 +152,11 @@ async fn claim(id: i64) -> laravel::Result<bool> {
 /// The consumer's side of at-least-once delivery: run work for an event once per consumer.
 ///
 /// ```no_run
-/// use laravel::event::{Event, listener};
+/// use laravel::event::listener;
 /// use laravel_ticketing::{Inbox, TicketIssued};
 ///
 /// #[listener(queued)]
-/// async fn email_ticket(issued: Event<TicketIssued>) -> laravel::Result<()> {
+/// async fn email_ticket(issued: laravel::event::Event<TicketIssued>) -> laravel::Result<()> {
 ///     Inbox::once("email-ticket", &issued.id, async || {
 ///         // Email ticket issued.ticket_id...
 ///         Ok(())

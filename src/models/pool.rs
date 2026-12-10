@@ -23,6 +23,7 @@ use crate::Event;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_pools")]
+#[non_exhaustive]
 pub struct Pool {
     pub id: i64,
     pub event_id: i64,

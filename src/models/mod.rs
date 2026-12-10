@@ -19,7 +19,7 @@ pub(crate) mod waitlist_entry;
 pub use bundle::{AddToBundle, Bundle, BundleItem};
 pub use event::Event;
 pub use event_seat::{AddSeats, EventSeat, SeatStatus};
-pub use has_tickets::HasTickets;
+pub use has_tickets::{HasTickets, UserKey};
 pub use hold::{Hold, HoldRecord, HoldRequest, HoldStatus, Paid, Unpaid};
 pub use order::{Order, OrderStatus};
 pub use pool::Pool;

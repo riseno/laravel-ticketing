@@ -22,6 +22,7 @@ use crate::{Bundle, Pool, PromoCode, TicketType, Venue};
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_events")]
+#[non_exhaustive]
 pub struct Event {
     pub id: i64,
     pub name: String,

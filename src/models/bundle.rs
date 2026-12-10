@@ -5,7 +5,7 @@ use laravel::db::{self, col, values};
 use laravel::model::{BelongsTo, BelongsToMany, join_row, model};
 use laravel::time::Timestamp;
 
-use crate::{Error, Event, Money, TicketType};
+use crate::{Error, Event, HoldRequest, Money, TicketType};
 
 const ITEMS: &str = "ticketing_bundle_items";
 
@@ -13,8 +13,7 @@ const ITEMS: &str = "ticketing_bundle_items";
 /// parking pass, dinner and a seat at the show. An add-on, such as parking or a T-shirt, is a
 /// ticket type with a capacity of its own, so it's sold in a bundle, alone, or both.
 ///
-/// [`Tickets::hold_bundle`](crate::Tickets::hold_bundle) holds every ticket type in it, or none,
-/// and checkout charges its price.
+/// [`hold`](Self::hold) holds every ticket type in it, or none, and checkout charges its price.
 ///
 /// ```no_run
 /// use laravel_ticketing::prelude::*;
@@ -24,10 +23,11 @@ const ITEMS: &str = "ticketing_bundle_items";
 /// weekend.add(&saturday).await?;
 /// weekend.add(&sunday).await?;
 /// weekend.add(&parking).await?;
-/// let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?;
+/// let hold = weekend.hold(2).for_user(&user).await?;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_bundles")]
+#[non_exhaustive]
 pub struct Bundle {
     pub id: i64,
     pub event_id: i64,
@@ -56,6 +56,7 @@ pub struct Bundle {
 /// # Ok(()) }
 /// ```
 #[join_row(table = "ticketing_bundle_items")]
+#[non_exhaustive]
 pub struct BundleItem {
     /// How many of the ticket type one bundle has.
     pub quantity: i64,
@@ -64,6 +65,23 @@ pub struct BundleItem {
 }
 
 impl Bundle {
+    /// Start holding `quantity` of the bundle: every ticket type in it, as many of each as the
+    /// bundle has, times `quantity`. Awaiting it holds all of them or none, each as a hold of its
+    /// ticket type would, with its limits, seats picked best first and the buyer's admission, and
+    /// fails with the refusal of the first that can't be held, such as
+    /// [`Error::SoldOut`] naming the ticket type that ran out. Checkout charges the bundle's
+    /// price.
+    ///
+    /// ```no_run
+    /// # async fn example(weekend: laravel_ticketing::Bundle, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
+    /// let hold = weekend.hold(2).for_user(&user).await?;
+    /// let checkout = hold.checkout().await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn hold(&self, quantity: i64) -> HoldRequest<'_> {
+        HoldRequest::of_bundle(self, quantity)
+    }
+
     /// Start putting a ticket type of the bundle's event in it, one in each bundle unless it
     /// says. Putting a ticket type in again changes how many.
     ///

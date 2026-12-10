@@ -1,11 +1,16 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use laravel::time::Timestamp;
 
 use super::{
     CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Received, Webhook, Webhooks,
 };
 use crate::{Error, Money, Order};
+
+/// Where the fake's checkout page is, outside production: `/{session}` shows the order, and
+/// `/{session}/pay` and `/{session}/cancel` pay or expire the session.
+pub(crate) const CHECKOUT: &str = "/ticketing/fake-checkout";
 
 /// A gateway that keeps everything in memory, for tests and for development without Stripe keys.
 /// Its sessions are paid with [`pay`](Self::pay), which sends the webhook a real payment would.
@@ -29,21 +34,24 @@ struct FakeState {
     refunds: Vec<FakeRefund>,
     expired: Vec<String>,
     failing: bool,
-    events: u64,
 }
 
 /// A checkout session the fake opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FakeSession {
     pub id: String,
     pub url: String,
     pub order_id: i64,
     pub amount: Money,
     pub idempotency_key: String,
+    /// When its hold runs out, as checkout asked.
+    pub expires_at: Timestamp,
 }
 
 /// A refund the fake made.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FakeRefund {
     pub id: String,
     pub order_id: i64,
@@ -129,14 +137,10 @@ impl FakeGateway {
     #[must_use]
     pub fn paid(&self, session_id: &str) -> Webhook {
         let session = self.session(session_id);
-        self.webhook(
-            "checkout.session.completed",
-            PaymentEvent::Paid {
-                session_id: session_id.to_owned(),
-                payment_id: Some(format!("pi_fake_{session_id}")),
-                order_id: session.as_ref().map(|session| session.order_id),
-                amount: session.map(|session| session.amount),
-            },
+        paid(
+            session_id,
+            session.as_ref().map(|session| session.order_id),
+            session.map(|session| session.amount),
         )
     }
 
@@ -149,13 +153,9 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn expired_webhook(&self, session_id: &str) -> Webhook {
-        let order_id = self.session(session_id).map(|session| session.order_id);
-        self.webhook(
-            "checkout.session.expired",
-            PaymentEvent::Expired {
-                session_id: session_id.to_owned(),
-                order_id,
-            },
+        expired(
+            session_id,
+            self.session(session_id).map(|session| session.order_id),
         )
     }
 
@@ -175,7 +175,7 @@ impl FakeGateway {
             .iter()
             .find(|session| session.id == session_id)
             .map(|session| session.amount.clone());
-        self.refund_webhook(session_id, paid)
+        refund_webhook(session_id, paid)
     }
 
     /// The `charge.refunded` webhook for the session's payment once `amount_refunded` of it has
@@ -191,17 +191,7 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn partly_refunded_webhook(&self, session_id: &str, amount_refunded: Money) -> Webhook {
-        self.refund_webhook(session_id, Some(amount_refunded))
-    }
-
-    fn refund_webhook(&self, session_id: &str, amount_refunded: Option<Money>) -> Webhook {
-        self.webhook(
-            "charge.refunded",
-            PaymentEvent::Refunded {
-                payment_id: format!("pi_fake_{session_id}"),
-                amount_refunded,
-            },
-        )
+        refund_webhook(session_id, Some(amount_refunded))
     }
 
     /// Pay the session: send its `checkout.session.completed` webhook.
@@ -226,17 +216,51 @@ impl FakeGateway {
             .find(|session| session.id == session_id)
             .cloned()
     }
+}
 
-    /// A webhook of `kind` with a new event id.
-    fn webhook(&self, kind: &str, event: PaymentEvent) -> Webhook {
-        let mut state = self.state();
-        state.events += 1;
-        Webhook {
-            id: format!("evt_fake_{}", state.events),
-            gateway: "fake".into(),
-            kind: kind.to_owned(),
-            event: Some(event),
-        }
+/// The `checkout.session.completed` webhook a payment of the session sends.
+pub(crate) fn paid(session_id: &str, order_id: Option<i64>, amount: Option<Money>) -> Webhook {
+    webhook(
+        "checkout.session.completed",
+        PaymentEvent::Paid {
+            session_id: session_id.to_owned(),
+            payment_id: Some(format!("pi_fake_{session_id}")),
+            order_id,
+            amount,
+        },
+    )
+}
+
+/// The `charge.refunded` webhook of the session's payment, `None` for all of it.
+fn refund_webhook(session_id: &str, amount_refunded: Option<Money>) -> Webhook {
+    webhook(
+        "charge.refunded",
+        PaymentEvent::Refunded {
+            payment_id: format!("pi_fake_{session_id}"),
+            amount_refunded,
+        },
+    )
+}
+
+/// The `checkout.session.expired` webhook of the session.
+pub(crate) fn expired(session_id: &str, order_id: Option<i64>) -> Webhook {
+    webhook(
+        "checkout.session.expired",
+        PaymentEvent::Expired {
+            session_id: session_id.to_owned(),
+            order_id,
+        },
+    )
+}
+
+/// A webhook of `kind` with a new event id: random, so a server started again, or another
+/// server, never sends an id the database has stored already.
+fn webhook(kind: &str, event: PaymentEvent) -> Webhook {
+    Webhook {
+        id: format!("evt_fake_{}", laravel::str::random(16)),
+        gateway: "fake".into(),
+        kind: kind.to_owned(),
+        event: Some(event),
     }
 }
 
@@ -261,7 +285,7 @@ impl PaymentGateway for FakeGateway {
         }
         let id = format!("cs_fake_{}", laravel::str::random(16));
         let url = format!(
-            "{}/ticketing/fake-checkout/{id}",
+            "{}{CHECKOUT}/{id}",
             laravel::config().app.url.trim_end_matches('/')
         );
         state.sessions.push(FakeSession {
@@ -270,6 +294,7 @@ impl PaymentGateway for FakeGateway {
             order_id: request.order.id,
             amount: request.order.total.clone(),
             idempotency_key: request.idempotency_key.clone(),
+            expires_at: request.expires_at,
         });
         Ok(GatewaySession { id, url })
     }

@@ -20,6 +20,7 @@ const SEATS: &str = "ticketing_seats";
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_sections")]
+#[non_exhaustive]
 pub struct Section {
     pub id: i64,
     pub venue_id: i64,

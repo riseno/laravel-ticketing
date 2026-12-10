@@ -37,6 +37,7 @@ pub enum WaitlistStatus {
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_waitlist_entries")]
+#[non_exhaustive]
 pub struct WaitlistEntry {
     pub id: i64,
     pub ticket_type_id: i64,

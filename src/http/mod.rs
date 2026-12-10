@@ -1,3 +1,4 @@
+pub(crate) mod fake_checkout;
 #[cfg(feature = "stripe")]
 mod stripe_webhook;
 

@@ -20,7 +20,7 @@ ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cut
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
 
 // A hold reserves stock in one conditional UPDATE, or fails with `Error::SoldOut`.
-let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 
 // Checkout creates the order and a Stripe Checkout Session, idempotently.
 let checkout = hold.checkout().with_promo("EARLY").await?;
@@ -28,7 +28,7 @@ redirect_to(&checkout.url);
 
 // Stripe's webhook (a route the provider registers) confirms payment and issues the tickets.
 
-let tickets = user.tickets().await?;
+let tickets = user.tickets().get().await?;
 let payload = tickets[0].qr_code();                    // HMAC-signed, for the QR image
 tickets[0].transfer_to(&friend).await?;
 Tickets::check_in(&scanned).at_gate("A").await?;      // Err(AlreadyCheckedIn { at, gate })
@@ -125,7 +125,7 @@ Drafted before the code.
 ```rust
 // Every refusal has a check on `laravel::Error`, from the prelude's `TicketingError`, so the
 // common case needs no `match`:
-match Tickets::hold(&ga, 2).for_user(&user).await {
+match ga.hold(2).for_user(&user).await {
     Err(error) if error.is_sold_out() => { /* offer the waitlist */ }
     Err(error) if error.is_event_limit_exceeded() => { /* "you have 8 for Rust Fest already" */ }
     result => { /* ... */ }
@@ -179,7 +179,7 @@ order.refunds().get().await?;                                  // every refund o
 ## Pass 2, step 2: one statement per batch
 
 Drafted before the code. Nothing changes for the caller: `TICKETING_BATCH_HOLDS=true` still turns
-the batcher on, it's still off by default, and `Tickets::hold(..)` reads the same either way.
+the batcher on, it's still off by default, and `ticket_type.hold(..)` reads the same either way.
 
 ```shell
 TICKETING_BATCH_HOLDS=true   # each server writes its holds of a ticket type in batches
@@ -236,10 +236,10 @@ reserved.add_seats(&stalls).await?;                                     // the r
 let map = concert.seat_map().await?; // `Json(map)` from a handler
 
 // Hold seats the buyer picked, all of them or none, or let the database pick the best.
-let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).await?; // or Err(SeatTaken)
-let hold = Tickets::hold(&reserved, 2).for_user(&user).await?;                // the best 2 side by side
-let hold = Tickets::hold(&reserved, 2).accessible().await?;                   // with an accessible seat
-for seat in hold.seats().await? {
+let hold = reserved.hold_seats([a12, a13]).for_user(&user).await?; // or Err(SeatTaken)
+let hold = reserved.hold(2).for_user(&user).await?;                // the best 2 side by side
+let hold = reserved.hold(2).accessible().await?;                   // with an accessible seat
+for seat in hold.seats().get().await? {
     println!("{}", seat.label); // "Stalls, row A, seat 12"
 }
 
@@ -327,8 +327,8 @@ match concert.waiting_room().admission(&user).await? {
 }
 
 // A hold of a sale with a waiting room needs the buyer's token, standing or seated.
-let hold = Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
-let hold = Tickets::hold_seats(&reserved, [a12, a13]).for_user(&user).admission(&token).await?;
+let hold = ga.hold(2).for_user(&user).admission(&token).await?; // or Err(AdmissionRequired)
+let hold = reserved.hold_seats([a12, a13]).for_user(&user).admission(&token).await?;
 
 concert.waiting_room().leave(&user).await?; // gives the place up
 concert.waiting_room().close().await?;      // the rush is over: holds need no token again
@@ -398,7 +398,7 @@ weekend.add(&sunday).await?;
 weekend.add(&parking).quantity(1).await?;  // one of each unless it says
 
 // A hold of a bundle holds every ticket type in it, or none.
-let hold = Tickets::hold_bundle(&weekend, 2).for_user(&user).await?; // or Err(SoldOut) naming what ran out
+let hold = weekend.hold(2).for_user(&user).await?; // or Err(SoldOut) naming what ran out
 for part in hold.parts().await? {
     println!("{} of ticket type {}", part.quantity, part.ticket_type_id);
 }

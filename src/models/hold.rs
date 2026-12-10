@@ -53,6 +53,7 @@ pub enum HoldStatus {
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_holds")]
+#[non_exhaustive]
 pub struct HoldRecord {
     pub id: i64,
     pub event_id: i64,
@@ -90,20 +91,16 @@ pub struct HoldRecord {
 
 impl HoldRecord {
     /// The seats the hold has, every part's for a hold of a bundle, in seat order, none for a
-    /// ticket type without seats or a hold that ended.
+    /// ticket type without seats or a hold that ended: a query, as a relation's is.
     ///
     /// ```no_run
     /// # async fn example(hold: laravel_ticketing::Hold) -> laravel::Result<()> {
-    /// for seat in hold.seats().await? {
+    /// for seat in hold.seats().get().await? {
     ///     println!("{}", seat.label);
     /// }
     /// # Ok(()) }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// Fails when the database can't be read.
-    pub async fn seats(&self) -> laravel::Result<Vec<Seat>> {
+    pub fn seats(&self) -> db::Builder<Seat> {
         let first = self.bundle_hold_id.unwrap_or(self.id);
         let parts = db::table(HOLDS)
             .select(["id"])
@@ -117,8 +114,6 @@ impl HoldRecord {
             .order_by(Seat::section_id)
             .order_by(Seat::row_index)
             .order_by(Seat::position)
-            .get()
-            .await
     }
 
     /// How many tickets it and its other parts hold, and what they cost together.
@@ -160,7 +155,7 @@ impl HoldRecord {
     }
 }
 
-/// A hold whose tickets aren't paid for yet. It's the only state [`Tickets::hold`](crate::Tickets::hold)
+/// A hold whose tickets aren't paid for yet. It's the only state [`TicketType::hold`](crate::TicketType::hold)
 /// makes.
 #[derive(Debug, Clone)]
 pub struct Unpaid(());
@@ -342,14 +337,14 @@ impl Hold<Paid> {
     }
 }
 
-/// A hold being made: [`Tickets::hold`](crate::Tickets::hold) starts it, and awaiting it makes it.
+/// A hold being made: [`TicketType::hold`](crate::TicketType::hold) starts it, and awaiting it makes it.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
 /// use laravel_ticketing::Tickets;
 ///
 /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
-/// let hold = Tickets::hold(&ga, 2).for_user(&user).expires_in(10.minutes()).await?;
+/// let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 /// # Ok(()) }
 /// ```
 #[must_use = "a hold request does nothing until it's awaited"]
@@ -410,7 +405,7 @@ impl<'a> HoldRequest<'a> {
     ///
     /// ```no_run
     /// # async fn example(reserved: laravel_ticketing::TicketType) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold(&reserved, 2).accessible().await?;
+    /// let hold = reserved.hold(2).accessible().await?;
     /// # Ok(()) }
     /// ```
     pub const fn accessible(mut self) -> Self {
@@ -423,7 +418,7 @@ impl<'a> HoldRequest<'a> {
     ///
     /// ```no_run
     /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold(&ga, 1).for_user(&user).await?;
+    /// let hold = ga.hold(1).for_user(&user).await?;
     /// # Ok(()) }
     /// ```
     pub fn for_user(mut self, user: &impl HasTickets) -> Self {
@@ -438,7 +433,7 @@ impl<'a> HoldRequest<'a> {
     /// use laravel::prelude::*;
     ///
     /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold(&ga, 1).expires_in(5.minutes()).await?;
+    /// let hold = ga.hold(1).expires_in(5.minutes()).await?;
     /// # Ok(()) }
     /// ```
     pub fn expires_in(mut self, duration: impl Into<ExactDuration>) -> Self {
@@ -453,7 +448,7 @@ impl<'a> HoldRequest<'a> {
     ///
     /// ```no_run
     /// # async fn example(ga: laravel_ticketing::TicketType, user: impl laravel_ticketing::HasTickets, token: String) -> laravel::Result<()> {
-    /// let hold = laravel_ticketing::Tickets::hold(&ga, 2).for_user(&user).admission(&token).await?;
+    /// let hold = ga.hold(2).for_user(&user).admission(&token).await?;
     /// # Ok(()) }
     /// ```
     pub fn admission(mut self, token: impl Into<String>) -> Self {
@@ -494,7 +489,7 @@ impl<'a> HoldRequest<'a> {
                 let contents = bundle.contents().await?;
                 if contents.is_empty() {
                     return Err(bundle
-                        .invalid("it has no ticket types; put them in it with `bundle.add(&ticket_type)`")
+                        .invalid("it has no ticket types; put some in it first")
                         .into());
                 }
                 let mut unit = Vec::with_capacity(contents.len());
