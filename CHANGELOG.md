@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
+
+Released 2026-12-10.
 
 - A checkout retried after a crash, however late, asks Stripe for the `expires_at` its first try asked, kept on the order as `checkout_expires_at`, so Stripe accepts its idempotency key; a first try that never reached Stripe is asked again with a new time once its own is too soon.
 - `hold.pay(..)` closes the buyer's open checkout session at the gateway before it records the payment, so a box-office sale can't be paid twice, and fails with `Error::Gateway` while the session can't be closed. Stripe's errors other than a `4xx` on expiring a session now count as failures.
