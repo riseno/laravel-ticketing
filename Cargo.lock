@@ -2257,14 +2257,13 @@ dependencies = [
 [[package]]
 name = "laravel-ticketing"
 version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bae9024643fc1dd1203d8462c56517bff7d15ade526f7186a260a7b5ec6f9df"
 dependencies = [
  "async-trait",
  "hex",
  "hmac",
- "laravel-currency",
  "laravel-rust",
- "laravel-ticketing 0.1.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "qrcode",
  "serde",
  "serde_json",
  "sha2",
@@ -2275,14 +2274,15 @@ dependencies = [
 
 [[package]]
 name = "laravel-ticketing"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bae9024643fc1dd1203d8462c56517bff7d15ade526f7186a260a7b5ec6f9df"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "hex",
  "hmac",
+ "laravel-currency",
  "laravel-rust",
+ "laravel-ticketing 0.1.1",
+ "qrcode",
  "serde",
  "serde_json",
  "sha2",

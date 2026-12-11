@@ -12,7 +12,8 @@
 //! in line, batches let in at its rate, and signed admission tokens that holds need. Prices are
 //! laravel-currency's [`Money`], in ISO 4217's minor units, which Stripe is sent in its own.
 //! [`TaxRate`]s, in the prices or added to them, and booking [`Fee`]s price each order at
-//! checkout, line by line, and it keeps its [`OrderLine`]s as they were priced.
+//! checkout, line by line, and it keeps its [`OrderLine`]s as they were priced. A [`Quote`] is
+//! what a checkout would charge, before anything's held.
 //!
 //! Every guarantee is the database's: conditional updates, unique constraints, and transitions
 //! guarded by the status they expect, timed by the database's clock. Any server can serve any
