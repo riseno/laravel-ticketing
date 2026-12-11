@@ -98,7 +98,7 @@ pub enum Received {
 ///         session_id: "txn_123".into(),
 ///         payment_id: Some("txn_123".into()),
 ///         order_id: None,
-///         amount: Some(laravel_ticketing::Money::usd(9800)),
+///         amount: Some(laravel_ticketing::Money::of("98.00", "USD")?),
 ///     }),
 /// })
 /// .await?;

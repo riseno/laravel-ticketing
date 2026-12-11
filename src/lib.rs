@@ -9,7 +9,8 @@
 //! sell several ticket types together at a price of their own, held all or none. [`Refund`]s of
 //! whole orders, single tickets or some money, transfers, and a [`Waitlist`] that offers returned
 //! stock to the next in line complete the flow. A [`WaitingRoom`] holds a rush back: a fair place
-//! in line, batches let in at its rate, and signed admission tokens that holds need.
+//! in line, batches let in at its rate, and signed admission tokens that holds need. Prices are
+//! laravel-currency's [`Money`], in ISO 4217's minor units, which Stripe is sent in its own.
 //!
 //! Every guarantee is the database's: conditional updates, unique constraints, and transitions
 //! guarded by the status they expect, timed by the database's clock. Any server can serve any
@@ -27,7 +28,7 @@
 //!     .create()
 //!     .name("General admission")
 //!     .capacity(500)
-//!     .price(Money::usd(4900))
+//!     .price(Money::of("49.00", "USD")?)
 //!     .await?;
 //! let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?;
 //! let checkout = hold.checkout().with_promo("EARLY").await?;
@@ -63,13 +64,14 @@ pub use events::{
 };
 #[cfg(feature = "stripe")]
 pub use http::stripe_webhook;
+// Money is laravel-currency's, so an application needs no other dependency to price tickets.
+pub use laravel_currency::{Currency, Money, Rounding};
 pub use models::{
     AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, HasTickets, Hold,
     HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode,
     Refund, RefundRequest, RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus,
     TicketType, Unpaid, UserKey, Venue, WaitlistEntry, WaitlistStatus,
 };
-pub use money::Money;
 pub use payments::{
     CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, Payment, PaymentEvent,
     PaymentGateway, Received, Webhook, Webhooks,

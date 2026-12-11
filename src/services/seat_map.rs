@@ -168,11 +168,8 @@ impl Event {
         }
         for row in rows {
             let price = row.ticket_type_id.and_then(|ticket_type| {
-                let price = prices.get(&ticket_type)?;
-                Some(
-                    row.price
-                        .map_or_else(|| price.clone(), |own| price.with_amount(own)),
-                )
+                let price = *prices.get(&ticket_type)?;
+                Some(row.price.map_or(price, |amount| Money { amount, ..price }))
             });
             let seat = MapSeat {
                 id: row.id,

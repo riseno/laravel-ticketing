@@ -40,6 +40,11 @@ pub struct User {
 
 impl HasTickets for User {}
 
+/// `cents` in US dollars.
+pub fn usd(cents: i64) -> Money {
+    Money::of_minor(cents, "USD").unwrap()
+}
+
 /// Several instances of one application on one database.
 pub struct Cluster {
     pub apps: Vec<Application>,
@@ -150,6 +155,13 @@ fn new_database() -> (String, Database) {
 
 /// One instance's configuration, pointed at `url`.
 pub fn configure(url: &str, gateway: FakeGateway) -> ApplicationBuilder {
+    application(url).with_providers(move |providers| {
+        providers.add(TicketingServiceProvider::new().gateway(gateway));
+    })
+}
+
+/// An instance's settings and the tests' own migrations, without the package's provider.
+pub fn application(url: &str) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -159,9 +171,6 @@ pub fn configure(url: &str, gateway: FakeGateway) -> ApplicationBuilder {
             ("APP_URL", "http://tickets.test"),
             ("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET),
         ])
-        .with_providers(move |providers| {
-            providers.add(TicketingServiceProvider::new().gateway(gateway));
-        })
         .with_migrations(migrations())
 }
 
@@ -311,6 +320,21 @@ pub async fn cluster_with(
     }
 }
 
+/// One instance on a new database that `before` set up first, given its URL, as an earlier
+/// version of the package would have, for a test to run this version's migrations on.
+pub async fn after(before: impl AsyncFnOnce(&str)) -> Cluster {
+    let (url, database) = new_database();
+    let mut cluster = Cluster {
+        apps: Vec::new(),
+        gateway: FakeGateway::new(),
+        url,
+        database,
+    };
+    before(&cluster.url).await;
+    cluster.add();
+    cluster
+}
+
 static USERS: AtomicU64 = AtomicU64::new(0);
 
 pub async fn user(name: &str) -> User {
@@ -331,7 +355,7 @@ pub async fn concert(capacity: i64) -> (Event, TicketType) {
         .create()
         .name("General admission")
         .capacity(capacity)
-        .price(Money::usd(4900))
+        .price(usd(4900))
         .await
         .unwrap();
     (concert, ga)
@@ -363,7 +387,7 @@ pub async fn seated(rows: usize, seats: usize) -> (Event, TicketType, Section) {
         .create()
         .name("Reserved")
         .capacity(0)
-        .price(Money::usd(4900))
+        .price(usd(4900))
         .await
         .unwrap();
     reserved.add_seats(&stalls).await.unwrap();
@@ -496,7 +520,7 @@ pub async fn weekend(days: i64, parking: i64) -> (Event, Bundle, [TicketType; 3]
             .create()
             .name(name)
             .capacity(capacity)
-            .price(Money::usd(price))
+            .price(usd(price))
             .await
             .unwrap();
         ticket_types.push(ticket_type);
@@ -505,7 +529,7 @@ pub async fn weekend(days: i64, parking: i64) -> (Event, Bundle, [TicketType; 3]
         .bundles()
         .create()
         .name("Weekend")
-        .price(Money::usd(12900))
+        .price(usd(12900))
         .await
         .unwrap();
     for ticket_type in &ticket_types {

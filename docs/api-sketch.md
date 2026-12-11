@@ -15,10 +15,10 @@ use laravel_ticketing::prelude::*;
 let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
 let venue = concert.pools().create().name("Venue").capacity(800).await?;
 let ga = concert.ticket_types().create()
-    .name("General admission").capacity(500).price(Money::usd(4900))
+    .name("General admission").capacity(500).price(Money::of("49.00", "USD")?)
     .pool(&venue).max_per_order(4).max_per_user(6)
     .await?;
-ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cutoff).await?;
+ga.price_tiers().create().name("Early bird").price(Money::of("39.00", "USD")?).ends_at(cutoff).await?;
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
 
 // A hold reserves stock in one conditional UPDATE, or fails with `Error::SoldOut`.
@@ -138,13 +138,13 @@ let concert = Event::create().name("Rust Fest").max_per_user(8).await?;
 
 // Refunds of some of an order. Each is a `Refund`: its tickets void and their stock back on sale
 // (and offered to the waitlist), then its amount sent to the gateway as a partial refund.
-let refund = ticket.refund().await?;                           // one ticket, at its share
-let refund = order.refund().tickets(&tickets[..2]).await?;     // some tickets
-let refund = order.refund().amount(Money::usd(1000)).await?;   // money back, tickets kept
-let refund = ticket.refund().amount(Money::usd(4400)).await?;  // a ticket, less a fee
-let refund = order.refund().await?;                            // everything left, as before
-assert_eq!(refund.status, RefundStatus::Refunded);              // or Pending while the gateway retries
-order.refunds().get().await?;                                  // every refund of the order
+let refund = ticket.refund().await?;                                    // one ticket, at its share
+let refund = order.refund().tickets(&tickets[..2]).await?;              // some tickets
+let refund = order.refund().amount(Money::of("10.00", "USD")?).await?;  // money back, tickets kept
+let refund = ticket.refund().amount(Money::of("44.00", "USD")?).await?; // a ticket, less a fee
+let refund = order.refund().await?;                                     // everything left, as before
+assert_eq!(refund.status, RefundStatus::Refunded);                      // or Pending while the gateway retries
+order.refunds().get().await?;                                           // every refund of the order
 ```
 
 | Concept | Type | Table |
@@ -229,8 +229,8 @@ stalls.add_row("B", 1..=20).await?;
 // An event sells a venue's seats through ticket types: each seat is one ticket, and a ticket type
 // with seats has as many as it has seats. A seat may have its own price.
 let concert = Event::create().name("Rust Fest").venue(&hall).await?;
-let reserved = concert.ticket_types().create().name("Reserved").capacity(0).price(Money::usd(4900)).await?;
-reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the front row, at its own price
+let reserved = concert.ticket_types().create().name("Reserved").capacity(0).price(Money::of("49.00", "USD")?).await?;
+reserved.add_seats(&stalls).rows(["A"]).price(Money::of("79.00", "USD")?).await?; // the front row, at its own price
 reserved.add_seats(&stalls).await?;                                     // the rest, at the type's
 
 // The seat map, for the seat picker: sections, rows, seats with their place, price and status.
@@ -394,7 +394,7 @@ Drafted before the code.
 // A bundle sells several ticket types together, at one price: both days of a festival, a ticket
 // and a parking pass, dinner and a seat at the show. An add-on, such as parking or a T-shirt, is
 // a ticket type too, with its own capacity, so the business still defines what's sold.
-let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?;
+let weekend = concert.bundles().create().name("Weekend").price(Money::of("129.00", "USD")?).await?;
 weekend.add(&saturday).await?;
 weekend.add(&sunday).await?;
 weekend.add(&parking).quantity(1).await?;  // one of each unless it says

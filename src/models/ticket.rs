@@ -11,7 +11,6 @@ use sha2::Sha256;
 
 use crate::database::{clock, seats};
 use crate::events::{TicketCheckedIn, TicketIssued, TicketTransferred, outbox};
-use crate::models::refund;
 use crate::{Error, Event, HasTickets, HoldRecord, Money, Order, TicketType, TicketingConfig};
 
 pub(crate) const TICKETS: &str = "ticketing_tickets";
@@ -339,22 +338,30 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
         .await?;
     let mut issued = Vec::new();
     let mut number = 0;
-    let step = crate::money::step(&order.subtotal.currency);
     for part in &parts {
         let seats = seats::sold(part.id).await?;
-        let evenly = vec![1; usize::try_from(part.quantity).unwrap_or(0)];
+        let evenly = crate::money::shares(
+            part.subtotal,
+            &vec![1; usize::try_from(part.quantity).unwrap_or(0)],
+        );
         // A bundle's tickets are numbered by bundle, as many of the part's in each as it has...
         let each = part
             .bundle_quantity
             .map(|bundles| (part.quantity / bundles.max(1)).max(1));
         for nth in 0..part.quantity {
             number += 1;
-            let seat = usize::try_from(nth).ok().and_then(|index| seats.get(index));
+            let index = usize::try_from(nth).ok();
+            let seat = index.and_then(|index| seats.get(index));
             // A seat's own price, but in a bundle, each its share of what the part cost...
             let price = seat
                 .filter(|_| part.bundle_id.is_none())
                 .and_then(|seat| seat.held_price)
-                .unwrap_or_else(|| refund::share(part.subtotal.amount, step, &evenly, nth + 1));
+                .or_else(|| {
+                    index
+                        .and_then(|index| evenly.get(index))
+                        .map(|share| share.amount)
+                })
+                .unwrap_or(0);
             let now = clock::now()?;
             let added = db::table(TICKETS)
                 .insert_or_ignore(values! {

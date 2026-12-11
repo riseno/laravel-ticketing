@@ -14,7 +14,6 @@ use crate::database::clock;
 use crate::database::seats::{self, EVENT_SEATS, Place, Seating};
 use crate::database::stock::{self, OverLimit, Purchases, Stock, TYPES};
 use crate::events::{HoldExpired, HoldReleased, TicketsHeld, outbox};
-use crate::models::refund;
 use crate::services::batcher;
 use crate::services::waiting_room::{self, Admissions};
 use crate::{
@@ -121,10 +120,9 @@ impl HoldRecord {
     /// How many tickets it and its other parts hold, and what they cost together.
     pub(crate) async fn whole(&self) -> laravel::Result<(i64, Money)> {
         let parts = self.parts().await?;
-        let amount = parts.iter().map(|part| part.subtotal.amount).sum();
         Ok((
             parts.iter().map(|part| part.quantity).sum(),
-            self.subtotal.with_amount(amount),
+            Money::sum(parts.iter().map(|part| part.subtotal))?,
         ))
     }
 
@@ -601,7 +599,7 @@ pub(crate) async fn parts(units: Vec<Unit>) -> laravel::Result<Vec<Result<Vec<Sp
                     check_quantity(ticket_type, n)?;
                     let part = InBundle {
                         id: bundle.id,
-                        price: bundle.price.clone(),
+                        price: bundle.price,
                         quantity,
                         each: *each,
                     };
@@ -1059,13 +1057,14 @@ async fn write_holds(
                 let (spec, places) = (parts[part].spec, &parts[part].places);
                 let subtotal = match &spec.bundle {
                     Some(bundle) => bundle_share(bundle, parts, &prices, part),
-                    None if places.is_empty() => price.times(spec.quantity),
-                    None => price.with_amount(
-                        places
+                    None if places.is_empty() => price.times(spec.quantity)?,
+                    None => Money {
+                        amount: places
                             .iter()
                             .map(|place| place.price.unwrap_or(price.amount))
                             .sum(),
-                    ),
+                        ..*price
+                    },
                 };
                 Ok(values! {
                     event_id: ticket_type.event_id,
@@ -1156,12 +1155,13 @@ fn bundle_share(bundle: &InBundle, parts: &[Granted], prices: &[Money], part: us
             .map(|granted| granted.spec.bundle.as_ref().map_or(1, |bundle| bundle.each))
             .collect();
     }
-    let number = i64::try_from(part).map_or(i64::MAX, |part| part + 1);
-    let step = crate::money::step(&bundle.price.currency);
-    let one = refund::share(bundle.price.amount, step, &weights, number);
-    bundle
-        .price
-        .with_amount(one.saturating_mul(bundle.quantity))
+    let one = crate::money::shares(bundle.price, &weights)
+        .get(part)
+        .map_or(0, |share| share.amount);
+    Money {
+        amount: one.saturating_mul(bundle.quantity),
+        ..bundle.price
+    }
 }
 
 /// The refusal for a limit the hold would pass, with what the user had.

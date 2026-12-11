@@ -24,7 +24,7 @@ use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, Waitlist};
 ///     .create()
 ///     .name("General admission")
 ///     .capacity(500)
-///     .price(Money::usd(4900))
+///     .price(Money::of("49.00", "USD")?)
 ///     .max_per_order(4)
 ///     .max_per_user(6)
 ///     .await?;
@@ -35,7 +35,7 @@ use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, Waitlist};
 ///     .create()
 ///     .name("10:00 entry")
 ///     .capacity(50)
-///     .price(Money::usd(1500))
+///     .price(Money::of("15.00", "USD")?)
 ///     .slot_starts_at(ten)
 ///     .slot_ends_at(half_past)
 ///     .await?;
@@ -145,7 +145,7 @@ impl TicketType {
     pub async fn current_price(&self) -> laravel::Result<Option<Money>> {
         let tiers = self.price_tiers();
         if !tiers.exists().await? {
-            return Ok(Some(self.price.clone()));
+            return Ok(Some(self.price));
         }
         let now = clock::now()?;
         let on = tiers

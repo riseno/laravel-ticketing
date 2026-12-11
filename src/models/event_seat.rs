@@ -49,8 +49,8 @@ pub struct EventSeat {
     pub ticket_type_id: i64,
     /// How good the seat is for this event, lower first: its seat's `rank` when it went on sale.
     pub rank: i64,
-    /// Its own price, in the smallest unit of its ticket type's currency, in place of the ticket
-    /// type's.
+    /// Its own price, in the minor units of its ticket type's currency, as [`Money::amount`]
+    /// counts them, in place of the ticket type's.
     pub price: Option<i64>,
     pub status: SeatStatus,
     /// The hold that has it, or had it last.
@@ -71,7 +71,7 @@ impl TicketType {
     /// use laravel_ticketing::Money;
     ///
     /// # async fn example(reserved: laravel_ticketing::TicketType, stalls: laravel_ticketing::Section) -> laravel::Result<()> {
-    /// reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the front row
+    /// reserved.add_seats(&stalls).rows(["A"]).price(Money::of("79.00", "USD")?).await?; // the front row
     /// reserved.add_seats(&stalls).await?; // the rest, at the ticket type's price
     /// # Ok(()) }
     /// ```
@@ -120,7 +120,7 @@ impl AddSeats<'_> {
     /// use laravel_ticketing::Money;
     ///
     /// # async fn example(reserved: laravel_ticketing::TicketType, stalls: laravel_ticketing::Section) -> laravel::Result<()> {
-    /// reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?;
+    /// reserved.add_seats(&stalls).rows(["A"]).price(Money::of("79.00", "USD")?).await?;
     /// # Ok(()) }
     /// ```
     pub fn price(mut self, price: Money) -> Self {

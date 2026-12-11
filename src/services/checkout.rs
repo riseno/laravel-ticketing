@@ -7,7 +7,7 @@ use crate::database::clock;
 use crate::models::hold;
 use crate::models::order::{self, ORDERS, OrderStatus};
 use crate::payments::{self, CheckoutRequest, OFFLINE, Settled};
-use crate::{Bundle, Error, Hold, Order, PromoCode, TicketType, TicketingConfig};
+use crate::{Bundle, Error, Hold, Money, Order, PromoCode, TicketType, TicketingConfig};
 
 const KEYS: &str = "ticketing_idempotency_keys";
 
@@ -234,7 +234,7 @@ impl<'a> Checkout<'a> {
                         let promo = PromoCode::claim(hold.event_id, code).await?;
                         (promo.discount(&subtotal), Some(promo.id))
                     }
-                    None => (subtotal.with_amount(0), None),
+                    None => (Money::zero(subtotal.currency)?, None),
                 };
                 order::create(
                     hold,

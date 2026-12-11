@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     Cluster, FakeStripe, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure,
-    forget_session, fresh, labels, outbox, refused, run_out, seat, user, with_stripe,
+    forget_session, fresh, labels, outbox, refused, run_out, seat, usd, user, with_stripe,
     with_stripe_envs,
 };
 use hmac::{Hmac, KeyInit, Mac};
@@ -44,7 +44,7 @@ async fn a_hold_checked_out_and_paid_issues_tickets_and_publishes_its_events() {
 
             let hold = ga.hold(2).for_user(&taylor).await.unwrap();
             assert_eq!((hold.quantity, hold.status), (2, HoldStatus::Active));
-            assert_eq!(hold.unit_price, Money::usd(4900));
+            assert_eq!(hold.unit_price, usd(4900));
             assert_eq!((fresh(&ga).await.held, fresh(&ga).await.sold), (2, 0));
             assert_eq!(taylor.holds().await.unwrap().len(), 1);
 
@@ -54,7 +54,7 @@ async fn a_hold_checked_out_and_paid_issues_tickets_and_publishes_its_events() {
                     .url
                     .starts_with("http://tickets.test/ticketing/fake-checkout/cs_fake_")
             );
-            assert_eq!(checkout.order.total, Money::usd(9800));
+            assert_eq!(checkout.order.total, usd(9800));
             assert_eq!(cluster.gateway.sessions().len(), 1);
 
             assert_eq!(
@@ -303,7 +303,7 @@ async fn a_pool_shares_one_capacity_between_ticket_types() {
                     .create()
                     .name(name)
                     .capacity(3)
-                    .price(Money::usd(4900))
+                    .price(usd(4900))
                     .pool(&venue)
                     .await
                     .unwrap()
@@ -345,7 +345,7 @@ async fn timed_slots_are_ticket_types_with_their_own_capacity() {
                     .create()
                     .name(format!("{starts}:00 entry"))
                     .capacity(capacity)
-                    .price(Money::usd(1500))
+                    .price(usd(1500))
                     .slot_starts_at(hours(starts))
                     .slot_ends_at(hours(starts + 1))
                     .await
@@ -381,34 +381,34 @@ async fn price_tiers_price_holds_in_their_window_and_close_the_sale_outside_it()
             ga.price_tiers()
                 .create()
                 .name("Early bird")
-                .price(Money::usd(3900))
+                .price(usd(3900))
                 .ends_at(hours(2))
                 .await
                 .unwrap();
             ga.price_tiers()
                 .create()
                 .name("Regular")
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .starts_at(hours(2))
                 .await
                 .unwrap();
-            assert_eq!(ga.current_price().await.unwrap(), Some(Money::usd(3900)));
+            assert_eq!(ga.current_price().await.unwrap(), Some(usd(3900)));
             let hold = ga.hold(2).await.unwrap();
-            assert_eq!(hold.subtotal, Money::usd(7800));
+            assert_eq!(hold.subtotal, usd(7800));
 
             let later = concert
                 .ticket_types()
                 .create()
                 .name("Door")
                 .capacity(10)
-                .price(Money::usd(5900))
+                .price(usd(5900))
                 .await
                 .unwrap();
             later
                 .price_tiers()
                 .create()
                 .name("At the door")
-                .price(Money::usd(5900))
+                .price(usd(5900))
                 .starts_at(hours(5))
                 .await
                 .unwrap();
@@ -442,7 +442,7 @@ async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt()
                 .create()
                 .name("GA")
                 .capacity(4)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .max_per_user(2)
                 .await
                 .unwrap();
@@ -451,13 +451,13 @@ async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt()
                 .create()
                 .name("VIP")
                 .capacity(10)
-                .price(Money::usd(14900))
+                .price(usd(14900))
                 .await
                 .unwrap();
 
             let hold = ga.hold(2).for_user(&taylor).await.unwrap();
             assert_eq!((hold.user_id, hold.quantity), (Some(taylor.id), 2));
-            assert_eq!(hold.unit_price, Money::usd(4900));
+            assert_eq!(hold.unit_price, usd(4900));
             assert!(hold.expires_at > laravel::now().plus(9.minutes()).timestamp());
             assert_eq!(
                 refused(ga.hold(1).for_user(&taylor).await),
@@ -486,7 +486,7 @@ async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt()
             vip.price_tiers()
                 .create()
                 .name("Later")
-                .price(Money::usd(9900))
+                .price(usd(9900))
                 .starts_at(hours(5))
                 .await
                 .unwrap();
@@ -527,7 +527,7 @@ async fn a_late_payment_whose_pool_sold_out_is_refunded_and_takes_nothing_from_i
                         .create()
                         .name(name)
                         .capacity(2)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .pool(&venue)
                         .await
                         .unwrap(),
@@ -577,8 +577,8 @@ async fn promo_codes_discount_once_each_use_and_refuse_when_used_up_unknown_or_e
 
             let first = ga.hold(2).await.unwrap();
             let checkout = first.checkout().with_promo("Early").await.unwrap();
-            assert_eq!(checkout.order.discount, Money::usd(1960));
-            assert_eq!(checkout.order.total, Money::usd(7840));
+            assert_eq!(checkout.order.discount, usd(1960));
+            assert_eq!(checkout.order.total, usd(7840));
 
             let second = ga.hold(1).await.unwrap();
             assert_eq!(
@@ -599,7 +599,7 @@ async fn promo_codes_discount_once_each_use_and_refuse_when_used_up_unknown_or_e
                 Error::PromoCodeExpired { code: "OLD".into() }
             );
             let plain = second.checkout().await.unwrap();
-            assert_eq!(plain.order.total, Money::usd(4900));
+            assert_eq!(plain.order.total, usd(4900));
         })
         .await;
 }
@@ -640,7 +640,7 @@ async fn a_promo_codes_use_comes_back_when_its_order_expires_unpaid() {
                     .unwrap()
                     .order
                     .discount,
-                Money::usd(2450)
+                usd(2450)
             );
         })
         .await;
@@ -658,7 +658,7 @@ async fn limits_per_order_and_per_user_are_kept() {
                 .create()
                 .name("GA")
                 .capacity(100)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .max_per_order(4)
                 .max_per_user(3)
                 .await
@@ -877,7 +877,7 @@ async fn a_payment_after_its_hold_expired_and_its_stock_sold_is_refunded_and_rec
             assert_eq!(order.tickets().count().await.unwrap(), 0);
             let refunds = cluster.gateway.refunds();
             assert_eq!(refunds.len(), 1);
-            assert_eq!(refunds[0].amount, Money::usd(9800));
+            assert_eq!(refunds[0].amount, usd(9800));
             assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
             let events = event::fake();
             Outbox::publish().await.unwrap();
@@ -1084,14 +1084,14 @@ async fn a_refund_voids_the_tickets_and_puts_the_stock_back_once() {
             let refund = order.refund().await.unwrap();
             assert_eq!(
                 (refund.status, refund.amount, refund.quantity),
-                (RefundStatus::Refunded, Money::usd(9800), 2)
+                (RefundStatus::Refunded, usd(9800), 2)
             );
             let refunded = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
                 (refunded.status, refunded.refund_reason.as_deref()),
                 (OrderStatus::Refunded, Some("requested"))
             );
-            assert_eq!(refunded.refunded, Money::usd(9800));
+            assert_eq!(refunded.refunded, usd(9800));
             assert!(taylor.tickets().get().await.unwrap().is_empty());
             assert_eq!(fresh(&ga).await.sold, 0);
             let refunds = cluster.gateway.refunds();
@@ -1484,7 +1484,7 @@ async fn an_events_limit_per_user_counts_its_ticket_types_together() {
                     .create()
                     .name(name)
                     .capacity(100)
-                    .price(Money::usd(4900))
+                    .price(usd(4900))
             };
             let ga = create("GA").max_per_user(3).await.unwrap();
             let vip = create("VIP").await.unwrap();
@@ -1549,19 +1549,19 @@ async fn a_ticket_refunded_alone_gives_back_its_share_and_its_stock() {
             let hold = ga.hold(3).for_user(&taylor).await.unwrap();
             hold.checkout().with_promo("ODD").await.unwrap();
             let (order, tickets, _session) = bought(&cluster, &hold).await;
-            assert_eq!(order.total, Money::usd(14600));
+            assert_eq!(order.total, usd(14600));
             ga.waitlist().join(&jess).await.unwrap();
 
             let refund = tickets[0].refund().await.unwrap();
             assert_eq!(
-                (refund.status, refund.amount.clone(), refund.quantity),
-                (RefundStatus::Refunded, Money::usd(4866), 1)
+                (refund.status, refund.amount, refund.quantity),
+                (RefundStatus::Refunded, usd(4867), 1)
             );
             let sent = cluster.gateway.refunds();
             assert_eq!(sent.len(), 1);
             assert_eq!(
-                (sent[0].amount.clone(), sent[0].idempotency_key.clone()),
-                (Money::usd(4866), format!("ticketing-refund-{}", refund.id))
+                (sent[0].amount, sent[0].idempotency_key.clone()),
+                (usd(4867), format!("ticketing-refund-{}", refund.id))
             );
             let ticket = tickets[0].fresh().await.unwrap().unwrap();
             assert_eq!(
@@ -1571,8 +1571,8 @@ async fn a_ticket_refunded_alone_gives_back_its_share_and_its_stock() {
             assert_eq!(taylor.tickets().get().await.unwrap().len(), 2);
             let order = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
-                (order.status, order.refunded.clone()),
-                (OrderStatus::Paid, Money::usd(4866))
+                (order.status, order.refunded),
+                (OrderStatus::Paid, usd(4867))
             );
             assert_eq!(
                 (fresh(&ga).await.sold, fresh(&ga).await.held),
@@ -1586,11 +1586,11 @@ async fn a_ticket_refunded_alone_gives_back_its_share_and_its_stock() {
             ));
 
             let rest = order.refund().tickets(&tickets[1..]).await.unwrap();
-            assert_eq!((rest.amount.clone(), rest.quantity), (Money::usd(9734), 2));
+            assert_eq!((rest.amount, rest.quantity), (usd(9733), 2));
             let order = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
-                (order.status, order.refunded.clone()),
-                (OrderStatus::Refunded, Money::usd(14600)),
+                (order.status, order.refunded),
+                (OrderStatus::Refunded, usd(14600)),
                 "the shares add up to the total"
             );
             assert_eq!(order.refunds().count().await.unwrap(), 2);
@@ -1598,13 +1598,13 @@ async fn a_ticket_refunded_alone_gives_back_its_share_and_its_stock() {
             let events = event::fake();
             Outbox::publish().await.unwrap();
             events.assert_dispatched_where::<RefundIssued>(|issued| {
-                issued.ticket_ids == [tickets[0].id] && issued.amount == Money::usd(4866)
+                issued.ticket_ids == [tickets[0].id] && issued.amount == usd(4867)
             });
             events.assert_dispatched_where::<RefundIssued>(|issued| {
                 issued.ticket_ids == [tickets[1].id, tickets[2].id]
             });
             events.assert_dispatched_where::<OrderRefunded>(|refunded| {
-                refunded.amount == Money::usd(14600) && refunded.reason == "requested"
+                refunded.amount == usd(14600) && refunded.reason == "requested"
             });
         })
         .await;
@@ -1619,7 +1619,7 @@ async fn a_refund_of_money_keeps_the_tickets_and_no_refund_passes_what_was_paid(
             let hold = ga.hold(2).await.unwrap();
             let (order, tickets, _session) = bought(&cluster, &hold).await;
 
-            let goodwill = order.refund().amount(Money::usd(1000)).await.unwrap();
+            let goodwill = order.refund().amount(usd(1000)).await.unwrap();
             assert_eq!(
                 (goodwill.status, goodwill.quantity),
                 (RefundStatus::Refunded, 0)
@@ -1627,16 +1627,16 @@ async fn a_refund_of_money_keeps_the_tickets_and_no_refund_passes_what_was_paid(
             assert!(goodwill.tickets().get().await.unwrap().is_empty());
             assert_eq!(fresh(&ga).await.sold, 2, "the tickets stay sold");
             assert_eq!(
-                refused(order.refund().amount(Money::usd(9000)).await),
+                refused(order.refund().amount(usd(9000)).await),
                 Error::RefundTooLarge {
                     order: order.id,
-                    requested: Money::usd(9000),
-                    refundable: Money::usd(8800)
+                    requested: usd(9000),
+                    refundable: usd(8800)
                 }
             );
             for wrong in [
-                order.refund().amount(Money::eur(100)),
-                order.refund().amount(Money::usd(0)),
+                order.refund().amount(Money::of_minor(100, "EUR").unwrap()),
+                order.refund().amount(usd(0)),
                 order.refund().tickets(&[]),
             ] {
                 assert!(matches!(refused(wrong.await), Error::InvalidRefund { .. }));
@@ -1649,9 +1649,9 @@ async fn a_refund_of_money_keeps_the_tickets_and_no_refund_passes_what_was_paid(
             ));
 
             let first = tickets[0].refund().await.unwrap();
-            assert_eq!(first.amount, Money::usd(4900));
+            assert_eq!(first.amount, usd(4900));
             let second = tickets[1].refund().await.unwrap();
-            assert_eq!(second.amount, Money::usd(3900), "capped at what was left");
+            assert_eq!(second.amount, usd(3900), "capped at what was left");
             assert_eq!(
                 Order::find_or_fail(order.id).await.unwrap().status,
                 OrderStatus::Refunded
@@ -1665,8 +1665,8 @@ async fn a_refund_of_money_keeps_the_tickets_and_no_refund_passes_what_was_paid(
                 }
             );
 
-            let fee = others[0].refund().amount(Money::usd(4400)).await.unwrap();
-            assert_eq!((fee.amount, fee.quantity), (Money::usd(4400), 1));
+            let fee = others[0].refund().amount(usd(4400)).await.unwrap();
+            assert_eq!((fee.amount, fee.quantity), (usd(4400), 1));
             assert_eq!(fresh(&ga).await.sold, 0);
         })
         .await;
@@ -1691,7 +1691,7 @@ async fn a_ticket_used_at_the_door_stays_and_its_order_refunds_the_rest() {
             assert_eq!(refused(tickets[0].refund().await), used);
             assert_eq!(refused(order.refund().await), used);
             let refund = order.refund().tickets(&tickets[1..]).await.unwrap();
-            assert_eq!(refund.amount, Money::usd(4900));
+            assert_eq!(refund.amount, usd(4900));
             let order = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
                 order.status,
@@ -1715,12 +1715,12 @@ async fn refunds_made_in_the_gateways_dashboard_count_once_and_a_full_one_voids_
             tickets[0].refund().await.unwrap();
 
             // The gateway's word for the package's own refund adds nothing...
-            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(4900)))
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, usd(4900)))
                 .await
                 .unwrap();
             assert_eq!(order.refunds().count().await.unwrap(), 1);
 
-            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(6900)))
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, usd(6900)))
                 .await
                 .unwrap();
             let dashboard = order
@@ -1732,7 +1732,7 @@ async fn refunds_made_in_the_gateways_dashboard_count_once_and_a_full_one_voids_
                 .unwrap();
             assert_eq!(
                 (dashboard.amount, dashboard.quantity, dashboard.status),
-                (Money::usd(2000), 0, RefundStatus::Refunded)
+                (usd(2000), 0, RefundStatus::Refunded)
             );
             assert_eq!(
                 tickets[1].fresh().await.unwrap().unwrap().status,
@@ -1740,7 +1740,7 @@ async fn refunds_made_in_the_gateways_dashboard_count_once_and_a_full_one_voids_
                 "a partial refund in the dashboard is of money"
             );
             // An older total arriving late adds nothing either...
-            Webhooks::receive(gateway.partly_refunded_webhook(&session, Money::usd(4900)))
+            Webhooks::receive(gateway.partly_refunded_webhook(&session, usd(4900)))
                 .await
                 .unwrap();
             assert_eq!(order.refunds().count().await.unwrap(), 2);
@@ -1750,12 +1750,8 @@ async fn refunds_made_in_the_gateways_dashboard_count_once_and_a_full_one_voids_
                 .unwrap();
             let order = Order::find_or_fail(order.id).await.unwrap();
             assert_eq!(
-                (
-                    order.status,
-                    order.refunded.clone(),
-                    order.refund_reason.as_deref()
-                ),
-                (OrderStatus::Refunded, Money::usd(9800), Some("gateway"))
+                (order.status, order.refunded, order.refund_reason.as_deref()),
+                (OrderStatus::Refunded, usd(9800), Some("gateway"))
             );
             assert_eq!(
                 tickets[1].fresh().await.unwrap().unwrap().status,
@@ -1780,7 +1776,7 @@ async fn stripe_gets_the_amount_of_a_partial_refund_and_a_key_of_its_own() {
             let http = client::fake().with("api.stripe.com/v1/refunds", json!({ "id": "re_1" }));
             let stripe = Stripe::new("sk_test_123");
             let id = stripe
-                .refund(&order, &Money::usd(1500), "ticketing-refund-7")
+                .refund(&order, &usd(1500), "ticketing-refund-7")
                 .await
                 .unwrap();
             assert_eq!(id, "re_1");
@@ -1794,6 +1790,21 @@ async fn stripe_gets_the_amount_of_a_partial_refund_and_a_key_of_its_own() {
                         order.gateway_payment_id.as_deref().unwrap()
                     ))
             });
+
+            // Krónur go in Stripe's hundredths, and fils Stripe doesn't take aren't sent...
+            let krona = Money::of(1500, "ISK").unwrap();
+            stripe
+                .refund(&order, &krona, "ticketing-refund-8")
+                .await
+                .unwrap();
+            http.assert_sent(|request| {
+                request.header("idempotency-key") == Some("ticketing-refund-8")
+                    && String::from_utf8_lossy(request.body()).contains("amount=150000&")
+            });
+            let fils = Money::of("5.125", "KWD").unwrap();
+            let refused = stripe.refund(&order, &fils, "ticketing-refund-9").await;
+            assert!(refused.unwrap_err().to_string().contains("for_stripe"));
+            assert_eq!(http.sent().len(), 2);
         })
         .await;
 }
@@ -1866,13 +1877,13 @@ async fn a_venue_is_laid_out_once_and_each_event_sells_and_maps_its_seats() {
                 .create()
                 .name("Reserved")
                 .capacity(0)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .await
                 .unwrap();
             let front_row = reserved
                 .add_seats(&stalls)
                 .rows(["A"])
-                .price(Money::usd(7900))
+                .price(usd(7900))
                 .await
                 .unwrap();
             assert_eq!(front_row, 4);
@@ -1885,8 +1896,11 @@ async fn a_venue_is_laid_out_once_and_each_event_sells_and_maps_its_seats() {
 
             for (added, refusal) in [
                 (
-                    reserved.add_seats(&balcony).price(Money::eur(100)).await,
-                    "priced in usd",
+                    reserved
+                        .add_seats(&balcony)
+                        .price(Money::of_minor(100, "EUR").unwrap())
+                        .await,
+                    "priced in USD",
                 ),
                 (reserved.add_seats(&balcony).rows(["Z"]).await, "no row Z"),
             ] {
@@ -1926,8 +1940,8 @@ async fn a_venue_is_laid_out_once_and_each_event_sells_and_maps_its_seats() {
             );
             let (a, b) = (&map.sections[0].rows[0], &map.sections[0].rows[1]);
             assert_eq!((a.name.as_str(), a.seats.len()), ("A", 4));
-            assert_eq!(a.seats[2].price, Some(Money::usd(7900)));
-            assert_eq!(b.seats[0].price, Some(Money::usd(4900)));
+            assert_eq!(a.seats[2].price, Some(usd(7900)));
+            assert_eq!(b.seats[0].price, Some(usd(4900)));
             assert_eq!(b.seats[1].status, Some(SeatStatus::Held));
             assert!(b.seats[0].is_available() && !b.seats[1].is_available());
             assert!(a.seats[0].accessible && a.seats[1].companion);
@@ -1937,7 +1951,7 @@ async fn a_venue_is_laid_out_once_and_each_event_sells_and_maps_its_seats() {
             assert_eq!(json["sections"][0]["rows"][1]["seats"][1]["status"], "held");
             assert_eq!(
                 json["sections"][0]["rows"][0]["seats"][2]["price"],
-                json!({ "amount": 7900, "currency": "usd" })
+                json!({ "amount": 7900, "currency": "USD" })
             );
             hold.release().await.unwrap();
             assert!(concert.seat_map().await.unwrap().sections[0].rows[1].seats[1].is_available());
@@ -1974,13 +1988,13 @@ async fn priced_hall() -> (Event, TicketType, Section) {
         .create()
         .name("Reserved")
         .capacity(0)
-        .price(Money::usd(4900))
+        .price(usd(4900))
         .await
         .unwrap();
     reserved
         .add_seats(&stalls)
         .rows(["A"])
-        .price(Money::usd(7900))
+        .price(usd(7900))
         .await
         .unwrap();
     reserved.add_seats(&stalls).await.unwrap();
@@ -2019,7 +2033,7 @@ async fn chosen_seats_are_held_all_or_none_each_at_its_own_price() {
                 labels(&hold).await,
                 ["Stalls, row B, seat 2", "Stalls, row B, seat 3"]
             );
-            assert_eq!(hold.subtotal, Money::usd(9800));
+            assert_eq!(hold.subtotal, usd(9800));
             assert_eq!(fresh(&reserved).await.held, 2);
 
             let taken = reserved
@@ -2077,10 +2091,10 @@ async fn chosen_seats_are_held_all_or_none_each_at_its_own_price() {
                     .is_companion_seat()
             );
             let wheelchair = reserved.hold_seats([a1, a2]).accessible().await.unwrap();
-            assert_eq!(wheelchair.subtotal, Money::usd(15800));
+            assert_eq!(wheelchair.subtotal, usd(15800));
 
             let front = reserved.hold_seats([a3, a4]).for_user(&jess).await.unwrap();
-            assert_eq!(front.subtotal, Money::usd(15800));
+            assert_eq!(front.subtotal, usd(15800));
             concert
                 .promo_codes()
                 .create()
@@ -2090,11 +2104,8 @@ async fn chosen_seats_are_held_all_or_none_each_at_its_own_price() {
                 .unwrap();
             let checkout = front.checkout().with_promo("HALF").await.unwrap();
             assert_eq!(
-                (
-                    checkout.order.subtotal.clone(),
-                    checkout.order.total.clone()
-                ),
-                (Money::usd(15800), Money::usd(7900))
+                (checkout.order.subtotal, checkout.order.total),
+                (usd(15800), usd(7900))
             );
             assert_eq!(consistent(&reserved).await.unwrap(), Ok(()));
 
@@ -2225,19 +2236,15 @@ async fn a_ticket_carries_its_seat_to_the_gate_and_its_refund_is_its_own_price()
                 .unwrap();
             hold.checkout().with_promo("FIFTH").await.unwrap();
             let (order, tickets, _session) = bought(&cluster, &hold).await;
-            assert_eq!(order.total, Money::usd(10240));
+            assert_eq!(order.total, usd(10240));
             assert_eq!(
                 tickets
                     .iter()
-                    .map(|ticket| (
-                        ticket.seat_id,
-                        ticket.seat_label.clone(),
-                        ticket.price.clone()
-                    ))
+                    .map(|ticket| (ticket.seat_id, ticket.seat_label.clone(), ticket.price))
                     .collect::<Vec<_>>(),
                 [
-                    (Some(a3.id), Some(a3.label.clone()), Money::usd(7900)),
-                    (Some(b3.id), Some(b3.label.clone()), Money::usd(4900)),
+                    (Some(a3.id), Some(a3.label.clone()), usd(7900)),
+                    (Some(b3.id), Some(b3.label.clone()), usd(4900)),
                 ]
             );
             assert_eq!(labels(&hold).await, [a3.label.clone(), b3.label.clone()]);
@@ -2250,7 +2257,7 @@ async fn a_ticket_carries_its_seat_to_the_gate_and_its_refund_is_its_own_price()
             assert_eq!(scanned.seat_label.as_deref(), Some("Stalls, row A, seat 3"));
 
             let refund = tickets[1].refund().await.unwrap();
-            assert_eq!(refund.amount, Money::usd(3920), "its $49 of $128, less 20%");
+            assert_eq!(refund.amount, usd(3920), "its $49 of $128, less 20%");
             let map = concert.seat_map().await.unwrap();
             let row = |index: usize| &map.sections[0].rows[index].seats[2];
             assert_eq!(
@@ -2472,7 +2479,7 @@ async fn holds_of_a_sale_with_a_waiting_room_need_the_buyers_own_admission_stand
                 .create()
                 .name("General admission")
                 .capacity(3)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .await
                 .unwrap();
             concert.waiting_room().create().await.unwrap();
@@ -2858,8 +2865,8 @@ async fn a_bundle_holds_every_ticket_type_in_it_or_none_and_is_refunded_a_bundle
             // Checkout charges the bundle's price, and each ticket costs its share...
             let (order, tickets, _) = bought(&cluster, &hold).await;
             assert_eq!(
-                (order.quantity, order.bundle_id, order.total.clone()),
-                (6, Some(weekend.id), Money::usd(25_800))
+                (order.quantity, order.bundle_id, order.total),
+                (6, Some(weekend.id), usd(25_800))
             );
             let issued: Vec<_> = tickets
                 .iter()
@@ -2888,10 +2895,7 @@ async fn a_bundle_holds_every_ticket_type_in_it_or_none_and_is_refunded_a_bundle
 
             // A ticket of a bundle is refunded with the rest of its bundle, at what it cost...
             let refund = tickets[4].refund().await.unwrap();
-            assert_eq!(
-                (refund.amount.clone(), refund.quantity),
-                (Money::usd(12_900), 3)
-            );
+            assert_eq!((refund.amount, refund.quantity), (usd(12_900), 3));
             let voided: Vec<i64> = refund
                 .tickets()
                 .order_by(Ticket::number)
@@ -2913,7 +2917,7 @@ async fn a_bundle_holds_every_ticket_type_in_it_or_none_and_is_refunded_a_bundle
 
             // ...and the last bundle refunds the order...
             let refund = order.refund().tickets(&tickets[1..2]).await.unwrap();
-            assert_eq!((refund.amount, refund.quantity), (Money::usd(12_900), 3));
+            assert_eq!((refund.amount, refund.quantity), (usd(12_900), 3));
             assert_eq!(
                 Order::find_or_fail(order.id).await.unwrap().status,
                 OrderStatus::Refunded
@@ -2976,7 +2980,7 @@ async fn a_bundle_is_made_of_its_events_ticket_types_and_refused_when_it_cant_be
                 .create()
                 .name("Programme")
                 .capacity(10)
-                .price(Money::eur(500))
+                .price(Money::of_minor(500, "EUR").unwrap())
                 .await
                 .unwrap();
             assert!(invalid(refused(weekend.add(&programme).await), "one currency"));
@@ -2984,7 +2988,7 @@ async fn a_bundle_is_made_of_its_events_ticket_types_and_refused_when_it_cant_be
                 .bundles()
                 .create()
                 .name("Weekend")
-                .price(Money::usd(100))
+                .price(usd(100))
                 .await
                 .unwrap();
             assert!(invalid(
@@ -3133,14 +3137,14 @@ async fn a_bundle_with_seats_gets_the_best_side_by_side_and_behind_a_waiting_roo
                 .create()
                 .name("Dinner")
                 .capacity(20)
-                .price(Money::usd(3000))
+                .price(usd(3000))
                 .await
                 .unwrap();
             let night = concert
                 .bundles()
                 .create()
                 .name("Dinner and a show")
-                .price(Money::usd(6900))
+                .price(usd(6900))
                 .await
                 .unwrap();
             night.add(&reserved).await.unwrap();
@@ -3161,10 +3165,10 @@ async fn a_bundle_with_seats_gets_the_best_side_by_side_and_behind_a_waiting_roo
             assert_eq!(
                 issued,
                 [
-                    (Some("Stalls, row A, seat 5"), 4_279),
-                    (Some("Stalls, row A, seat 6"), 4_279),
-                    (None, 2_621),
-                    (None, 2_621),
+                    (Some("Stalls, row A, seat 5"), 4_280),
+                    (Some("Stalls, row A, seat 6"), 4_280),
+                    (None, 2_620),
+                    (None, 2_620),
                 ]
             );
 
@@ -3376,7 +3380,7 @@ async fn stripe_charges_exactly_the_orders_total_and_closes_the_session_with_its
                     .create()
                     .name(name)
                     .capacity(10)
-                    .price(Money::usd(4000))
+                    .price(usd(4000))
                     .await
                     .unwrap();
                 days.push(day);
@@ -3385,7 +3389,7 @@ async fn stripe_charges_exactly_the_orders_total_and_closes_the_session_with_its
                 .bundles()
                 .create()
                 .name("Weekend")
-                .price(Money::usd(10000))
+                .price(usd(10000))
                 .await
                 .unwrap();
             for day in &days {
@@ -3398,10 +3402,31 @@ async fn stripe_charges_exactly_the_orders_total_and_closes_the_session_with_its
                 .create()
                 .name("Tokyo")
                 .capacity(10)
-                .price(Money::new(5000, "jpy"))
+                .price(Money::of_minor(5000, "JPY").unwrap())
                 .await
                 .unwrap();
             let tokyo = yen.hold(2).await.unwrap();
+            // ...and krónur, whole by ISO 4217, in hundredths, 5,000 ISK as 500000...
+            let krona = concert
+                .ticket_types()
+                .create()
+                .name("Reykjavík")
+                .capacity(10)
+                .price(Money::of(5000, "ISK").unwrap())
+                .await
+                .unwrap();
+            let reykjavik = krona.hold(2).await.unwrap();
+            // ...while Iraqi dinars, in thousandths by ISO 4217, go in hundredths, so 5.125 IQD is
+            // no unit price Stripe takes, and two are one line of 10.25...
+            let dinar = concert
+                .ticket_types()
+                .create()
+                .name("Baghdad")
+                .capacity(10)
+                .price(Money::of("5.125", "IQD").unwrap())
+                .await
+                .unwrap();
+            let baghdad = dinar.hold(2).await.unwrap();
 
             let opened = std::sync::atomic::AtomicUsize::new(0);
             let http = client::fake().with(
@@ -3412,27 +3437,42 @@ async fn stripe_charges_exactly_the_orders_total_and_closes_the_session_with_its
                 },
             );
             let sent = || form(http.sent().last().unwrap());
+            let mut forms = Vec::new();
             for (hold, total) in [
-                (&seats, Money::usd(12_899)),
-                (&bundle, Money::usd(10_000)),
-                (&tokyo, Money::new(10_000, "jpy")),
+                (&seats, usd(12_899)),
+                (&bundle, usd(10_000)),
+                (&tokyo, Money::of_minor(10_000, "JPY").unwrap()),
+                (&reykjavik, Money::of(10_000, "ISK").unwrap()),
+                (&baghdad, Money::of("10.250", "IQD").unwrap()),
             ] {
                 let order = hold.checkout().await.unwrap().order;
                 assert_eq!(order.total, total);
                 let form = sent();
+                forms.push(form.clone());
                 let field = |name: &str| form[name].parse::<i64>().unwrap();
                 assert_eq!(
                     field("line_items[0][quantity]")
                         * field("line_items[0][price_data][unit_amount]"),
-                    total.amount,
+                    total.to_stripe_amount().unwrap(),
                     "{form:?}"
                 );
-                assert_eq!(form["line_items[0][price_data][currency]"], total.currency);
+                assert_eq!(
+                    form["line_items[0][price_data][currency]"],
+                    total.stripe_currency()
+                );
                 // A hold of ten minutes is shorter than Stripe allows, so its session closes 40
                 // minutes after its order was made, leaving ten for a retry...
                 assert_eq!(field("expires_at"), order.created_at.as_second() + 40 * 60);
             }
-            assert_eq!(sent()["line_items[0][price_data][unit_amount]"], "5000");
+            let line = |form: &std::collections::HashMap<String, String>| {
+                (
+                    form["line_items[0][quantity]"].clone(),
+                    form["line_items[0][price_data][unit_amount]"].clone(),
+                )
+            };
+            assert_eq!(line(&forms[2]), ("2".to_owned(), "5000".to_owned()));
+            assert_eq!(line(&forms[3]), ("2".to_owned(), "500000".to_owned()));
+            assert_eq!(line(&forms[4]), ("1".to_owned(), "1025".to_owned()));
 
             // A hold of two hours closes its session with it. A server that dies before saving
             // the session leaves the next to ask Stripe again, with the same key and time...
@@ -3692,7 +3732,7 @@ async fn a_refund_that_failed_after_the_gateway_took_it_is_marked_failed_and_tak
             let refund = Refund::find_or_fail(refund.id).await.unwrap();
             assert_eq!(refund.status, RefundStatus::Failed);
             let order = Order::find_or_fail(order.id).await.unwrap();
-            assert_eq!(order.refunded, Money::usd(0));
+            assert_eq!(order.refunded, usd(0));
             assert_eq!(
                 outbox("RefundFailed").await,
                 1,
@@ -3701,7 +3741,7 @@ async fn a_refund_that_failed_after_the_gateway_took_it_is_marked_failed_and_tak
             let events = event::fake();
             Outbox::publish().await.unwrap();
             events.assert_dispatched_where::<RefundFailed>(|failed| {
-                failed.refund_id == refund.id && failed.amount == Money::usd(9800)
+                failed.refund_id == refund.id && failed.amount == usd(9800)
             });
         })
         .await;
@@ -3726,7 +3766,7 @@ async fn a_late_payment_that_would_pass_a_limit_is_refunded_as_if_its_stock_had_
                     .create()
                     .name(name)
                     .capacity(10)
-                    .price(Money::usd(4900));
+                    .price(usd(4900));
                 let ticket_type = match max {
                     Some(max) => ticket_type.max_per_user(max).await,
                     None => ticket_type.await,
@@ -4132,7 +4172,7 @@ async fn a_hold_of_a_ticket_type_loaded_before_its_pool_or_limits_changed_takes_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn amounts_in_krona_shillings_and_dinars_are_ones_stripe_takes() {
+async fn amounts_in_ariary_dinars_and_krona_are_ones_stripe_takes() {
     let cluster = one().await;
     cluster
         .on(0, async || {
@@ -4144,28 +4184,34 @@ async fn amounts_in_krona_shillings_and_dinars_are_ones_stripe_takes() {
                 .percent_off(15)
                 .await
                 .unwrap();
-            // ISK and UGX are in hundredths that must be 00, three-decimal dinars in fils whose
-            // last digit must be 0: 999 ISK, 3,333 UGX and 5.120 KWD, three tickets each, 15% off,
-            // then refunded a ticket at a time...
-            for (price, step) in [
-                (Money::new(99_900, "isk"), 100),
-                (Money::new(333_300, "ugx"), 100),
-                (Money::new(5_120, "kwd"), 10),
+            // Stripe takes MGA in whole ariary, which ISO 4217 counts in hundredths, KWD in fils
+            // whose last digit is 0, IQD in hundredths of the dinar, which ISO 4217 counts in
+            // thousandths, and ISK in whole krónur: three tickets each, 15% off, then refunded a
+            // ticket at a time...
+            for price in [
+                Money::of("999.00", "MGA").unwrap(),
+                Money::of("5.120", "KWD").unwrap(),
+                Money::of("333.330", "IQD").unwrap(),
+                Money::of(999, "ISK").unwrap(),
             ] {
                 let ticket_type = concert
                     .ticket_types()
                     .create()
-                    .name(price.currency.to_uppercase())
+                    .name(price.currency.code())
                     .capacity(10)
-                    .price(price.clone())
+                    .price(price)
                     .await
                     .unwrap();
                 let hold = ticket_type.hold(3).await.unwrap();
                 let checkout = hold.checkout().with_promo("EARLY").await.unwrap();
                 let order = checkout.order;
                 assert!(order.discount.amount > 0);
-                assert_eq!(order.discount.amount % step, 0, "{}", order.discount);
-                assert_eq!(order.total.amount % step, 0, "{}", order.total);
+                assert!(
+                    order.discount.to_stripe_amount().is_ok(),
+                    "{}",
+                    order.discount
+                );
+                assert!(order.total.to_stripe_amount().is_ok(), "{}", order.total);
                 cluster.gateway.pay(&checkout.session_id).await.unwrap();
                 let mut refunded = 0;
                 for ticket in order
@@ -4176,22 +4222,25 @@ async fn amounts_in_krona_shillings_and_dinars_are_ones_stripe_takes() {
                     .unwrap()
                 {
                     let refund = ticket.refund().await.unwrap();
-                    assert_eq!(refund.amount.amount % step, 0, "{}", refund.amount);
+                    assert!(
+                        refund.amount.to_stripe_amount().is_ok(),
+                        "{}",
+                        refund.amount
+                    );
                     refunded += refund.amount.amount;
                 }
                 assert_eq!(refunded, order.total.amount);
             }
             let sent = cluster.gateway.refunds();
-            assert_eq!(sent.len(), 9);
+            assert_eq!(sent.len(), 12);
             for refund in sent {
-                let step = if refund.amount.currency == "kwd" {
-                    10
-                } else {
-                    100
-                };
-                assert_eq!(refund.amount.amount % step, 0, "{}", refund.amount);
+                assert!(
+                    refund.amount.to_stripe_amount().is_ok(),
+                    "{}",
+                    refund.amount
+                );
             }
-            // A fixed amount off is rounded down to whole krónur too...
+            // A fixed amount off is rounded down to whole ariary too...
             let flat = concert
                 .promo_codes()
                 .create()
@@ -4199,15 +4248,10 @@ async fn amounts_in_krona_shillings_and_dinars_are_ones_stripe_takes() {
                 .amount_off(1_050)
                 .await
                 .unwrap();
-            assert_eq!(
-                flat.discount(&Money::new(99_900, "isk")),
-                Money::new(1_000, "isk")
-            );
-            assert_eq!(flat.discount(&Money::usd(99_900)), Money::usd(1_050));
-            assert_eq!(
-                flat.discount(&Money::new(950, "isk")),
-                Money::new(950, "isk")
-            );
+            let mga = |amount| Money::of(amount, "MGA").unwrap();
+            assert_eq!(flat.discount(&mga("999.00")), mga("10.00"));
+            assert_eq!(flat.discount(&usd(99_900)), usd(1_050));
+            assert_eq!(flat.discount(&mga("9.50")), mga("9.50"));
         })
         .await;
 }

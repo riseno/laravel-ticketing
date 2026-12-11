@@ -120,7 +120,7 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         id: outbox::id(),
         order_id: order.id,
         user_id: order.user_id,
-        total: order.total.clone(),
+        total: order.total,
         late,
     })
     .await?;

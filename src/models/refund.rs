@@ -11,8 +11,7 @@ use crate::database::clock;
 use crate::events::{OrderRefunded, RefundFailed, RefundIssued, outbox};
 use crate::models::order::{self, ORDERS};
 use crate::models::ticket::TICKETS;
-use crate::money::step;
-use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, payments};
+use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, money, payments};
 
 pub(crate) const REFUNDS: &str = "ticketing_refunds";
 
@@ -90,7 +89,7 @@ pub struct Refund {
 /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
 /// let tickets = order.tickets().get().await?;
 /// let refund = order.refund().tickets(&tickets[..2]).await?;
-/// let goodwill = order.refund().amount(Money::usd(1000)).await?;
+/// let goodwill = order.refund().amount(Money::of("10.00", "USD")?).await?;
 /// # Ok(()) }
 /// ```
 #[must_use = "a refund does nothing until it's awaited"]
@@ -134,8 +133,8 @@ impl RefundRequest {
     /// use laravel_ticketing::Money;
     ///
     /// # async fn example(order: laravel_ticketing::Order, ticket: laravel_ticketing::Ticket) -> laravel::Result<()> {
-    /// let goodwill = order.refund().amount(Money::usd(1000)).await?;
-    /// let less_a_fee = ticket.refund().amount(Money::usd(4400)).await?;
+    /// let goodwill = order.refund().amount(Money::of("10.00", "USD")?).await?;
+    /// let less_a_fee = ticket.refund().amount(Money::of("44.00", "USD")?).await?;
     /// # Ok(()) }
     /// ```
     pub fn amount(mut self, amount: Money) -> Self {
@@ -170,9 +169,7 @@ impl RefundRequest {
         } else {
             Vec::new()
         };
-        let refundable = order
-            .total
-            .with_amount(order.total.amount - order.refunded.amount);
+        let refundable = order.total.subtract(order.refunded)?;
         let amount = match &self.amount {
             Some(amount) if amount.currency != order.total.currency => {
                 return Err(invalid(&format!(
@@ -187,21 +184,36 @@ impl RefundRequest {
             Some(amount) if amount.amount > refundable.amount => {
                 return Err(Error::RefundTooLarge {
                     order: order.id,
-                    requested: amount.clone(),
+                    requested: *amount,
                     refundable,
                 }
                 .into());
             }
             Some(amount) => amount.amount,
             None if everything => refundable.amount,
-            // A money-only refund may have taken some of the tickets' shares already...
+            // A money-only refund may have taken some of the tickets' shares already, and the
+            // order's last tickets get what's left, so the refunds of an order 0.1 refunded in
+            // part, which split the odd cents otherwise, still add up to its total...
             None => {
-                let (prices, step) = (weights(&order).await?, step(&order.total.currency));
-                tickets
-                    .iter()
-                    .map(|ticket| share(order.total.amount, step, &prices, ticket.number))
-                    .sum::<i64>()
-                    .min(refundable.amount)
+                let left = (order.tickets())
+                    .filter(Ticket::status.eq(TicketStatus::Valid))
+                    .count()
+                    .await?;
+                if u64::try_from(tickets.len()).is_ok_and(|tickets| tickets == left) {
+                    refundable.amount
+                } else {
+                    let shares = money::shares(order.total, &weights(&order).await?);
+                    let share = |ticket: &Ticket| {
+                        let nth = usize::try_from(ticket.number - 1).ok();
+                        nth.and_then(|nth| shares.get(nth))
+                            .map_or(0, |share| share.amount)
+                    };
+                    tickets
+                        .iter()
+                        .map(share)
+                        .sum::<i64>()
+                        .min(refundable.amount)
+                }
             }
         };
         let refund = create(
@@ -258,10 +270,11 @@ pub(crate) async fn create(
         let order = Order::find_or_fail(order.id).await?;
         return Err(Error::RefundTooLarge {
             order: order.id,
-            requested: order.total.with_amount(amount),
-            refundable: order
-                .total
-                .with_amount(order.total.amount - order.refunded.amount),
+            requested: Money {
+                amount,
+                ..order.total
+            },
+            refundable: order.total.subtract(order.refunded)?,
         }
         .into());
     }
@@ -344,7 +357,7 @@ pub(crate) async fn failed(refund: &Refund) -> laravel::Result<()> {
         refund_id: refund.id,
         order_id: order.id,
         user_id: order.user_id,
-        amount: refund.amount.clone(),
+        amount: refund.amount,
     })
     .await
 }
@@ -375,7 +388,7 @@ pub(crate) async fn finish(order: i64) -> laravel::Result<()> {
         id: outbox::id(),
         order_id: order.id,
         user_id: order.user_id,
-        amount: order.refunded.clone(),
+        amount: order.refunded,
         reason: order.refund_reason.unwrap_or_else(|| "requested".into()),
     })
     .await
@@ -394,7 +407,7 @@ pub(crate) async fn issued(refund: &Refund) -> laravel::Result<()> {
         refund_id: refund.id,
         order_id: order.id,
         user_id: order.user_id,
-        amount: refund.amount.clone(),
+        amount: refund.amount,
         ticket_ids,
         reason: refund.reason.clone(),
     })
@@ -435,7 +448,7 @@ async fn with_their_bundles(order: &Order, ids: &[i64]) -> laravel::Result<Vec<i
 }
 
 /// What each ticket of the order weighs in its refund share, by number: its price, or one each
-/// when its tickets don't all say, such as before they're issued or when they cost nothing.
+/// when its tickets don't all say, such as before they're issued.
 async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
     let prices: Vec<i64> = order
         .tickets()
@@ -443,74 +456,9 @@ async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
         .pluck(Ticket::price.amount)
         .await?;
     let counted = usize::try_from(order.quantity).is_ok_and(|quantity| prices.len() == quantity);
-    Ok(if counted && prices.iter().sum::<i64>() > 0 {
+    Ok(if counted {
         prices
     } else {
         vec![1; usize::try_from(order.quantity).unwrap_or(0)]
     })
-}
-
-/// What ticket `number` paid of `total`, when each ticket weighs its `weights`, by number: the
-/// total split by weight in multiples of `step`, the smallest amount Stripe takes in the currency
-/// (see `money::step`), so the shares of every ticket add up to the total, with no cent lost to
-/// rounding. The last share also takes what's left of a total that isn't a multiple of `step`.
-pub(crate) fn share(total: i64, step: i64, weights: &[i64], number: i64) -> i64 {
-    let upto = |n: i64| -> i128 {
-        weights
-            .iter()
-            .take(usize::try_from(n).unwrap_or(0))
-            .map(|&weight| i128::from(weight))
-            .sum()
-    };
-    let all = upto(i64::MAX).max(1);
-    let last = i64::try_from(weights.len()).unwrap_or(i64::MAX);
-    let (steps, rest) = (i128::from(total / step), i128::from(total % step));
-    let split =
-        |n: i64| steps * upto(n) / all * i128::from(step) + if n >= last { rest } else { 0 };
-    i64::try_from(split(number) - split(number - 1)).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::share;
-
-    #[test]
-    fn shares_add_up_to_the_total() {
-        let shares = |total, weights: &[i64]| {
-            (1..=weights.len() as i64)
-                .map(|n| share(total, 1, weights, n))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(shares(10_000, &[1, 1, 1]), [3333, 3333, 3334]);
-        assert_eq!(shares(9_999, &[1; 7]).iter().sum::<i64>(), 9_999);
-        assert_eq!(shares(1, &[1, 1]), [0, 1]);
-        assert_eq!(shares(0, &[1, 1]), [0, 0]);
-        // Seats at $79 and $49, 20% off: each gives back its own price, less the discount...
-        assert_eq!(shares(10_240, &[7900, 4900]), [6320, 3920]);
-        assert_eq!(
-            shares(9_999, &[7900, 4900, 4900]).iter().sum::<i64>(),
-            9_999
-        );
-    }
-
-    #[test]
-    fn shares_are_amounts_stripe_takes_in_the_currency() {
-        let shares = |total, step, weights: &[i64]| {
-            (1..=weights.len() as i64)
-                .map(|n| share(total, step, weights, n))
-                .collect::<Vec<_>>()
-        };
-        // 100 ISK for three tickets is whole krónur each, 10,000 in Stripe's hundredths...
-        assert_eq!(shares(10_000, 100, &[1, 1, 1]), [3300, 3300, 3400]);
-        assert_eq!(shares(1_000_000, 100, &[7900, 4900]), [617_100, 382_900]);
-        // ...and 10 KWD for three, in fils, ends each in 0; a total that doesn't leaves its
-        // odd fils to the last...
-        assert_eq!(shares(10_000, 10, &[1, 1, 1]), [3330, 3330, 3340]);
-        assert_eq!(shares(10_005, 10, &[1, 1, 1]), [3330, 3330, 3345]);
-        for (total, step, weights) in [(987_600, 100, &[3, 1, 2][..]), (5_120, 10, &[1; 7][..])] {
-            let shares = shares(total, step, weights);
-            assert_eq!(shares.iter().sum::<i64>(), total);
-            assert!(shares.iter().all(|share| share % step == 0), "{shares:?}");
-        }
-    }
 }

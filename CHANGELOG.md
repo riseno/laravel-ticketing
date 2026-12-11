@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** money is [laravel-currency](https://crates.io/crates/laravel-currency)'s `Money`, with its `stripe` feature, still `laravel_ticketing::Money` and in the prelude: amounts in ISO 4217's minor units and codes in capitals, where 0.1 kept Stripe's units and lowercase codes. `Money::new`, `Money::usd`, `Money::eur` and `with_amount` are gone, `times` returns a `Result`, and `Currency` and `Rounding` are re-exported beside `Money`. [Upgrading from 0.1](#upgrading-from-01) has the steps.
+- Stripe is sent each amount in its own units, by laravel-currency's `to_stripe_amount`, and its webhooks' amounts are read by `Money::from_stripe`. A checkout's line shows the quantity at a unit price only when Stripe takes that unit price.
+- Discounts round down by `for_stripe`, and refund shares, a bundle's parts and its tickets' prices are split by `allocate_for_stripe`, which gives an odd cent to the first shares, where 0.1 gave it to the last.
+- A refund of an order's last tickets gives back what's left of the order, so one that 0.1 refunded in part still adds up to its total.
+- A migration, `0001_01_02_000008`, puts every stored currency code in capitals and rescales the amounts of ISK, UGX, UYI, MGA, CLF, UYW, IQD and LYD, in the money columns, the seats' own prices, the promo codes' amounts off, and the events and webhooks still to be handled. It stops at a currency laravel-currency doesn't know, and says how to define it.
+
+## Upgrading from 0.1
+
+0.2 keeps money as laravel-currency's `Money`. For most currencies only the code's case changes; for eight, whose Stripe units aren't ISO 4217's, the amounts change too:
+
+| Currency | 0.1 kept, as Stripe counts | 0.2 keeps, as ISO 4217 counts | 5,000 of it, 0.1 then 0.2 |
+| --- | --- | --- | --- |
+| ISK, UGX, UYI | hundredths | whole units | `500000`, `5000` |
+| MGA | whole units | hundredths | `5000`, `500000` |
+| CLF, UYW | hundredths | ten-thousandths | `500000`, `50000000` |
+| IQD, LYD | hundredths | thousandths | `500000`, `5000000` |
+| every other | its minor units | the same | `500000` for USD, `5000` for JPY, `5000000` for KWD |
+
+**Deploy it with every server stopped.** 0.1 and 0.2 can't share a migrated database: 0.1 would compare the payments its webhooks bring, in lowercase, with orders in capitals and leave them unsettled, and send Stripe the eight currencies' amounts in the wrong units. So:
+
+1. Stop the web servers and the scheduler, so no hold, payment or event comes in. Stripe sends again the webhooks it couldn't deliver.
+2. Let 0.1's queue workers finish the queue, as with `queue:work --stop-when-empty`, and retry or delete the failed jobs of queued listeners.
+3. Define any currency of your own, or one ISO 4217 withdrew, such as BGN, with `Currency::define("BGN", 2)` in your application's `configure()`, before `Application::configure()`.
+4. Deploy 0.2, run `migrate`, then start everything.
+
+**In code.** `Money` is `Copy`, its constructors return a `Result`, and it takes codes in any case:
+
+```rust
+// 0.1
+let ga = concert.ticket_types().create().name("GA").capacity(500).price(Money::usd(4900)).await?;
+let krona = Money::new(500_000, "isk");          // 5,000 ISK, in Stripe's hundredths
+let three = ga.price.times(3);
+let fee = ga.price.with_amount(250);
+let usd = order.total.currency == "usd";
+gateway.partly_refunded_webhook(&session, order.total.clone());
+
+// 0.2
+let ga = concert.ticket_types().create().name("GA").capacity(500).price(Money::of("49.00", "USD")?).await?;
+let krona = Money::of(5_000, "ISK")?;            // or Money::from_stripe(500_000, "isk")?
+let three = ga.price.times(3)?;
+let fee = Money { amount: 250, ..ga.price };     // or Money::of_minor(250, ga.price.currency)?
+let usd = order.total.currency.code() == "USD";
+gateway.partly_refunded_webhook(&session, order.total);
+```
+
+- A promo code's `amount_off`, an `EventSeat`'s `price` and `held_price`, and `.amount(..)` of a refund are in ISO 4217's minor units too.
+- A `PaymentGateway` of your own gets ISO amounts in `CheckoutRequest.order` and `refund(&order, &amount, ..)`, and gives them in `PaymentEvent::Paid`'s `amount` and `Refunded`'s `amount_refunded`: convert from your gateway's units, as the Stripe gateway does with `Money::from_stripe`.
+- `Display` is still `49.00 USD`, with ISO's decimals: `5 ISK` and `100.00 MGA`, where 0.1 showed `5.00 ISK` and `100 MGA`.
+
+**In JSON.** Models, events, the seat map and refusals carry the code in capitals and ISO's amount: `{"amount": 4900, "currency": "usd"}` is `{"amount": 4900, "currency": "USD"}`, and `{"amount": 500000, "currency": "isk"}` is `{"amount": 5000, "currency": "ISK"}`. laravel-currency reads codes in any case.
+
+**In stored data.** The migration `0001_01_02_000008` rewrites, in one transaction on SQLite, PostgreSQL and MySQL:
+
+- every `*_currency` column of ticket types, price tiers, bundles, holds, orders, refunds and tickets, in capitals, and the amount beside it, rescaled for the currencies above;
+- the seats' own prices and held prices, in their ticket type's currency, and promo codes' `amount_off`, in their event's currency when all its ticket types have one;
+- the outbox's events not published yet and the webhooks not handled yet, whose money is rescaled and in capitals. Published events and handled webhooks are history the package doesn't read again, and stay as 0.1 wrote them.
+
+An amount of ISK, UGX or UYI that isn't whole units, which only a price set so or a 0.1.0 discount could make, goes to the nearest unit. A currency laravel-currency doesn't know stops the migration with an error that names the table and the code, and says to define it; nothing is changed until it runs again.
+
+**In events.** Their money is laravel-currency's, so a listener reads `paid.total.amount` in ISO's units. The outbox's waiting events are migrated with the rest. A queued listener's job that 0.1 pushed carries 0.1's amounts, and the queue restores the event through `Money`'s own deserializer, which reads the lowercase code but can't tell 0.1's units from 0.2's, so such a job of the eight currencies above would be off by 10 or 100. That's why the queue empties first: the application's queue isn't the package's to rewrite.
+
 ## 0.1.1
 
 Released 2026-12-10.

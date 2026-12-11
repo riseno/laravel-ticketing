@@ -34,6 +34,8 @@ Requirements: Rust 1.99, `laravel-rust` 0.3.0, and PostgreSQL 13 or later or MyS
 laravel-ticketing = "0.1"
 ```
 
+**Upgrading from 0.1?** Money is laravel-currency's `Money` now, in ISO 4217's minor units, and a migration moves what 0.1 stored to them, so stop every server and let the queue empty before you deploy and `migrate`. [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01), in the CHANGELOG, has the steps and what changes in code, JSON, stored data and events.
+
 Register the provider, implement `HasTickets` for your user, then run `migrate`:
 
 ```rust
@@ -62,13 +64,13 @@ use laravel_ticketing::prelude::*;
 
 let concert = Event::create().name("Rust Fest").starts_at(starts).max_per_user(8).await?;
 let ga = concert.ticket_types().create()
-    .name("General admission").capacity(500).price(Money::usd(4900)).await?;
+    .name("General admission").capacity(500).price(Money::of("49.00", "USD")?).await?;
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
 
 let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
 let hold = reserved.hold_seats(seat_ids).for_user(&user).await?;     // or Err(SeatTaken)
 let map = concert.seat_map().await?;                                 // JSON for a seat picker
-let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?; // then weekend.add(&ga)
+let weekend = concert.bundles().create().name("Weekend").price(Money::of("129.00", "USD")?).await?;
 let hold = weekend.hold(2).for_user(&user).await?;                   // every ticket type in it, or none
 let admission = concert.waiting_room().join(&user).await?;           // a fair place in line, then a token
 let hold = ga.hold(2).for_user(&user).admission(&token).await?;      // or Err(AdmissionRequired)
@@ -97,17 +99,18 @@ Events, ticket types, pools, price tiers and promo codes are models, so the fram
 let concert = Event::create().name("Rust Fest").starts_at(starts).await?;
 let venue = concert.pools().create().name("Venue").capacity(800).await?;
 let ga = concert.ticket_types().create()
-    .name("General admission").capacity(700).price(Money::usd(4900))
+    .name("General admission").capacity(700).price(Money::of("49.00", "USD")?)
     .pool(&venue).max_per_order(4).max_per_user(6)
     .await?;
 let vip = concert.ticket_types().create()
-    .name("VIP").capacity(150).price(Money::usd(14900)).pool(&venue)
+    .name("VIP").capacity(150).price(Money::of("149.00", "USD")?).pool(&venue)
     .await?;
 ```
 
+- **Money** is [laravel-currency](https://crates.io/crates/laravel-currency)'s `Money`, which the prelude brings in: `Money::of("49.00", "USD")?`, or `Money::of_minor(4900, "USD")?` in cents. `amount` counts the currency's minor units as ISO 4217 does, cents, yen or fils, and a model field `price: Money` is the columns `price_amount` and `price_currency`, and `{"amount": 4900, "currency": "USD"}` in JSON. Adding, multiplying, sharing and formatting it are laravel-currency's.
 - **Capacity**: a ticket type sells `capacity`, and a **pool** caps several types together, so the venue's 800 holds whatever the mix.
 - **Timed slots** are ticket types with a start and an end, each with its own capacity: `.slot_starts_at(ten).slot_ends_at(half_past)`. A pool gives the day its limit.
-- **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
+- **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::of("39.00", "USD")?).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
 - **Promo codes** take a percentage or an amount off, with optional `max_uses` and `expires_at`. Codes match without regard to case.
 - **Limits**: `max_per_order` caps one hold, `max_per_user` caps what one user holds and buys of the type, and the event's `max_per_user` caps it across all its types together, each counted in the database: `Event::create().name("Rust Fest").max_per_user(8)`.
 
@@ -123,15 +126,16 @@ stalls.add_row("B", 1..=20).await?;
 
 let concert = Event::create().name("Rust Fest").venue(&hall).await?;
 let reserved = concert.ticket_types().create()
-    .name("Reserved").capacity(0).price(Money::usd(4900)).await?;
-reserved.add_seats(&stalls).rows(["A"]).price(Money::usd(7900)).await?; // the front row, at its own price
-reserved.add_seats(&stalls).await?;                                     // the rest, at the type's
+    .name("Reserved").capacity(0).price(Money::of("49.00", "USD")?).await?;
+let front = Money::of("79.00", "USD")?;
+reserved.add_seats(&stalls).rows(["A"]).price(front).await?;       // the front row, at its own price
+reserved.add_seats(&stalls).await?;                                // the rest, at the type's
 
-let map = concert.seat_map().await?;                                    // return Json(map) to the seat picker
-let hold = reserved.hold_seats([a12, a13]).for_user(&user).await?;      // these seats, or Err(SeatTaken)
-let hold = reserved.hold(2).for_user(&user).await?;                     // the best 2 side by side
-let hold = reserved.hold(2).accessible().await?;                        // with an accessible seat
-println!("{}", hold.seats().get().await?[0].label);                     // "Stalls, row A, seat 12"
+let map = concert.seat_map().await?;                               // return Json(map) to the seat picker
+let hold = reserved.hold_seats([a12, a13]).for_user(&user).await?; // these seats, or Err(SeatTaken)
+let hold = reserved.hold(2).for_user(&user).await?;                // the best 2 side by side
+let hold = reserved.hold(2).accessible().await?;                   // with an accessible seat
+println!("{}", hold.seats().get().await?[0].label);                // "Stalls, row A, seat 12"
 ```
 
 - **The seat map** has the venue's sections, rows from the front and seats from the left, each with its id, label, `x` and `y`, whether it's accessible or a companion seat, and for this event its ticket type, price and status.
@@ -148,7 +152,7 @@ println!("{}", hold.seats().get().await?[0].label);                     // "Stal
 A bundle sells several ticket types together, at a price of its own: both days of a festival, a ticket and parking, dinner and a seat at the show. An add-on, such as parking or a T-shirt, is a ticket type with a capacity of its own, sold in bundles, alone, or both.
 
 ```rust
-let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?;
+let weekend = concert.bundles().create().name("Weekend").price(Money::of("129.00", "USD")?).await?;
 weekend.add(&saturday).await?;
 weekend.add(&sunday).await?;
 weekend.add(&parking).await?;                                         // one of each, unless .quantity(n)
@@ -230,7 +234,7 @@ return Ok(Redirect::to(checkout.url));
 - **One Stripe account per application**: two applications on one account each get the other's events. If they must share one, give each its own `STRIPE_PREFIX`, such as `shop`. It starts the application's idempotency keys, as `shop-ticketing-order-7-checkout`, so they don't collide with the other's, nor, if you change it when you reset the database, with the keys Stripe keeps for a day. Its sessions, payments and refunds carry it as `metadata[ticketing_prefix]`, so its webhook route ignores the other's events. An event without a prefix, such as one of a session opened before the prefix was set, still counts. An application that hands `parse_stripe_event`'s webhooks to `Webhooks::receive` itself checks `stripe_event_is_for(body, prefix)` first.
 - **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there and the buyer's limits and admission allow them, as a hold would now. When they don't, it's refunded automatically, with `refund_reason = "payment_after_expiry"`. Stripe's delayed methods, such as SEPA and ACH debits, pay late as a rule.
 - **The amount it charged**: a payment of another amount than the order's total is left unsettled, and logged as an error, for you to look into.
-- **Amounts Stripe takes**: a promo code's discount is rounded down, and refunds are split by ticket, in amounts Stripe charges in the currency: whole krónur and shillings for ISK and UGX, which it takes in hundredths, and tens of fils for BHD, JOD, KWD, OMR and TND.
+- **Amounts Stripe takes**: Stripe gets each amount in its own units, which aren't ISO 4217's for a few currencies, so 5,000 ISK is sent as `500000`. A promo code's discount is rounded down, and refunds are split by ticket, to amounts Stripe charges: whole ariary for MGA, tens of fils for BHD, JOD, KWD, OMR and TND, and hundredths of the dinar for IQD and LYD.
 - **A free order**, such as with a 100% code, is paid at checkout without the gateway.
 - **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`. It closes the buyer's open checkout session first, so they can't pay there too. While the gateway can't close it, the payment fails with `Error::Gateway` and records nothing, so take no money yet.
 - **Another gateway**: implement `PaymentGateway`, register it with `TicketingServiceProvider::new().gateway(..)`, and send its webhooks to `Webhooks::receive`.
@@ -269,12 +273,12 @@ The check-in is one `UPDATE ... WHERE id = ? AND code = ? AND event_id = ? AND c
 A refund voids tickets, puts their stock back on sale and sends money back, for the whole order or part of it; a cancellation does the first two.
 
 ```rust
-let refund = order.refund().await?;                           // everything left
-let refund = ticket.refund().await?;                          // one ticket, at its share
-let refund = order.refund().tickets(&tickets[..2]).await?;    // some tickets
-let refund = order.refund().amount(Money::usd(1000)).await?;  // money only: the tickets stay
-let refund = ticket.refund().amount(Money::usd(4400)).await?; // a ticket, less a fee
-let order = order.cancel().await?;                            // a comp, or a refund made by hand
+let refund = order.refund().await?;                                     // everything left
+let refund = ticket.refund().await?;                                    // one ticket, at its share
+let refund = order.refund().tickets(&tickets[..2]).await?;              // some tickets
+let refund = order.refund().amount(Money::of("10.00", "USD")?).await?;  // money only: the tickets stay
+let refund = ticket.refund().amount(Money::of("44.00", "USD")?).await?; // a ticket, less a fee
+let order = order.cancel().await?;                                      // a comp, or a refund made by hand
 ```
 
 - **Each refund is a `Refund`**, in `order.refunds()`, with its `amount`, its `tickets()` and its `status`: `Refunded`, or `Pending` while the gateway retries. Its tickets are void and their stock back on sale, offered to the waitlist and uncounted from the buyer's limits, before the gateway is called.

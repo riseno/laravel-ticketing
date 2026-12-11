@@ -1,0 +1,410 @@
+//! Upgrading from 0.1: a database that laravel-ticketing 0.1.1, from crates.io, filled through its
+//! own API, then migrated and used by this version.
+
+mod common;
+
+use common::{User, after, application, user};
+use laravel::db::{self, col};
+use laravel::event;
+use laravel::testing::prelude::*;
+use laravel_ticketing::prelude::*;
+use laravel_ticketing::{
+    Currency, HoldRecord, OrderPaid, OrderStatus, Outbox, RefundIssued, testing,
+};
+use laravel_ticketing_0_1 as old;
+
+impl old::HasTickets for User {}
+
+/// What 0.1.1 made, by id.
+#[derive(Default)]
+struct Made {
+    ga: i64,
+    late: i64,
+    reserved: i64,
+    weekend: i64,
+    partly_refunded: i64,
+    bundled: i64,
+    seats_held: i64,
+    unpaid: i64,
+    unpaid_session: String,
+    ariary: i64,
+    dinars: i64,
+    dollars: i64,
+}
+
+/// An instance of 0.1.1 on `url`, its own migrations run, with its fake gateway.
+async fn version_0_1(url: &str) -> (Application, old::FakeGateway) {
+    let gateway = old::FakeGateway::new();
+    let given = gateway.clone();
+    let app = application(url)
+        .with_providers(move |providers| {
+            providers.add(old::TicketingServiceProvider::new().gateway(given));
+        })
+        .create();
+    app.command("migrate:fresh --force")
+        .await
+        .assert_successful();
+    (app, gateway)
+}
+
+/// A paid order of `hold`, through 0.1.1's checkout and its fake gateway's webhook.
+async fn bought(gateway: &old::FakeGateway, hold: &old::Hold, promo: Option<&str>) -> old::Order {
+    let checkout = match promo {
+        Some(code) => hold.checkout().with_promo(code).await,
+        None => hold.checkout().await,
+    }
+    .unwrap();
+    gateway.pay(&checkout.session_id).await.unwrap();
+    old::Order::find_or_fail(checkout.order.id).await.unwrap()
+}
+
+/// Fill the database as 0.1.1 does: in krónur, which it kept in Stripe's hundredths, in ariary,
+/// whole at Stripe, in dinars, in Stripe's hundredths, and in dollars and Kuwaiti dinars, in the
+/// same units as ISO 4217, each with its code in lowercase.
+async fn fill(gateway: &old::FakeGateway) -> Made {
+    let money = old::Money::new;
+    let (taylor, jess, abigail, nuno) = (
+        user("Taylor").await,
+        user("Jess").await,
+        user("Abigail").await,
+        user("Nuno").await,
+    );
+    let hall = old::Venue::create().name("Harpa").await.unwrap();
+    let stalls = hall.sections().create().name("Stalls").await.unwrap();
+    stalls.add_row("A", 1..=4).await.unwrap();
+    stalls.add_row("B", 1..=4).await.unwrap();
+    let airwaves = old::Event::create()
+        .name("Iceland Airwaves")
+        .venue(&hall)
+        .await
+        .unwrap();
+    let types = airwaves.ticket_types();
+    let ga = (types.create().name("General admission").capacity(100))
+        .price(money(500_000, "isk"))
+        .await
+        .unwrap();
+    let parking = (types.create().name("Parking").capacity(50))
+        .price(money(100_000, "isk"))
+        .await
+        .unwrap();
+    let late = (types.create().name("Late").capacity(50))
+        .price(money(550_000, "isk"))
+        .await
+        .unwrap();
+    late.price_tiers()
+        .create()
+        .name("Door")
+        .price(money(600_000, "isk"))
+        .await
+        .unwrap();
+    let reserved = (types.create().name("Reserved").capacity(0))
+        .price(money(500_000, "isk"))
+        .await
+        .unwrap();
+    (reserved.add_seats(&stalls).rows(["A"]))
+        .price(money(700_000, "isk"))
+        .await
+        .unwrap();
+    reserved.add_seats(&stalls).await.unwrap();
+    let reserved = old::TicketType::find_or_fail(reserved.id).await.unwrap();
+    let weekend = (airwaves.bundles().create().name("Weekend"))
+        .price(money(900_000, "isk"))
+        .await
+        .unwrap();
+    weekend.add(&ga).await.unwrap();
+    weekend.add(&parking).await.unwrap();
+    (airwaves.promo_codes().create().code("FRIENDS"))
+        .amount_off(50_000)
+        .await
+        .unwrap();
+
+    // Three tickets, 500 ISK off, one refunded by 0.1.1 at its share...
+    let hold = ga.hold(3).for_user(&taylor).await.unwrap();
+    let partly_refunded = bought(gateway, &hold, Some("FRIENDS")).await;
+    let tickets = partly_refunded.tickets().get().await.unwrap();
+    tickets[0].refund().await.unwrap();
+    let bundled = bought(
+        gateway,
+        &weekend.hold(1).for_user(&abigail).await.unwrap(),
+        None,
+    )
+    .await;
+    let seats: Vec<i64> = (reserved.seats())
+        .filter(old::EventSeat::price.is_not_null())
+        .pluck(old::EventSeat::id)
+        .await
+        .unwrap();
+    let seats_held = (reserved.hold_seats(seats[..2].to_vec()))
+        .for_user(&jess)
+        .expires_in(1.hours())
+        .await
+        .unwrap();
+    // ...and an order whose refund in the gateway's dashboard came before its payment, so the
+    // webhook waits to be handled again...
+    let unpaid = ga
+        .hold(2)
+        .for_user(&nuno)
+        .expires_in(1.hours())
+        .await
+        .unwrap();
+    let checkout = unpaid.checkout().await.unwrap();
+    let refunded = gateway.partly_refunded_webhook(&checkout.session_id, money(150_000, "isk"));
+    assert!(matches!(
+        old::Webhooks::receive(refunded).await.unwrap(),
+        old::Received::Deferred(_)
+    ));
+
+    let mut sold = Vec::new();
+    for (event, price) in [
+        ("Antananarivo", money(10_000, "mga")),
+        ("Baghdad", money(2_500_000, "iqd")),
+        ("Rust Fest", money(4_900, "usd")),
+        ("Kuwait", money(5_120, "kwd")),
+    ] {
+        let event = old::Event::create().name(event).await.unwrap();
+        let ticket_type = (event.ticket_types().create().name("General admission"))
+            .capacity(10)
+            .price(price)
+            .await
+            .unwrap();
+        (event.promo_codes().create().code("FRIENDS"))
+            .amount_off(1_000)
+            .await
+            .unwrap();
+        sold.push(
+            bought(gateway, &ticket_type.hold(1).await.unwrap(), None)
+                .await
+                .id,
+        );
+    }
+    Made {
+        ga: ga.id,
+        late: late.id,
+        reserved: reserved.id,
+        weekend: weekend.id,
+        partly_refunded: partly_refunded.id,
+        bundled: bundled.id,
+        seats_held: seats_held.id,
+        unpaid: checkout.order.id,
+        unpaid_session: checkout.session_id,
+        ariary: sold[0],
+        dinars: sold[1],
+        dollars: sold[2],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
+    let mut made = Made::default();
+    let cluster = after(async |url| {
+        let (app, gateway) = version_0_1(url).await;
+        made = app.scope(async || fill(&gateway).await).await;
+    })
+    .await;
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    cluster
+        .on(0, async || {
+            let isk = |amount: i64| Money::of(amount, "ISK").unwrap();
+            // Every code is in capitals...
+            for (table, column) in [
+                ("ticketing_ticket_types", "price_currency"),
+                ("ticketing_price_tiers", "price_currency"),
+                ("ticketing_bundles", "price_currency"),
+                ("ticketing_holds", "unit_price_currency"),
+                ("ticketing_holds", "subtotal_currency"),
+                ("ticketing_orders", "subtotal_currency"),
+                ("ticketing_orders", "discount_currency"),
+                ("ticketing_orders", "total_currency"),
+                ("ticketing_orders", "refunded_currency"),
+                ("ticketing_refunds", "amount_currency"),
+                ("ticketing_tickets", "price_currency"),
+            ] {
+                let codes: Vec<String> = db::table(table).pluck(column).await.unwrap();
+                assert!(!codes.is_empty(), "{table}");
+                assert!(
+                    codes.iter().all(|code| *code == code.to_uppercase()),
+                    "{table}.{column}: {codes:?}"
+                );
+            }
+
+            // ...prices and promo codes' amounts off are whole krónur...
+            let ga = TicketType::find_or_fail(made.ga).await.unwrap();
+            assert_eq!(ga.price, isk(5_000));
+            let late = TicketType::find_or_fail(made.late).await.unwrap();
+            assert_eq!(late.current_price().await.unwrap(), Some(isk(6_000)));
+            let tier = late.price_tiers().first().await.unwrap().unwrap();
+            assert_eq!(tier.price, isk(6_000));
+            let weekend = Bundle::find_or_fail(made.weekend).await.unwrap();
+            assert_eq!(weekend.price, isk(9_000));
+            let off = |event: i64| async move {
+                PromoCode::query()
+                    .filter(PromoCode::event_id.eq(event))
+                    .first()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .amount_off
+            };
+            assert_eq!(off(ga.event_id).await, Some(500));
+            let reserved = TicketType::find_or_fail(made.reserved).await.unwrap();
+            let mut seats: Vec<(Option<i64>, Option<i64>)> = (reserved.seats().get())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|seat| (seat.price, seat.held_price))
+                .collect();
+            seats.sort_unstable();
+            assert_eq!(
+                seats,
+                [
+                    (None, None),
+                    (None, None),
+                    (None, None),
+                    (None, None),
+                    (Some(7_000), None),
+                    (Some(7_000), None),
+                    (Some(7_000), Some(7_000)),
+                    (Some(7_000), Some(7_000)),
+                ]
+            );
+            let held = HoldRecord::find_or_fail(made.seats_held).await.unwrap();
+            assert_eq!((held.unit_price, held.subtotal), (isk(5_000), isk(14_000)));
+
+            // ...and so are orders, refunds and tickets, ariary in hundredths, dinars in fils...
+            let order = Order::find_or_fail(made.partly_refunded).await.unwrap();
+            assert_eq!(
+                (order.subtotal, order.discount, order.total, order.refunded),
+                (isk(15_000), isk(500), isk(14_500), isk(4_833))
+            );
+            let refund = order.refunds().first().await.unwrap().unwrap();
+            assert_eq!(refund.amount, isk(4_833));
+            let tickets = order
+                .tickets()
+                .order_by(Ticket::number)
+                .get()
+                .await
+                .unwrap();
+            assert!(tickets.iter().all(|ticket| ticket.price == isk(5_000)));
+            let bundled = Order::find_or_fail(made.bundled).await.unwrap();
+            let prices: Vec<Money> = (bundled.tickets().order_by(Ticket::number))
+                .get()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|ticket| ticket.price)
+                .collect();
+            assert_eq!(prices, [isk(7_500), isk(1_500)]);
+            for (order, total, amount_off) in [
+                (made.ariary, Money::of("10000.00", "MGA").unwrap(), 100_000),
+                (made.dinars, Money::of("25000.000", "IQD").unwrap(), 10_000),
+                (made.dollars, Money::of("49.00", "USD").unwrap(), 1_000),
+            ] {
+                let order = Order::find_or_fail(order).await.unwrap();
+                assert_eq!(order.total, total);
+                assert_eq!(off(order.event_id).await, Some(amount_off), "{total}");
+            }
+
+            // The events 0.1.1 wrote and didn't publish yet carry the same money...
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<OrderPaid>(|paid| {
+                paid.order_id == made.partly_refunded && paid.total == isk(14_500)
+            });
+            events.assert_dispatched_where::<OrderPaid>(|paid| {
+                paid.order_id == made.ariary && paid.total == Money::of(10_000, "MGA").unwrap()
+            });
+            events.assert_dispatched_where::<RefundIssued>(|issued| {
+                issued.order_id == made.partly_refunded && issued.amount == isk(4_833)
+            });
+
+            // ...and the order 0.1.1 refunded a ticket of is refunded to its last króna, though
+            // 0.2 shares the odd one out otherwise...
+            let rest = order.refund().tickets(&tickets[1..]).await.unwrap();
+            assert_eq!(rest.amount, isk(9_667));
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.refunded),
+                (OrderStatus::Refunded, isk(14_500))
+            );
+
+            // ...the seats 0.1.1 held check out at their price...
+            let hold = Hold::find_active(made.seats_held).await.unwrap().unwrap();
+            let checkout = hold.checkout().await.unwrap();
+            assert_eq!(checkout.order.total, isk(14_000));
+            cluster.gateway.pay(&checkout.session_id).await.unwrap();
+            let paid = Order::find_or_fail(checkout.order.id).await.unwrap();
+            assert_eq!(paid.status, OrderStatus::Paid);
+
+            // ...and the dashboard's refund of 1,500 ISK that waited for its payment is that much.
+            cluster.gateway.pay(&made.unpaid_session).await.unwrap();
+            testing::travel(1.minutes()).await.unwrap();
+            assert_eq!(Tickets::sweep().await.unwrap().webhooks, 1);
+            let unpaid = Order::find_or_fail(made.unpaid).await.unwrap();
+            assert_eq!(
+                (unpaid.status, unpaid.total, unpaid.refunded),
+                (OrderStatus::Paid, isk(10_000), isk(1_500))
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_currency_laravel_currency_doesnt_know_stops_the_upgrade_until_it_is_defined() {
+    let mut event = 0;
+    let cluster = after(async |url| {
+        let (app, _) = version_0_1(url).await;
+        event = app
+            .scope(async || {
+                // Bulgaria's leva, which ISO 4217 withdrew when it took the euro...
+                let sofia = old::Event::create().name("Sofia").await.unwrap();
+                (sofia
+                    .ticket_types()
+                    .create()
+                    .name("General admission")
+                    .capacity(10))
+                .price(old::Money::new(4_900, "bgn"))
+                .await
+                .unwrap();
+                sofia.id
+            })
+            .await;
+    })
+    .await;
+    let migrated = cluster.app().command("migrate --force").await;
+    migrated.assert_failed();
+    let said = format!("{}{}", migrated.output(), migrated.error_output());
+    assert!(
+        said.contains("ticketing_ticket_types.price_currency has money in `bgn`")
+            && said.contains("Currency::define(\"BGN\", 2)"),
+        "{said}"
+    );
+
+    Currency::define("BGN", 2).unwrap();
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_successful();
+    cluster
+        .on(0, async || {
+            let ticket_type = TicketType::query()
+                .filter(TicketType::event_id.eq(event))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ticket_type.price, Money::of("49.00", "BGN").unwrap());
+            let codes: Vec<String> = db::table("ticketing_ticket_types")
+                .filter(col("event_id").eq(event))
+                .pluck("price_currency")
+                .await
+                .unwrap();
+            assert_eq!(codes, ["BGN"]);
+        })
+        .await;
+}

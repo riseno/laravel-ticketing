@@ -17,7 +17,7 @@ use crate::{Bundle, Pool, PromoCode, TicketType, Venue};
 ///     .create()
 ///     .name("General admission")
 ///     .capacity(500)
-///     .price(Money::usd(4900))
+///     .price(Money::of("49.00", "USD")?)
 ///     .await?;
 /// # Ok(()) }
 /// ```

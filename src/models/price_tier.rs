@@ -11,8 +11,8 @@ use crate::{Money, TicketType};
 /// use laravel_ticketing::{Money, TicketType};
 ///
 /// # async fn example(ga: TicketType, cutoff: laravel::time::Timestamp) -> laravel::Result<()> {
-/// ga.price_tiers().create().name("Early bird").price(Money::usd(3900)).ends_at(cutoff).await?;
-/// ga.price_tiers().create().name("Regular").price(Money::usd(4900)).starts_at(cutoff).await?;
+/// ga.price_tiers().create().name("Early bird").price(Money::of("39.00", "USD")?).ends_at(cutoff).await?;
+/// ga.price_tiers().create().name("Regular").price(Money::of("49.00", "USD")?).starts_at(cutoff).await?;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_price_tiers")]

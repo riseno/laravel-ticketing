@@ -19,7 +19,7 @@ const ITEMS: &str = "ticketing_bundle_items";
 /// use laravel_ticketing::prelude::*;
 ///
 /// # async fn example(concert: Event, saturday: TicketType, sunday: TicketType, parking: TicketType, user: impl HasTickets) -> laravel::Result<()> {
-/// let weekend = concert.bundles().create().name("Weekend").price(Money::usd(12900)).await?;
+/// let weekend = concert.bundles().create().name("Weekend").price(Money::of("129.00", "USD")?).await?;
 /// weekend.add(&saturday).await?;
 /// weekend.add(&sunday).await?;
 /// weekend.add(&parking).await?;

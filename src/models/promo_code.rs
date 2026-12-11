@@ -3,7 +3,7 @@ use laravel::model::{BelongsTo, Draft, Hooks, Model, model};
 use laravel::time::Timestamp;
 
 use crate::database::clock;
-use crate::money::step;
+use crate::money::down_for_stripe;
 use crate::{Error, Event, Money};
 
 /// A discount for an event's orders: a percentage or a fixed amount off, with an optional limit
@@ -30,7 +30,8 @@ pub struct PromoCode {
     pub code: String,
     /// The percentage off the subtotal, from 1 to 100.
     pub percent_off: Option<i64>,
-    /// The amount off the subtotal, in the order's currency's smallest unit.
+    /// The amount off the subtotal, in the minor units of the order's currency, as
+    /// [`Money::amount`] counts them: `1000` is $10.00 off a USD order.
     pub amount_off: Option<i64>,
     /// How many orders may use the code, or `None` for any number.
     pub max_uses: Option<i64>,
@@ -57,13 +58,13 @@ impl Hooks for PromoCode {
 
 impl PromoCode {
     /// What the code takes off `subtotal`: never more than the subtotal, and rounded down to an
-    /// amount Stripe takes in the currency, such as whole krónur for ISK, so the total is one too.
+    /// amount Stripe takes in the currency, such as tens of fils for KWD, so the total is one too.
     ///
     /// ```
     /// use laravel_ticketing::Money;
-    /// # fn example(code: laravel_ticketing::PromoCode) {
-    /// let off = code.discount(&Money::usd(9800));
-    /// # }
+    /// # fn example(code: laravel_ticketing::PromoCode) -> laravel::Result<()> {
+    /// let off = code.discount(&Money::of("98.00", "USD")?);
+    /// # Ok(()) }
     /// ```
     #[must_use]
     pub fn discount(&self, subtotal: &Money) -> Money {
@@ -73,9 +74,12 @@ impl PromoCode {
         let amount = self.amount_off.unwrap_or(0).max(0);
         let off = percent + amount;
         if off >= subtotal.amount {
-            return subtotal.clone();
+            return *subtotal;
         }
-        subtotal.with_amount(off - off % step(&subtotal.currency))
+        down_for_stripe(Money {
+            amount: off,
+            ..*subtotal
+        })
     }
 
     /// Take one use of `code` for an order of `event_id`, or say why it can't be used.

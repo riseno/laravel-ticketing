@@ -25,6 +25,8 @@ stripe = []
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
 # `PaymentGateway` is a trait object, which `async fn` in traits can't be yet.
 async-trait = "0.1"
+# Money, in ISO 4217's minor units, and Stripe's amounts for it.
+laravel-currency = { version = "0.1", features = ["stripe"] }
 # The rest are already in laravel-rust's dependency tree. `hmac` and `sha2` sign QR payloads and
 # check Stripe's webhook signatures, and `tokio`'s channels feed the optional hold batcher.
 hex = "0.4"
@@ -37,6 +39,8 @@ tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# The upgrade test fills a database with 0.1.1, then migrates it.
+laravel-ticketing-0-1 = { package = "laravel-ticketing", version = "=0.1.1" }
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # The demo draws each ticket's signed payload as a QR code.

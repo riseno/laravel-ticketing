@@ -90,7 +90,7 @@ async fn rust_fest() -> laravel::Result<Event> {
         .create()
         .name("General admission")
         .capacity(100)
-        .price(Money::usd(4900))
+        .price(Money::of("49.00", "USD")?)
         .pool(&venue)
         .max_per_order(4)
         .await?;
@@ -99,20 +99,20 @@ async fn rust_fest() -> laravel::Result<Event> {
         .create()
         .name("VIP")
         .capacity(20)
-        .price(Money::usd(14900))
+        .price(Money::of("149.00", "USD")?)
         .pool(&venue)
         .max_per_order(2)
         .await?;
     ga.price_tiers()
         .create()
         .name("Early bird")
-        .price(Money::usd(3900))
+        .price(Money::of("39.00", "USD")?)
         .ends_at(laravel::now().plus(7.days()).timestamp())
         .await?;
     ga.price_tiers()
         .create()
         .name("Regular")
-        .price(Money::usd(4900))
+        .price(Money::of("49.00", "USD")?)
         .starts_at(laravel::now().plus(7.days()).timestamp())
         .await?;
     concert

@@ -114,7 +114,7 @@ impl Order {
     /// use laravel_ticketing::{Money, RefundStatus};
     ///
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
-    /// let goodwill = order.refund().amount(Money::usd(500)).await?;
+    /// let goodwill = order.refund().amount(Money::of("5.00", "USD")?).await?;
     /// let refund = order.refund().await?;
     /// assert!(matches!(refund.status, RefundStatus::Pending | RefundStatus::Refunded));
     /// # Ok(()) }
@@ -307,7 +307,7 @@ impl Order {
             return Ok(order);
         }
         let (quantity, subtotal) = hold.whole().await?;
-        let discount = subtotal.with_amount(0);
+        let discount = Money::zero(subtotal.currency)?;
         create(hold, quantity, None, &subtotal, &discount, None, gateway).await
     }
 }
@@ -341,7 +341,7 @@ pub(crate) async fn create(
     promo_code: Option<i64>,
     gateway: &str,
 ) -> laravel::Result<Order> {
-    let total = subtotal.with_amount(subtotal.amount - discount.amount);
+    let total = subtotal.subtract(*discount)?;
     let now = clock::now()?;
     let id = db::table(ORDERS)
         .insert_get_id(

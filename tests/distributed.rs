@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     Cluster, FakeStripe, User, cluster, cluster_with, concert, forget_session, fresh, outbox,
-    run_out, user, with_stripe,
+    run_out, usd, user, with_stripe,
 };
 use laravel::db::{self, col, values};
 use laravel::event::Event as Dispatched;
@@ -142,7 +142,7 @@ async fn a_batch_that_runs_out_shares_what_is_left_in_the_order_its_holds_came()
                 .create()
                 .name("GA")
                 .capacity(5)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .max_per_user(2)
                 .await
                 .unwrap();
@@ -305,7 +305,7 @@ async fn a_batch_of_signed_in_holds_counts_their_limits_and_admissions_once_and_
                 .create()
                 .name("GA")
                 .capacity(100)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .max_per_user(3)
                 .await
                 .unwrap();
@@ -314,7 +314,7 @@ async fn a_batch_of_signed_in_holds_counts_their_limits_and_admissions_once_and_
                 .create()
                 .name("VIP")
                 .capacity(100)
-                .price(Money::usd(14900))
+                .price(usd(14900))
                 .await
                 .unwrap();
             let mut buyers = Vec::new();
@@ -518,7 +518,7 @@ async fn one_buyers_holds_of_two_ticket_types_on_two_servers_at_once_count_again
                         .create()
                         .name(name)
                         .capacity(10)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .await
                         .unwrap(),
                 );
@@ -608,7 +608,7 @@ async fn signed_in_buyers_holding_again_and_again_on_three_servers_keep_every_li
                         .create()
                         .name(name)
                         .capacity(100)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .max_per_user(3)
                         .await
                         .unwrap(),
@@ -770,7 +770,7 @@ async fn servers_batching_and_not_share_a_pool_fairly_and_keep_every_limit() {
                         .create()
                         .name(name)
                         .capacity(40)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .pool(&venue)
                         .max_per_user(3)
                         .await
@@ -1580,7 +1580,7 @@ async fn a_hold_refused_on_one_server_takes_nothing_from_another() {
                 .create()
                 .name("GA")
                 .capacity(100)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .max_per_user(2)
                 .await
                 .unwrap()
@@ -1622,7 +1622,7 @@ async fn a_users_event_limit_holds_across_ticket_types_and_servers() {
                         .create()
                         .name(name)
                         .capacity(100)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .await
                         .unwrap(),
                 );
@@ -1706,7 +1706,7 @@ async fn two_servers_refunding_one_ticket_refund_it_once() {
         cluster
             .on(1, async || {
                 let order = Order::find_or_fail(order.id).await.unwrap();
-                assert_eq!(order.refunded, Money::usd(4900));
+                assert_eq!(order.refunded, usd(4900));
                 assert_eq!(fresh(&ga).await.sold, 1, "its stock came back once");
             })
             .await;
@@ -1729,8 +1729,8 @@ async fn every_ticket_of_an_order_refunded_on_different_servers_refunds_the_orde
             .on(2, async || {
                 let order = Order::find_or_fail(order.id).await.unwrap();
                 assert_eq!(
-                    (order.status, order.refunded.clone()),
-                    (OrderStatus::Refunded, Money::usd(14700))
+                    (order.status, order.refunded),
+                    (OrderStatus::Refunded, usd(14700))
                 );
                 assert_eq!(fresh(&ga).await.sold, 0);
                 let finished = db::table("ticketing_outbox")
@@ -1755,7 +1755,7 @@ async fn partial_refunds_racing_on_servers_never_refund_more_than_was_paid() {
         Box::pin(async move {
             order
                 .refund()
-                .amount(Money::usd(2000))
+                .amount(usd(2000))
                 .await
                 .map(|refund| refund.amount)
         })
@@ -1772,7 +1772,7 @@ async fn partial_refunds_racing_on_servers_never_refund_more_than_was_paid() {
     cluster
         .on(1, async || {
             let order = Order::find_or_fail(order.id).await.unwrap();
-            assert_eq!(order.refunded, Money::usd(8000));
+            assert_eq!(order.refunded, usd(8000));
             let sent: i64 = cluster
                 .gateway
                 .refunds()
@@ -1862,12 +1862,8 @@ async fn dashboard_refunds_reaching_servers_at_once_are_recorded_once() {
     for _ in 0..5 {
         let (_ga, order, _tickets) = paid_order(&cluster, 10, 2).await;
         let session = order.gateway_session_id.clone().unwrap();
-        let first = cluster
-            .gateway
-            .partly_refunded_webhook(&session, Money::usd(3000));
-        let second = cluster
-            .gateway
-            .partly_refunded_webhook(&session, Money::usd(5000));
+        let first = cluster.gateway.partly_refunded_webhook(&session, usd(3000));
+        let second = cluster.gateway.partly_refunded_webhook(&session, usd(5000));
         let webhooks = Arc::new([first.clone(), second.clone(), first, second]);
         let results = race(&cluster, 4, |i| {
             let webhooks = Arc::clone(&webhooks);
@@ -1886,8 +1882,8 @@ async fn dashboard_refunds_reaching_servers_at_once_are_recorded_once() {
             .on(0, async || {
                 let order = Order::find_or_fail(order.id).await.unwrap();
                 assert_eq!(
-                    (order.status, order.refunded.clone()),
-                    (OrderStatus::Paid, Money::usd(5000))
+                    (order.status, order.refunded),
+                    (OrderStatus::Paid, usd(5000))
                 );
                 let recorded = order.refunds().get().await.unwrap();
                 assert_eq!(
@@ -2043,7 +2039,7 @@ async fn seated_and_standing_holds_on_three_servers_share_a_pool_and_keep_every_
                         .create()
                         .name(name)
                         .capacity(capacity)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .pool(&pool)
                         .max_per_user(3)
                         .await
@@ -2410,7 +2406,7 @@ async fn seats_put_on_sale_on_two_servers_at_once_are_on_sale_once() {
                         .create()
                         .name(name)
                         .capacity(0)
-                        .price(Money::usd(4900))
+                        .price(usd(4900))
                         .await
                         .unwrap(),
                 );
@@ -2766,7 +2762,7 @@ async fn one_admission_used_on_three_servers_at_once_never_holds_more_than_its_q
                 .create()
                 .name("General admission")
                 .capacity(200)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .await
                 .unwrap();
             concert
@@ -2881,7 +2877,7 @@ async fn holds_without_an_admission_take_nothing_of_a_sale_behind_a_waiting_room
                 .create()
                 .name("General admission")
                 .capacity(100)
-                .price(Money::usd(4900))
+                .price(usd(4900))
                 .await
                 .unwrap();
             concert
@@ -3056,7 +3052,7 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
                 .bundles()
                 .create()
                 .name("Both days")
-                .price(Money::usd(14000))
+                .price(usd(14000))
                 .await
                 .unwrap();
             days.add(&saturday).await.unwrap();
@@ -3065,7 +3061,7 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
                 .bundles()
                 .create()
                 .name("Sunday by car")
-                .price(Money::usd(9000))
+                .price(usd(9000))
                 .await
                 .unwrap();
             drive.add(&sunday).await.unwrap();
@@ -3185,7 +3181,7 @@ async fn a_batch_of_bundle_holds_gives_each_every_part_or_none_in_the_order_they
                 .create()
                 .name("Saturday")
                 .capacity(5)
-                .price(Money::usd(7900))
+                .price(usd(7900))
                 .max_per_user(2)
                 .await
                 .unwrap();
@@ -3194,14 +3190,14 @@ async fn a_batch_of_bundle_holds_gives_each_every_part_or_none_in_the_order_they
                 .create()
                 .name("Parking")
                 .capacity(3)
-                .price(Money::usd(2000))
+                .price(usd(2000))
                 .await
                 .unwrap();
             let bundle = concert
                 .bundles()
                 .create()
                 .name("Saturday by car")
-                .price(Money::usd(9000))
+                .price(usd(9000))
                 .await
                 .unwrap();
             bundle.add(&saturday).await.unwrap();
@@ -3356,7 +3352,7 @@ async fn a_batch_of_bundle_holds_shares_out_a_pool_its_ticket_types_share_as_if_
                 .bundles()
                 .create()
                 .name("Both days")
-                .price(Money::usd(14000))
+                .price(usd(14000))
                 .await
                 .unwrap();
             both.add(&saturday).await.unwrap();
@@ -3451,7 +3447,7 @@ async fn a_batch_of_bundle_holds_seats_and_counts_a_part_whose_pool_its_other_pa
                 .create()
                 .name("Saturday")
                 .capacity(10)
-                .price(Money::usd(7900))
+                .price(usd(7900))
                 .pool(&grounds)
                 .await
                 .unwrap();
@@ -3460,7 +3456,7 @@ async fn a_batch_of_bundle_holds_seats_and_counts_a_part_whose_pool_its_other_pa
                 .create()
                 .name("Sunday")
                 .capacity(0)
-                .price(Money::usd(7900))
+                .price(usd(7900))
                 .pool(&grounds)
                 .max_per_user(1)
                 .await
@@ -3470,7 +3466,7 @@ async fn a_batch_of_bundle_holds_seats_and_counts_a_part_whose_pool_its_other_pa
                 .bundles()
                 .create()
                 .name("Both days")
-                .price(Money::usd(14000))
+                .price(usd(14000))
                 .await
                 .unwrap();
             both.add(&saturday).await.unwrap();
@@ -3682,7 +3678,7 @@ async fn tickets_of_one_bundle_refunded_on_two_servers_refund_it_once() {
         cluster
             .on(1, async || {
                 let order = Order::find_or_fail(order.id).await.unwrap();
-                assert_eq!(order.refunded, Money::usd(12_900));
+                assert_eq!(order.refunded, usd(12_900));
                 assert_eq!(order.status, OrderStatus::Paid);
                 for ticket_type in &ticket_types {
                     assert_eq!(fresh(ticket_type).await.sold, 1, "its stock came back once");
@@ -3926,14 +3922,14 @@ async fn rush_of_buyers(tickets: i64, buyers: usize, sale: Sale, batching: bool,
                     .create()
                     .name("Parking")
                     .capacity(tickets)
-                    .price(Money::usd(2000))
+                    .price(usd(2000))
                     .await
                     .unwrap();
                 let with_parking = concert
                     .bundles()
                     .create()
                     .name("Ticket and parking")
-                    .price(Money::usd(6000))
+                    .price(usd(6000))
                     .await
                     .unwrap();
                 for ticket_type in [&ticket_types[0], &parking] {
@@ -4243,7 +4239,7 @@ async fn holds_on_three_servers_with_a_ticket_type_loaded_before_it_joined_a_ful
                 .create()
                 .name("VIP")
                 .capacity(10)
-                .price(Money::usd(14900))
+                .price(usd(14900))
                 .pool(&venue)
                 .await
                 .unwrap();

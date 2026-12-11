@@ -174,7 +174,7 @@ impl FakeGateway {
             .sessions
             .iter()
             .find(|session| session.id == session_id)
-            .map(|session| session.amount.clone());
+            .map(|session| session.amount);
         refund_webhook(session_id, paid)
     }
 
@@ -185,7 +185,7 @@ impl FakeGateway {
     /// use laravel_ticketing::Money;
     ///
     /// # async fn example(gateway: laravel_ticketing::FakeGateway, session: &str) -> laravel::Result<()> {
-    /// let webhook = gateway.partly_refunded_webhook(session, Money::usd(1000));
+    /// let webhook = gateway.partly_refunded_webhook(session, Money::of("10.00", "USD")?);
     /// laravel_ticketing::Webhooks::receive(webhook).await?;
     /// # Ok(()) }
     /// ```
@@ -292,7 +292,7 @@ impl PaymentGateway for FakeGateway {
             id: id.clone(),
             url: url.clone(),
             order_id: request.order.id,
-            amount: request.order.total.clone(),
+            amount: request.order.total,
             idempotency_key: request.idempotency_key.clone(),
             expires_at: request.expires_at,
         });
@@ -326,7 +326,7 @@ impl PaymentGateway for FakeGateway {
         state.refunds.push(FakeRefund {
             id: id.clone(),
             order_id: order.id,
-            amount: amount.clone(),
+            amount: *amount,
             idempotency_key: idempotency_key.to_owned(),
         });
         Ok(id)

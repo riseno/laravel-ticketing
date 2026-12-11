@@ -42,7 +42,7 @@ impl BenchCommand {
             .create()
             .name("Bench")
             .capacity(self.tickets)
-            .price(Money::usd(100))
+            .price(Money::of("1.00", "USD")?)
             .await?;
         let report = bench(&ticket_type, self.buyers, self.concurrency).await?;
         let consistent = tickets::consistent(&ticket_type).await?;

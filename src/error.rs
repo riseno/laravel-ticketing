@@ -601,8 +601,8 @@ mod tests {
             },
             Error::RefundTooLarge {
                 order: 2,
-                requested: Money::usd(2),
-                refundable: Money::usd(1),
+                requested: Money::of_minor(2, "USD").unwrap(),
+                refundable: Money::of_minor(1, "USD").unwrap(),
             },
             Error::InvalidRefund {
                 order: 2,

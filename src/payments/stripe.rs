@@ -158,15 +158,20 @@ impl PaymentGateway for Stripe {
     async fn create_checkout(&self, request: &CheckoutRequest) -> laravel::Result<GatewaySession> {
         let order = &request.order;
         // Without a discount, the line shows the quantity at the unit price, when the tickets
-        // cost the same to the cent; otherwise, and for a bundle, one line of the total...
+        // cost the same to the cent and Stripe takes that price; otherwise, and for a bundle, one
+        // line of the total...
         let unit = (order.subtotal.amount)
             .checked_div(order.quantity)
-            .filter(|unit| unit * order.quantity == order.subtotal.amount);
-        let (quantity, unit_amount) = match unit {
-            Some(unit) if order.discount.amount == 0 && order.bundle_id.is_none() => {
+            .filter(|unit| unit * order.quantity == order.subtotal.amount)
+            .map(|amount| Money {
+                amount,
+                ..order.subtotal
+            });
+        let (quantity, unit_amount) = match unit.map(Money::to_stripe_amount) {
+            Some(Ok(unit)) if order.discount.amount == 0 && order.bundle_id.is_none() => {
                 (order.quantity, unit)
             }
-            _ => (1, order.total.amount),
+            _ => (1, order.total.to_stripe_amount()?),
         };
         let form = |expires_at: i64| {
             let mut form = vec![
@@ -176,7 +181,10 @@ impl PaymentGateway for Stripe {
                 field("client_reference_id", order.id),
                 field("expires_at", expires_at),
                 field("line_items[0][quantity]", quantity),
-                field("line_items[0][price_data][currency]", &order.total.currency),
+                field(
+                    "line_items[0][price_data][currency]",
+                    order.total.stripe_currency(),
+                ),
                 field("line_items[0][price_data][unit_amount]", unit_amount),
                 field(
                     "line_items[0][price_data][product_data][name]",
@@ -253,7 +261,7 @@ impl PaymentGateway for Stripe {
         })?;
         let mut form = vec![
             field("payment_intent", payment),
-            field("amount", amount.amount),
+            field("amount", amount.to_stripe_amount()?),
         ];
         form.extend(metadata("metadata", order.id));
         let refund = self.post("/v1/refunds", idempotency_key, form).await?;
@@ -364,7 +372,8 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
     let money = |amount: &str| {
         (object[amount].as_i64())
             .zip(text("currency"))
-            .map(|(amount, currency)| Money::new(amount, currency))
+            .map(|(amount, currency)| Money::from_stripe(amount, currency))
+            .transpose()
     };
     let paid = |object: &Value| {
         matches!(
@@ -377,24 +386,25 @@ pub fn parse(body: &[u8]) -> laravel::Result<Webhook> {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
-            amount: money("amount_total"),
+            amount: money("amount_total")?,
         }),
         "checkout.session.async_payment_succeeded" if opened => Some(PaymentEvent::Paid {
             session_id: session(),
             payment_id: text("payment_intent"),
             order_id,
-            amount: money("amount_total"),
+            amount: money("amount_total")?,
         }),
         "checkout.session.expired" if opened => Some(PaymentEvent::Expired {
             session_id: session(),
             order_id,
         }),
-        "charge.refunded" if opened => {
-            text("payment_intent").map(|payment_id| PaymentEvent::Refunded {
+        "charge.refunded" if opened => match text("payment_intent") {
+            Some(payment_id) => Some(PaymentEvent::Refunded {
                 payment_id,
-                amount_refunded: money("amount_refunded"),
-            })
-        }
+                amount_refunded: money("amount_refunded")?,
+            }),
+            None => None,
+        },
         "refund.failed" if opened => {
             text("id").map(|refund_id| PaymentEvent::RefundFailed { refund_id })
         }
@@ -488,9 +498,15 @@ mod tests {
                 session_id: "cs_1".into(),
                 payment_id: Some("pi_1".into()),
                 order_id: Some(42),
-                amount: Some(Money::usd(9800)),
+                amount: Some(Money::of_minor(9800, "USD").unwrap()),
             })
         );
+        // Stripe's amounts are in its own units, which for krónur are hundredths...
+        let krona = br#"{"id":"evt_8","type":"checkout.session.completed","data":{"object":{"id":"cs_4","payment_intent":"pi_4","payment_status":"paid","amount_total":500000,"currency":"isk","metadata":{"ticketing_order_id":"43"}}}}"#;
+        assert!(matches!(
+            parse(krona).unwrap().event,
+            Some(PaymentEvent::Paid { amount: Some(amount), .. }) if amount == Money::of(5000, "ISK").unwrap()
+        ));
         let unpaid = br#"{"id":"evt_2","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"unpaid","metadata":{"ticketing_order_id":"42"}}}}"#;
         assert_eq!(parse(unpaid).unwrap().event, None);
         // A session it didn't open, or another account's, is none of its business...
@@ -503,7 +519,7 @@ mod tests {
             parse(refunded).unwrap().event,
             Some(PaymentEvent::Refunded {
                 payment_id: "pi_1".into(),
-                amount_refunded: Some(Money::usd(1500))
+                amount_refunded: Some(Money::of_minor(1500, "USD").unwrap())
             })
         );
         let theirs = br#"{"id":"evt_6","type":"charge.refunded","data":{"object":{"id":"ch_2","payment_intent":"pi_2","amount_refunded":1500,"currency":"usd"}}}"#;

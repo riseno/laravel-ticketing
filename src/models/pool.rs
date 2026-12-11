@@ -17,7 +17,7 @@ use crate::Event;
 ///     .create()
 ///     .name("General admission")
 ///     .capacity(700)
-///     .price(Money::usd(4900))
+///     .price(Money::of("49.00", "USD")?)
 ///     .pool(&venue)
 ///     .await?;
 /// # Ok(()) }
