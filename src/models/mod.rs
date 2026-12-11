@@ -29,7 +29,7 @@ pub use order::{Order, OrderStatus};
 pub use order_line::{LineKind, OrderLine};
 pub use pool::Pool;
 pub use price_tier::PriceTier;
-pub use promo_code::PromoCode;
+pub use promo_code::{PromoCode, PromoCodeCreate};
 pub use refund::{Refund, RefundRequest, RefundStatus};
 pub use seat::Seat;
 pub use section::{AddRow, Section};

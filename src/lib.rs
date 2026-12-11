@@ -71,9 +71,9 @@ pub use laravel_currency::{Currency, Money, Rounding};
 pub use models::{
     AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, Fee, FeeCreate,
     HasTickets, Hold, HoldRecord, HoldRequest, HoldStatus, LineKind, Order, OrderLine, OrderStatus,
-    Paid, Pool, PriceTier, PromoCode, Refund, RefundRequest, RefundStatus, Seat, SeatStatus,
-    Section, TaxRate, Ticket, TicketStatus, TicketType, Unpaid, UserKey, Venue, WaitlistEntry,
-    WaitlistStatus,
+    Paid, Pool, PriceTier, PromoCode, PromoCodeCreate, Refund, RefundRequest, RefundStatus, Seat,
+    SeatStatus, Section, TaxRate, Ticket, TicketStatus, TicketType, Unpaid, UserKey, Venue,
+    WaitlistEntry, WaitlistStatus,
 };
 pub use payments::{
     CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, Payment, PaymentEvent,
