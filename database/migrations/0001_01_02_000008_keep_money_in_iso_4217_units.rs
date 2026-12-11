@@ -1,5 +1,5 @@
 use laravel::db::{self, AssertSqlSafe, Transaction, col, values};
-use laravel_currency::Currency;
+use laravel_currency::{Currency, Money};
 use serde_json::Value;
 
 /// Each table's money, as its amount and currency columns.
@@ -61,6 +61,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 }
             }
         }
+        let parted = parted().await?;
         for (table, money) in MONEY {
             let columns: Vec<String> = (money.iter())
                 .map(|(amount, currency)| {
@@ -71,6 +72,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 })
                 .collect();
             statement(format!("UPDATE {table} SET {}", columns.join(", "))).await?;
+        }
+        for (order, refunds) in &parted {
+            order.add_up(refunds).await?;
         }
 
         let rescaled_codes = (RESCALED.iter())
@@ -121,6 +125,91 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+/// An order in a currency 0.1 kept in hundredths of its unit, as ISK, which 0.1.0 discounted or
+/// refunded to a fraction of the unit: its amounts before they're rescaled.
+#[derive(db::FromRow)]
+struct Parted {
+    id: i64,
+    subtotal_amount: i64,
+    discount_amount: i64,
+    total_amount: i64,
+    refunded_amount: i64,
+    total_currency: String,
+}
+
+/// The orders whose amounts rounded each on its own wouldn't add up any more, a discount and a
+/// total that aren't whole units, or refunds that aren't, each with its refunds that count, by
+/// id.
+async fn parted() -> laravel::Result<Vec<(Parted, Vec<(i64, i64)>)>> {
+    let codes = (RESCALED.iter())
+        .filter(|(_, times, over)| *times == 1 && *over > 1)
+        .map(|(code, ..)| format!("'{code}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let orders: Vec<Parted> = db::table("ticketing_orders")
+        .select(["id", "subtotal_amount", "discount_amount", "total_amount", "refunded_amount", "total_currency"])
+        .filter(db::raw!(AssertSqlSafe(format!("UPPER(total_currency) IN ({codes})"))))
+        .filter(db::raw!("(discount_amount % 100 <> 0 OR total_amount % 100 <> 0 OR refunded_amount % 100 <> 0)"))
+        .order_by("id")
+        .get()
+        .await?;
+    let mut refunds_of = Vec::with_capacity(orders.len());
+    for chunk in orders.chunks(500) {
+        let ids: Vec<i64> = chunk.iter().map(|order| order.id).collect();
+        let refunds: Vec<(i64, i64, i64)> = db::table("ticketing_refunds")
+            .select(["id", "order_id", "amount_amount"])
+            .filter(col("order_id").is_in(ids) & col("status").ne("failed"))
+            .order_by("id")
+            .get()
+            .await?;
+        for order in chunk {
+            refunds_of.push(
+                (refunds.iter())
+                    .filter(|(_, of, _)| *of == order.id)
+                    .map(|(id, _, amount)| (*id, *amount))
+                    .collect(),
+            );
+        }
+    }
+    Ok(orders.into_iter().zip(refunds_of).collect())
+}
+
+impl Parted {
+    /// Round the sums, the subtotal and what was refunded, and share each out to its parts by
+    /// laravel-currency's allocation, as 0.2 shares money: the total and the discount, so the
+    /// order's lines add up to its total, and `refunds`.
+    async fn add_up(&self, refunds: &[(i64, i64)]) -> laravel::Result<()> {
+        let currency = Currency::of(&self.total_currency)?;
+        let rounded = |amount| Money {
+            amount: rescale(amount, currency.code()),
+            currency,
+        };
+        if self.total_amount + self.discount_amount == self.subtotal_amount {
+            let parts = [self.total_amount, self.discount_amount].map(i64::cast_unsigned);
+            if let [total, discount] = rounded(self.subtotal_amount).allocate(&parts)?[..] {
+                db::table("ticketing_orders")
+                    .filter(col("id").eq(self.id))
+                    .update(values! { total_amount: total.amount, discount_amount: discount.amount })
+                    .await?;
+            }
+        }
+        let given: i64 = refunds.iter().map(|(_, amount)| amount).sum();
+        if given == self.refunded_amount && given > 0 {
+            let parts: Vec<u64> = (refunds.iter())
+                .map(|(_, amount)| amount.cast_unsigned())
+                .collect();
+            let shares = rounded(self.refunded_amount).allocate(&parts)?;
+            for ((id, _), share) in refunds.iter().zip(shares) {
+                db::table("ticketing_refunds")
+                    .filter(col("id").eq(*id))
+                    .update(values! { amount_amount: share.amount })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn statement(sql: String) -> laravel::Result<()> {

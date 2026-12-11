@@ -135,8 +135,8 @@ impl AddSeats<'_> {
             && price.currency != ticket_type.price.currency
         {
             return Err(invalid(format!(
-                "{} is priced in {}, so its seats must be too",
-                ticket_type.name, ticket_type.price.currency
+                "{} is priced in {}, so price its seats in {} too",
+                ticket_type.name, ticket_type.price.currency, ticket_type.price.currency
             ))
             .into());
         }

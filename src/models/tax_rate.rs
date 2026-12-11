@@ -1,8 +1,7 @@
 use laravel::model::{Changes, Draft, Hooks, model};
-use laravel::numeric::Decimal;
 use laravel::time::Timestamp;
 
-use crate::Error;
+use crate::{Error, Percent};
 
 /// A named tax, such as "VAT 20%", on an event's tickets or on one ticket type's. A ticket type
 /// with rates of its own is taxed by those, and the others by their event's. Several rates on one
@@ -35,8 +34,8 @@ pub struct TaxRate {
     pub ticket_type_id: Option<i64>,
     /// What an invoice calls it, such as `VAT`.
     pub name: String,
-    /// The rate, in percent, as decimal text: `"20"`, `"8.875"`, `"0"`.
-    pub percent: String,
+    /// The rate, in percent: `20`, `8.875`, `0`.
+    pub percent: Percent,
     /// Whether the prices include it, which they do unless it says `false`, or it's added at
     /// checkout.
     #[default]
@@ -48,7 +47,7 @@ pub struct TaxRate {
 impl Hooks for TaxRate {
     async fn creating(rate: &mut Draft<Self>) -> laravel::Result<()> {
         let name = rate.get(Self::name).cloned().unwrap_or_default();
-        check(&name, rate.get(Self::percent).map(String::as_str))
+        check(&name, rate.get(Self::percent))
     }
 
     async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
@@ -57,7 +56,7 @@ impl Hooks for TaxRate {
 }
 
 /// Refuse a rate without a name, or whose percent isn't a number from 0 to 100.
-fn check(name: &str, percent: Option<&str>) -> laravel::Result<()> {
+fn check(name: &str, percent: Option<&Percent>) -> laravel::Result<()> {
     let invalid = |message: &str| Error::InvalidTaxRate {
         tax_rate: name.to_owned(),
         message: message.to_owned(),
@@ -65,14 +64,8 @@ fn check(name: &str, percent: Option<&str>) -> laravel::Result<()> {
     if name.trim().is_empty() {
         return Err(invalid("give it the name invoices show, such as VAT").into());
     }
-    if percent.and_then(self::percent).is_none() {
+    if !percent.is_some_and(Percent::within_100) {
         return Err(invalid("its percent must be a number from 0 to 100, such as 20").into());
     }
     Ok(())
-}
-
-/// `text` as a percentage from 0 to 100, or `None`.
-pub(crate) fn percent(text: &str) -> Option<Decimal> {
-    let percent: Decimal = text.trim().parse().ok()?;
-    (Decimal::from(0) <= percent && percent <= Decimal::from(100)).then_some(percent)
 }

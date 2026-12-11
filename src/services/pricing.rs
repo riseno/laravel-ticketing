@@ -7,11 +7,10 @@ use std::collections::{HashMap, HashSet};
 
 use laravel::numeric::Decimal;
 use laravel::time::Timestamp;
-use laravel_currency::{Currency, Money, Rounding};
+use laravel_currency::{Currency, ExactMoney, Money, Rounding};
 
-use crate::models::tax_rate;
 use crate::money::{round_for_stripe, shares};
-use crate::{Error, Fee, LineKind, OrderLine, TaxRate, Ticket};
+use crate::{Error, Fee, LineKind, OrderLine, Percent, TaxRate, Ticket};
 
 /// A ticket, seat or bundle line to price, with the taxes on it, or for a bundle, its ticket
 /// lines with theirs.
@@ -60,7 +59,7 @@ pub(crate) fn line(
             amount: 0,
             ..amount
         },
-        percent: None,
+        percent: Percent::default(),
         inclusive: false,
         absorbed: false,
         refundable: false,
@@ -136,10 +135,11 @@ pub(crate) fn price(
             fee: fee.name.clone(),
             message,
         };
-        let (quantity, unit, base) = match (fee.amount(), &fee.percent) {
+        let percent = Some(&fee.percent).filter(|percent| percent.is_some());
+        let (quantity, unit, base) = match (fee.amount.money(), percent) {
             (Some(amount), _) if amount.currency != currency => {
                 return Err(invalid(format!(
-                    "it's in {}, and this order is in {currency}",
+                    "it's in {}, and this order is in {currency}, so charge it in {currency} or make it a percentage",
                     amount.currency
                 ))
                 .into());
@@ -150,12 +150,12 @@ pub(crate) fn price(
             }
             (Some(amount), _) if fee.per_order => (1, amount, zero),
             (Some(amount), _) => (tickets, amount, zero),
+            (None, Some(percent)) if !percent.within_100() => {
+                return Err(invalid(format!("its percent, {percent}, isn't from 0 to 100")).into());
+            }
             (None, Some(percent)) => {
-                let rate = tax_rate::percent(percent)
-                    .ok_or_else(|| invalid(format!("its percent, {percent}, isn't a number")))?;
-                let amount =
-                    round_for_stripe(charged.exact().multiply(rate).divide(100), Rounding::HalfUp)?;
-                (1, amount, charged)
+                let amount = charged.exact().multiply(percent).divide(100);
+                (1, round_for_stripe(amount, Rounding::HalfUp)?, charged)
             }
             (None, None) => continue,
         };
@@ -177,14 +177,15 @@ pub(crate) fn price(
             continue;
         }
         // Taxed as the tickets it's charged on are: split by what they cost, each part at their
-        // rates, then summed by rate...
-        let mut by_rate: Vec<(TaxRate, Money, Money)> = Vec::new();
-        for (part, (_, rates)) in shares(amount, &weights).into_iter().zip(&taxed) {
-            for (rate, net, tax) in taxes(part, rates)? {
+        // rates, summed by rate, then rounded once, as a tax on tickets is...
+        let mut by_rate: Vec<(TaxRate, ExactMoney, ExactMoney)> = Vec::new();
+        for ((_, rates), weight) in taxed.iter().zip(&weights) {
+            let part = amount.exact().multiply(*weight).divide(charged.amount);
+            for (rate, net, tax) in exact_taxes(part, rates)? {
                 match by_rate.iter_mut().find(|(seen, ..)| seen.id == rate.id) {
                     Some((_, base, sum)) => {
-                        *base = base.add(net)?;
-                        *sum = sum.add(tax)?;
+                        *base = base.clone().add(net);
+                        *sum = sum.clone().add(tax);
                     }
                     None => by_rate.push((rate, net, tax)),
                 }
@@ -192,6 +193,7 @@ pub(crate) fn price(
         }
         let parent = Some(lines[at].number);
         for (rate, net, tax) in by_rate {
+            let (net, tax) = rounded(net, tax)?;
             push(&mut lines, tax_line(rate, net, tax), parent);
         }
     }
@@ -227,33 +229,47 @@ fn push(lines: &mut Vec<OrderLine>, mut line: OrderLine, parent: Option<i64>) ->
 /// taxes it includes. Every rate is a percentage of that same amount, and each tax is rounded
 /// half up, once, to an amount Stripe takes.
 fn taxes(price: Money, rates: &[TaxRate]) -> laravel::Result<Vec<(TaxRate, Money, Money)>> {
-    let mut percents = Vec::with_capacity(rates.len());
-    for rate in rates {
-        percents.push(
-            tax_rate::percent(&rate.percent).ok_or_else(|| Error::InvalidTaxRate {
-                tax_rate: rate.name.clone(),
-                message: format!(
-                    "its percent, {}, isn't a number from 0 to 100",
-                    rate.percent
-                ),
-            })?,
-        );
-    }
-    let included: Decimal = (rates.iter().zip(&percents))
-        .filter(|(rate, _)| rate.inclusive)
-        .map(|(_, percent)| percent.clone())
-        .sum();
-    let whole = Decimal::from(100) + included;
-    let net = (price.exact().multiply(100).divide(whole.clone())).round(Rounding::HalfUp)?;
     let mut taxes = Vec::with_capacity(rates.len());
-    for (rate, percent) in rates.iter().zip(percents) {
-        let tax = round_for_stripe(
-            price.exact().multiply(percent).divide(whole.clone()),
-            Rounding::HalfUp,
-        )?;
-        taxes.push((rate.clone(), net, tax));
+    for (rate, net, tax) in exact_taxes(price.exact(), rates)? {
+        let (net, tax) = rounded(net, tax)?;
+        taxes.push((rate, net, tax));
     }
     Ok(taxes)
+}
+
+/// [`taxes`], before rounding, for a price that's a part of what's taxed.
+fn exact_taxes(
+    price: ExactMoney,
+    rates: &[TaxRate],
+) -> laravel::Result<Vec<(TaxRate, ExactMoney, ExactMoney)>> {
+    if let Some(rate) = rates.iter().find(|rate| !rate.percent.within_100()) {
+        return Err(Error::InvalidTaxRate {
+            tax_rate: rate.name.clone(),
+            message: format!("its percent, {}, isn't from 0 to 100", rate.percent),
+        }
+        .into());
+    }
+    let included: Decimal = (rates.iter())
+        .filter(|rate| rate.inclusive)
+        .map(|rate| rate.percent.clamped())
+        .sum();
+    let whole = Decimal::from(100) + included;
+    Ok(rates
+        .iter()
+        .map(|rate| {
+            let net = price.clone().multiply(100).divide(whole.clone());
+            let tax = price.clone().multiply(&rate.percent).divide(whole.clone());
+            (rate.clone(), net, tax)
+        })
+        .collect())
+}
+
+/// A tax's base, rounded half up, and the tax, rounded half up to an amount Stripe takes.
+fn rounded(net: ExactMoney, tax: ExactMoney) -> laravel::Result<(Money, Money)> {
+    Ok((
+        net.round(Rounding::HalfUp)?,
+        round_for_stripe(tax, Rounding::HalfUp)?,
+    ))
 }
 
 /// The line of `rate`'s `tax` on `base`.
@@ -261,7 +277,7 @@ fn tax_line(rate: TaxRate, base: Money, tax: Money) -> OrderLine {
     let mut line = line(LineKind::Tax, rate.name, 1, tax, tax);
     line.tax_rate_id = Some(rate.id);
     line.base = base;
-    line.percent = Some(rate.percent);
+    line.percent = rate.percent;
     line.inclusive = rate.inclusive;
     line
 }
@@ -323,7 +339,7 @@ pub(crate) fn split(lines: &[OrderLine], tickets: &[Ticket]) -> Vec<Share> {
         } else {
             covered
         };
-        let weights: Vec<i64> = if fee.is_some_and(|fee| fee.percent.is_none()) {
+        let weights: Vec<i64> = if fee.is_some_and(|fee| !fee.percent.is_some()) {
             vec![1; covered.len()]
         } else {
             covered
@@ -405,7 +421,7 @@ mod tests {
             event_id: Some(1),
             ticket_type_id: None,
             name: name.into(),
-            percent: percent.into(),
+            percent: percent.parse().unwrap(),
             inclusive,
             created_at: Timestamp::UNIX_EPOCH,
             updated_at: Timestamp::UNIX_EPOCH,
@@ -418,9 +434,8 @@ mod tests {
             id,
             event_id: 1,
             name: format!("Fee {id}"),
-            amount_amount: amount.map(|amount| amount.amount),
-            amount_currency: amount.map(|amount| amount.currency),
-            percent: percent.map(str::to_owned),
+            amount: amount.into(),
+            percent: percent.map_or_else(Percent::default, |percent| percent.parse().unwrap()),
             per_order: false,
             taxed: false,
             absorbed: false,
@@ -653,6 +668,53 @@ mod tests {
             [("VAT".into(), 450, 90), ("VAT reduced".into(), 450, 23)]
         );
         assert_eq!(totals(&order), [12_000, 0, 1200 + 300 + 113, 900, 14_513]);
+    }
+
+    #[test]
+    fn a_taxed_fee_is_rounded_once_whatever_tickets_it_is_on() {
+        let isk = |amount| Money::of(amount, "ISK").unwrap();
+        let mut booking = fee(1, Some(isk(350)), None);
+        booking.taxed = true;
+        let vat = || vec![rate(1, "VAT", "11", true)];
+        let adults = |rates| {
+            let mut line = line(LineKind::Ticket, "Adult", 2, isk(6000), isk(12_000));
+            line.ticket_type_id = Some(1);
+            Sold {
+                line,
+                rates,
+                parts: Vec::new(),
+            }
+        };
+        let night = |id, rates| {
+            let mut line = line(LineKind::Ticket, "Night", 1, isk(6000), isk(6000));
+            line.ticket_type_id = Some(id);
+            Sold {
+                line,
+                rates,
+                parts: Vec::new(),
+            }
+        };
+        let mut pass = line(LineKind::Bundle, "Pass", 1, isk(12_000), isk(12_000));
+        pass.bundle_id = Some(7);
+        let pass = Sold {
+            line: pass,
+            rates: Vec::new(),
+            parts: vec![night(1, vat()), night(2, vat())],
+        };
+        let on_fee = |sold| {
+            let currency = Currency::of("ISK").unwrap();
+            let order = price(vec![sold], None, std::slice::from_ref(&booking), currency).unwrap();
+            let fee = order.lines.iter().find(|line| line.kind == LineKind::Fee);
+            let number = fee.map(|fee| fee.number);
+            (order.lines.iter())
+                .filter(|line| line.kind == LineKind::Tax && line.parent == number)
+                .map(|line| (line.base.amount, line.amount.amount))
+                .collect::<Vec<_>>()
+        };
+        // 700 ISK of fees with 11% in them is 69.37 of VAT, on two tickets of one ticket type or
+        // a bundle's two, not 34.68 twice rounded up...
+        assert_eq!(on_fee(adults(vat())), [(631, 69)]);
+        assert_eq!(on_fee(pass), [(631, 69)]);
     }
 
     #[test]

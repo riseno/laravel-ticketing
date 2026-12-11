@@ -1,10 +1,7 @@
 use laravel::model::{BelongsTo, Changes, Draft, Hooks, model};
 use laravel::time::Timestamp;
-use laravel_currency::Currency;
 
-use crate::models::tax_rate;
-use crate::money::nullable;
-use crate::{Error, Event, Money, TicketType};
+use crate::{Error, Event, FeeAmount, Money, Percent, TicketType};
 
 /// A booking fee on an event's orders: a fixed amount per ticket, a fixed amount per order, or a
 /// percentage of what the tickets cost after their discount. An order shows each fee as a line of
@@ -35,14 +32,13 @@ pub struct Fee {
     pub event_id: i64,
     /// What the buyer sees, such as `Booking fee`.
     pub name: String,
-    /// A fixed fee's amount in its currency's minor units, which [`amount`](Self::amount) reads as
-    /// money.
-    #[serde(skip)]
-    pub amount_amount: Option<i64>,
-    #[serde(skip)]
-    pub amount_currency: Option<Currency>,
-    /// A percentage fee's rate, in percent, as decimal text, such as `"2.5"`.
-    pub percent: Option<String>,
+    /// A fixed fee's amount, per ticket or, with `per_order`, per order: `amount.money()` is
+    /// `None` for a percentage.
+    #[embed(prefix = "")]
+    pub amount: FeeAmount,
+    /// A percentage fee's rate, in percent, such as `2.5`, and none for a fixed fee.
+    #[default]
+    pub percent: Percent,
     /// Whether a fixed fee is charged once an order, rather than once a ticket.
     #[default]
     pub per_order: bool,
@@ -63,50 +59,17 @@ pub struct Fee {
     pub event: BelongsTo<Event>,
 }
 
-impl Fee {
-    /// A fixed fee's amount, per ticket or, with `per_order`, per order: `None` for a percentage.
-    ///
-    /// ```no_run
-    /// # fn example(fee: laravel_ticketing::Fee) {
-    /// match fee.amount() {
-    ///     Some(amount) => println!("{} {amount}", fee.name),
-    ///     None => println!("{} {}%", fee.name, fee.percent.unwrap_or_default()),
-    /// }
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn amount(&self) -> Option<Money> {
-        nullable(self.amount_amount, self.amount_currency)
-    }
-}
-
-impl FeeCreate {
-    /// A fixed fee of `amount`, charged once a ticket, or with `per_order(true)`, once an order.
-    /// It must be in the currency of the event's ticket types.
-    ///
-    /// ```no_run
-    /// use laravel_ticketing::{Event, Money};
-    ///
-    /// # async fn example(concert: Event) -> laravel::Result<()> {
-    /// concert.fees().create().name("Booking fee").amount(Money::of("1.50", "USD")?).await?;
-    /// # Ok(()) }
-    /// ```
-    pub fn amount(self, amount: Money) -> Self {
-        self.amount_amount(amount.amount)
-            .amount_currency(amount.currency)
-    }
-}
-
 impl Hooks for Fee {
     async fn creating(fee: &mut Draft<Self>) -> laravel::Result<()> {
         check(
             fee.get(Self::event_id).copied().unwrap_or_default(),
             &fee.get(Self::name).cloned().unwrap_or_default(),
-            nullable(
-                fee.get(Self::amount_amount).copied().flatten(),
-                fee.get(Self::amount_currency).copied().flatten(),
-            ),
-            fee.get(Self::percent).cloned().flatten(),
+            FeeAmount {
+                amount: fee.get(Self::amount.amount).copied().flatten(),
+                currency: fee.get(Self::amount.currency).copied().flatten(),
+            }
+            .money(),
+            &fee.get(Self::percent).cloned().unwrap_or_default(),
             fee.get(Self::per_order).copied().unwrap_or_default(),
         )
         .await
@@ -116,8 +79,8 @@ impl Hooks for Fee {
         check(
             self.event_id,
             &self.name,
-            self.amount(),
-            self.percent.clone(),
+            self.amount.money(),
+            &self.percent,
             self.per_order,
         )
         .await
@@ -130,7 +93,7 @@ async fn check(
     event: i64,
     name: &str,
     amount: Option<Money>,
-    percent: Option<String>,
+    percent: &Percent,
     per_order: bool,
 ) -> laravel::Result<()> {
     let invalid = |message: &str| Error::InvalidFee {
@@ -140,28 +103,29 @@ async fn check(
     if name.trim().is_empty() {
         return Err(invalid("give it the name buyers see, such as Booking fee").into());
     }
-    match (amount, percent) {
-        (Some(_), Some(_)) | (None, None) => Err(invalid(
+    match amount {
+        Some(_) if percent.is_some() => Err(invalid(
             "give it an amount or a percent, and only one: a fee of both is two fees",
         )
         .into()),
-        (None, Some(_)) if per_order => {
+        None if !percent.is_some() => Err(invalid("give it an amount or a percent").into()),
+        None if per_order => {
             Err(invalid("a percentage is of the order's tickets, so leave out per_order").into())
         }
-        (None, Some(percent)) if tax_rate::percent(&percent).is_none() => {
+        None if !percent.within_100() => {
             Err(invalid("its percent must be a number from 0 to 100, such as 2.5").into())
         }
-        (Some(amount), None) if amount.is_negative() => {
+        None => Ok(()),
+        Some(amount) if amount.is_negative() => {
             Err(invalid("its amount can't be less than nothing").into())
         }
-        (Some(amount), None) => match TicketType::other_currency(event, amount.currency).await? {
+        Some(amount) => match TicketType::other_currency(event, amount.currency).await? {
             Some(other) => Err(invalid(&format!(
-                "it's in {}, and the event's tickets are in {other}",
+                "it's in {}, and the event's tickets are in {other}, so charge it in {other} or make it a percentage",
                 amount.currency
             ))
             .into()),
             None => Ok(()),
         },
-        (None, Some(_)) => Ok(()),
     }
 }

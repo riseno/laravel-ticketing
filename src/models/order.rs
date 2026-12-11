@@ -8,7 +8,7 @@ use crate::database::stock::{self, Stock};
 use crate::database::{clock, seats};
 use crate::events::{OrderCancelled, outbox};
 use crate::models::hold;
-use crate::services::pricing::{self, Sold};
+use crate::services::pricing::{self, Priced, Sold};
 use crate::{
     Bundle, Error, Fee, HoldRecord, LineKind, Money, OrderLine, PromoCode, Refund, RefundRequest,
     TaxRate, Ticket, TicketStatus, TicketType, Waitlist,
@@ -368,14 +368,27 @@ pub(crate) async fn create(
     promo: Option<&PromoCode>,
     gateway: &str,
 ) -> laravel::Result<Order> {
-    let (quantity, subtotal) = hold.whole().await?;
-    let discount = promo.map(|promo| (promo.code.as_str(), promo.discount(&subtotal)));
-    let fees = Fee::query()
-        .filter(Fee::event_id.eq(hold.event_id))
-        .order_by(Fee::id)
-        .get()
-        .await?;
-    let priced = pricing::price(sold(hold).await?, discount, &fees, subtotal.currency)?;
+    let held = hold.parts().await?;
+    let quantity = held.iter().map(|part| part.quantity).sum::<i64>();
+    let mut parts = Vec::with_capacity(held.len());
+    for part in held {
+        let ticket_type = TicketType::find_or_fail(part.ticket_type_id).await?;
+        // A seat a line, each at its price, but in a bundle, whose price is its own...
+        let seats = if ticket_type.seated && part.bundle_id.is_none() {
+            seats::priced(part.id).await?
+        } else {
+            Vec::new()
+        };
+        parts.push(Part {
+            ticket_type,
+            quantity: part.quantity,
+            subtotal: part.subtotal,
+            seats,
+            bundled: part.bundle_id.is_some(),
+        });
+    }
+    let bundle = hold.bundle_id.zip(hold.bundle_quantity);
+    let priced = priced(hold.event_id, parts, bundle, promo).await?;
     let now = clock::now()?;
     let id = db::table(ORDERS)
         .insert_get_id(
@@ -424,11 +437,11 @@ pub(crate) async fn create(
                 quantity: line.quantity,
                 unit_price_amount: line.unit_price.amount,
                 unit_price_currency: &line.unit_price.currency,
-                amount_amount: line.amount.amount,
-                amount_currency: &line.amount.currency,
+                amount: line.amount.amount,
+                currency: &line.amount.currency,
                 base_amount: line.base.amount,
                 base_currency: &line.base.currency,
-                percent: line.percent.as_deref(),
+                percent: &line.percent,
                 inclusive: line.inclusive,
                 absorbed: line.absorbed,
                 refundable: line.refundable,
@@ -443,29 +456,66 @@ pub(crate) async fn create(
 
 pub(crate) const LINES: &str = "ticketing_order_lines";
 
-/// What `hold` sells, line by line, each with the taxes on it: a ticket type's tickets, each of
+/// A part of what an order sells: `quantity` of a ticket type at `subtotal` together, with its
+/// seats at their prices for one with seats, or a bundle's share.
+pub(crate) struct Part {
+    pub ticket_type: TicketType,
+    pub quantity: i64,
+    pub subtotal: Money,
+    pub seats: Vec<seats::Sold>,
+    pub bundled: bool,
+}
+
+/// `parts` of `event`, and of `bundle`'s bundles, `(id, how many)`, for a bundle's, priced line
+/// by line with `promo`'s discount and the rates and fees in force now: what checkout writes, and
+/// a quote shows.
+pub(crate) async fn priced(
+    event: i64,
+    parts: Vec<Part>,
+    bundle: Option<(i64, i64)>,
+    promo: Option<&PromoCode>,
+) -> laravel::Result<Priced> {
+    let subtotal = Money::sum(parts.iter().map(|part| part.subtotal))?;
+    let discount = promo.map(|promo| (promo.code.as_str(), promo.discount(&subtotal)));
+    let fees = Fee::query()
+        .filter(Fee::event_id.eq(event))
+        .order_by(Fee::id)
+        .get()
+        .await?;
+    pricing::price(
+        sold(event, parts, bundle).await?,
+        discount,
+        &fees,
+        subtotal.currency,
+    )
+}
+
+/// What `parts` sell, line by line, each with the taxes on it: a ticket type's tickets, each of
 /// its seats, or a bundle with a line for each ticket type in it. A ticket type with tax rates of
 /// its own is taxed by those, and the others by their event's.
-async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
-    let held = hold.parts().await?;
+async fn sold(
+    event: i64,
+    parts: Vec<Part>,
+    bundle: Option<(i64, i64)>,
+) -> laravel::Result<Vec<Sold>> {
     // The event's rates and its ticket types' in one read, so a rate staff move from one to the
     // other as the order is priced is in it once, where a read of each could, on PostgreSQL, see
     // it in neither. ponytail: rates by ticket type only; a buyer's country, as for EU VAT, would
     // choose among them here, with the address checkout gives.
-    let types: Vec<i64> = held.iter().map(|part| part.ticket_type_id).collect();
+    let types: Vec<i64> = parts.iter().map(|part| part.ticket_type.id).collect();
     let rates = TaxRate::query()
-        .filter(TaxRate::event_id.eq(hold.event_id) | TaxRate::ticket_type_id.is_in(types))
+        .filter(TaxRate::event_id.eq(event) | TaxRate::ticket_type_id.is_in(types))
         .order_by(TaxRate::id)
         .get()
         .await?;
     let event_rates: Vec<TaxRate> = (rates.iter())
-        .filter(|rate| rate.event_id == Some(hold.event_id))
+        .filter(|rate| rate.event_id == Some(event))
         .cloned()
         .collect();
     let mut sold = Vec::new();
-    let mut parts = Vec::new();
-    for part in held {
-        let ticket_type = TicketType::find_or_fail(part.ticket_type_id).await?;
+    let mut bundled = Vec::new();
+    for part in parts {
+        let ticket_type = &part.ticket_type;
         let own: Vec<TaxRate> = (rates.iter())
             .filter(|rate| rate.ticket_type_id == Some(ticket_type.id))
             .cloned()
@@ -475,24 +525,19 @@ async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
         } else {
             own
         };
-        let tickets = tickets(&ticket_type, part.quantity, part.subtotal)?;
-        if part.bundle_id.is_some() {
-            parts.push(Sold {
+        let tickets = tickets(ticket_type, part.quantity, part.subtotal)?;
+        if part.bundled {
+            bundled.push(Sold {
                 line: tickets,
                 rates,
                 parts: Vec::new(),
             });
             continue;
         }
-        // A seat a line, each at its price, when the hold has every one of them still...
-        let seats = if ticket_type.seated {
-            seats::priced(part.id).await?
-        } else {
-            Vec::new()
-        };
-        let prices: i64 = seats.iter().filter_map(|seat| seat.held_price).sum();
-        if seats.is_empty()
-            || i64::try_from(seats.len()).ok() != Some(part.quantity)
+        // A seat a line, each at its price, when there's every one of them...
+        let prices: i64 = part.seats.iter().filter_map(|seat| seat.held_price).sum();
+        if part.seats.is_empty()
+            || i64::try_from(part.seats.len()).ok() != Some(part.quantity)
             || prices != part.subtotal.amount
         {
             sold.push(Sold {
@@ -502,7 +547,7 @@ async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
             });
             continue;
         }
-        for seat in seats {
+        for seat in part.seats {
             let price = Money {
                 amount: seat.held_price.unwrap_or(0),
                 ..part.subtotal
@@ -518,9 +563,9 @@ async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
             });
         }
     }
-    if let (Some(bundle), Some(bundles)) = (hold.bundle_id, hold.bundle_quantity) {
+    if let Some((bundle, bundles)) = bundle {
         let name = Bundle::find_or_fail(bundle).await?.name;
-        let amount = Money::sum(parts.iter().map(|part| part.line.amount))?;
+        let amount = Money::sum(bundled.iter().map(|part| part.line.amount))?;
         let mut line = pricing::line(
             LineKind::Bundle,
             name,
@@ -532,7 +577,7 @@ async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
         sold.push(Sold {
             line,
             rates: Vec::new(),
-            parts,
+            parts: bundled,
         });
     }
     Ok(sold)

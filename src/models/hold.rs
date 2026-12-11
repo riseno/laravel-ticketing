@@ -117,15 +117,6 @@ impl HoldRecord {
             .order_by(Seat::position)
     }
 
-    /// How many tickets it and its other parts hold, and what they cost together.
-    pub(crate) async fn whole(&self) -> laravel::Result<(i64, Money)> {
-        let parts = self.parts().await?;
-        Ok((
-            parts.iter().map(|part| part.quantity).sum(),
-            Money::sum(parts.iter().map(|part| part.subtotal))?,
-        ))
-    }
-
     /// The holds it's made of: itself, or for a hold of a bundle, one per ticket type in it, in
     /// ticket type order, the first being the one checkout takes. Each holds `bundle_quantity`
     /// times as many of its ticket type as one bundle has.
@@ -1056,7 +1047,14 @@ async fn write_holds(
             .map(|(parts, done)| {
                 let (spec, places) = (parts[part].spec, &parts[part].places);
                 let subtotal = match &spec.bundle {
-                    Some(bundle) => bundle_share(bundle, parts, &prices, part),
+                    Some(bundle) => {
+                        let each: Vec<i64> = (parts.iter())
+                            .map(|granted| {
+                                granted.spec.bundle.as_ref().map_or(1, |bundle| bundle.each)
+                            })
+                            .collect();
+                        bundle_shares(bundle.price, bundle.quantity, &each, &prices)[part]
+                    }
                     None if places.is_empty() => price.times(spec.quantity)?,
                     None => Money {
                         amount: places
@@ -1137,31 +1135,28 @@ async fn write_holds(
     Ok(written)
 }
 
-/// What part `part` of a hold of a bundle costs: its share of the bundles' price, split across
-/// their ticket types by what each would cost alone, so the parts add up to the price.
-fn bundle_share(bundle: &InBundle, parts: &[Granted], prices: &[Money], part: usize) -> Money {
-    let mut weights: Vec<i64> = parts
-        .iter()
-        .zip(prices)
-        .map(|(granted, price)| {
-            let each = granted.spec.bundle.as_ref().map_or(0, |bundle| bundle.each);
-            price.amount.saturating_mul(each)
-        })
+/// What each part of a hold of `quantity` bundles at `price` costs, part by part, `each` of its
+/// ticket type a bundle at `prices` alone: the bundles' price split by what each would cost alone,
+/// so the parts add up to it.
+pub(crate) fn bundle_shares(
+    price: Money,
+    quantity: i64,
+    each: &[i64],
+    prices: &[Money],
+) -> Vec<Money> {
+    let mut weights: Vec<i64> = (each.iter().zip(prices))
+        .map(|(each, price)| price.amount.saturating_mul(*each))
         .collect();
     // Ticket types that cost nothing alone share it by how many there are...
     if weights.iter().all(|weight| *weight == 0) {
-        weights = parts
-            .iter()
-            .map(|granted| granted.spec.bundle.as_ref().map_or(1, |bundle| bundle.each))
-            .collect();
+        weights = each.to_vec();
     }
-    let one = crate::money::shares(bundle.price, &weights)
-        .get(part)
-        .map_or(0, |share| share.amount);
-    Money {
-        amount: one.saturating_mul(bundle.quantity),
-        ..bundle.price
-    }
+    (crate::money::shares(price, &weights).into_iter())
+        .map(|one| Money {
+            amount: one.amount.saturating_mul(quantity),
+            ..price
+        })
+        .collect()
 }
 
 /// The refusal for a limit the hold would pass, with what the user had.

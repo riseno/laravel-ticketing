@@ -3,7 +3,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::Money;
+use crate::{Money, Percent};
 
 /// What an [`OrderLine`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -40,8 +40,8 @@ pub enum LineKind {
 /// # async fn example(order: Order) -> laravel::Result<()> {
 /// for line in order.lines().get().await? {
 ///     match line.kind {
-///         LineKind::Tax if line.inclusive => println!("  incl. {} {}%: {}", line.description, line.percent.unwrap_or_default(), line.amount),
-///         LineKind::Tax => println!("  {} {}%: {}", line.description, line.percent.unwrap_or_default(), line.amount),
+///         LineKind::Tax if line.inclusive => println!("  incl. {} {}%: {}", line.description, line.percent, line.amount),
+///         LineKind::Tax => println!("  {} {}%: {}", line.description, line.percent, line.amount),
 ///         _ => println!("{} × {} at {}: {}", line.quantity, line.description, line.unit_price, line.amount),
 ///     }
 /// }
@@ -72,16 +72,17 @@ pub struct OrderLine {
     /// What one costs: `amount` is `quantity` times it.
     #[embed]
     pub unit_price: Money,
-    /// What the line comes to, negative for a discount.
-    #[embed]
+    /// What the line comes to, negative for a discount, in the columns `amount` and `currency`.
+    #[embed(prefix = "")]
     pub amount: Money,
     /// What `percent` is of: for a tax, the price it's on after its discount, less the taxes the
     /// price includes; for a percentage fee, what the tickets cost after their discount. Nothing
     /// for other lines.
     #[embed]
     pub base: Money,
-    /// A tax's or a percentage fee's rate, in percent, as decimal text.
-    pub percent: Option<String>,
+    /// A tax's or a percentage fee's rate, in percent, and none for other lines.
+    #[default]
+    pub percent: Percent,
     /// For a tax, whether the price includes it, so the total doesn't add it.
     #[default]
     pub inclusive: bool,

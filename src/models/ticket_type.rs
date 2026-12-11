@@ -6,7 +6,8 @@ use laravel_currency::Currency;
 
 use crate::database::clock;
 use crate::{
-    Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, TaxRate, Waitlist,
+    Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, QuoteRequest,
+    TaxRate, Waitlist,
 };
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
@@ -126,6 +127,73 @@ impl TicketType {
         HoldRequest::of_seats(self, seats)
     }
 
+    /// Start pricing `quantity` of the ticket type as checkout would now, with its tax rates and
+    /// the event's fees, without holding them: awaiting it gives the [`Quote`](crate::Quote)'s
+    /// lines and totals. It checks no stock or limits, so the hold can still refuse. A ticket type
+    /// with seats is priced at the best seats side by side a hold would take now.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// let quote = ga.quote(2).with_promo("EARLY").await?;
+    /// println!("2 tickets: {}, {} of it tax", quote.total, quote.tax);
+    /// # Ok(()) }
+    /// ```
+    pub const fn quote(&self, quantity: i64) -> QuoteRequest<'_> {
+        QuoteRequest::new(self, quantity)
+    }
+
+    /// Start pricing these seats of a ticket type with seats, by their ids, as checkout would
+    /// now, each at its own price or the ticket type's, without holding them. It checks no stock,
+    /// so a seat may be taken by the time it's held.
+    ///
+    /// ```no_run
+    /// # async fn example(reserved: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// let quote = reserved.quote_seats([12, 13]).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn quote_seats(&self, seats: impl IntoIterator<Item = i64>) -> QuoteRequest<'_> {
+        QuoteRequest::of_seats(self, seats)
+    }
+
+    /// The tax rates its tickets are taxed by: its own, when it has any, or else its event's,
+    /// read in one query. A query, as a relation's is.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// for rate in ga.applicable_tax_rates().get().await? {
+    ///     let included = if rate.inclusive { "included" } else { "added at checkout" };
+    ///     println!("{} {}%, {included}", rate.name, rate.percent);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn applicable_tax_rates(&self) -> db::Builder<TaxRate> {
+        let own = db::table("ticketing_tax_rates")
+            .select(["id"])
+            .filter(col("ticket_type_id").eq(self.id));
+        TaxRate::query()
+            .filter(
+                TaxRate::ticket_type_id.eq(self.id)
+                    | (TaxRate::event_id.eq(self.event_id) & !db::exists(own)),
+            )
+            .order_by(TaxRate::id)
+    }
+
+    /// The booking fees its tickets pay: its event's, as fees are an event's. A query, as a
+    /// relation's is.
+    ///
+    /// ```no_run
+    /// # async fn example(ga: laravel_ticketing::TicketType) -> laravel::Result<()> {
+    /// for fee in ga.fees().get().await? {
+    ///     println!("{}: {}{}", fee.name, fee.amount.money().map(|amount| amount.to_string()).unwrap_or_default(), fee.percent);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn fees(&self) -> db::Builder<Fee> {
+        Fee::query()
+            .filter(Fee::event_id.eq(self.event_id))
+            .order_by(Fee::id)
+    }
+
     /// What's left to hold, as of when the ticket type was loaded. A shared [`Pool`] may have
     /// less.
     ///
@@ -217,15 +285,20 @@ impl Hooks for TicketType {
 /// Refuse a ticket type of `event` in `currency` when the event's fixed fees or amounts off are
 /// in another, as they must be in its tickets' currency.
 async fn one_currency(event: i64, name: &str, currency: Currency) -> laravel::Result<()> {
-    let other = |kept: Currency| {
-        format!("it's in {kept}, and the event's ticket type {name} would be in {currency}")
+    let other = |kept: Currency, instead: &str| {
+        format!(
+            "it's in {kept}, and the ticket type {name} would be in {currency}, so price {name} in {kept}, or {instead} first"
+        )
     };
     let fee = Fee::query()
-        .filter(Fee::event_id.eq(event) & Fee::amount_currency.ne(currency))
+        .filter(Fee::event_id.eq(event) & Fee::amount.currency.ne(currency))
         .first()
         .await?;
     if let Some(fee) = fee {
-        let message = other(fee.amount_currency.unwrap_or(currency));
+        let message = other(
+            fee.amount.currency.unwrap_or(currency),
+            "make the fee a percentage or delete it",
+        );
         return Err(Error::InvalidFee {
             fee: fee.name,
             message,
@@ -233,12 +306,17 @@ async fn one_currency(event: i64, name: &str, currency: Currency) -> laravel::Re
         .into());
     }
     let code = PromoCode::query()
-        .filter(PromoCode::event_id.eq(event) & PromoCode::amount_off_currency.ne(currency))
+        .filter(
+            PromoCode::event_id.eq(event) & PromoCode::amount_off.amount_off_currency.ne(currency),
+        )
         .first()
         .await?;
     match code {
         Some(code) => {
-            let message = other(code.amount_off_currency.unwrap_or(currency));
+            let message = other(
+                code.amount_off.amount_off_currency.unwrap_or(currency),
+                "make the code a percentage off or delete it",
+            );
             Err(Error::InvalidPromoCode {
                 code: code.code,
                 message,

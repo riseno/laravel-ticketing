@@ -224,7 +224,7 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
                 ("ticketing_orders", "discount_currency"),
                 ("ticketing_orders", "total_currency"),
                 ("ticketing_orders", "refunded_currency"),
-                ("ticketing_refunds", "amount_currency"),
+                ("ticketing_refunds", "currency"),
                 ("ticketing_tickets", "price_currency"),
             ] {
                 let codes: Vec<String> = db::table(table).pluck(column).await.unwrap();
@@ -251,7 +251,8 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
                     .await
                     .unwrap()
                     .unwrap()
-                    .amount_off()
+                    .amount_off
+                    .money()
             };
             assert_eq!(off(ga.event_id).await, Some(isk(500)));
             let reserved = TicketType::find_or_fail(made.reserved).await.unwrap();
@@ -408,6 +409,126 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
                 (unpaid.status, unpaid.total, unpaid.refunded),
                 (OrderStatus::Paid, isk(10_000), isk(1_500))
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_0_1_0_discounted_to_half_a_krona_adds_up_to_its_total_after_the_upgrade() {
+    let mut made = (0, 0);
+    let cluster = after(async |url| {
+        let (app, gateway) = version_0_1(url).await;
+        made = app
+            .scope(async || {
+                let lake = old::Event::create().name("Lake Mývatn").await.unwrap();
+                let adult = (lake.ticket_types().create().name("Adult").capacity(10))
+                    .price(old::Money::new(499_000, "isk"))
+                    .await
+                    .unwrap();
+                (lake.promo_codes().create().code("LAKE15"))
+                    .percent_off(15)
+                    .await
+                    .unwrap();
+                let whole = bought(&gateway, &adult.hold(3).await.unwrap(), Some("LAKE15")).await;
+                let parted = bought(&gateway, &adult.hold(3).await.unwrap(), Some("LAKE15")).await;
+                let tickets = parted.tickets().get().await.unwrap();
+                tickets[0].refund().await.unwrap();
+                tickets[1].refund().await.unwrap();
+                // As 0.1.0 priced and refunded them, which kept 15% of 14,970 ISK and each
+                // ticket's share of the rest in Stripe's hundredths, to the half króna...
+                (db::table("ticketing_orders").filter(col("id").is_in([whole.id, parted.id])))
+                    .update(values! { discount_amount: 224_550, total_amount: 1_272_450 })
+                    .await
+                    .unwrap();
+                (db::table("ticketing_orders").filter(col("id").eq(parted.id)))
+                    .update(values! { refunded_amount: 848_300 })
+                    .await
+                    .unwrap();
+                (db::table("ticketing_refunds").filter(col("order_id").eq(parted.id)))
+                    .update(values! { amount_amount: 424_150 })
+                    .await
+                    .unwrap();
+                let events: Vec<(i64, String)> = db::table("ticketing_outbox")
+                    .select(["id", "payload"])
+                    .filter(col("name").eq("RefundIssued"))
+                    .get()
+                    .await
+                    .unwrap();
+                for (id, payload) in events {
+                    let mut event: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                    event["amount"]["amount"] = 424_150.into();
+                    (db::table("ticketing_outbox").filter(col("id").eq(id)))
+                        .update(values! { payload: event.to_string() })
+                        .await
+                        .unwrap();
+                }
+                (whole.id, parted.id)
+            })
+            .await;
+    })
+    .await;
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    cluster
+        .on(0, async || {
+            let isk = |amount: i64| Money::of(amount, "ISK").unwrap();
+            for id in [made.0, made.1] {
+                // The total to the nearest króna, and the discount what's between it and the
+                // subtotal, so the lines add up to it...
+                let order = Order::find_or_fail(id).await.unwrap();
+                assert_eq!(
+                    (order.subtotal, order.discount, order.total),
+                    (isk(14_970), isk(2_245), isk(12_725))
+                );
+                let lines = order.lines().get().await.unwrap();
+                let counted: i64 = (lines.iter())
+                    .filter(|line| line.counts())
+                    .map(|line| line.amount.amount)
+                    .sum();
+                assert_eq!(counted, order.total.amount, "{lines:?}");
+            }
+            // ...and the refunds 0.1.0 made add up to what it says it refunded.
+            let parted = Order::find_or_fail(made.1).await.unwrap();
+            let refunds = parted.refunds().get().await.unwrap();
+            let refunds: Vec<i64> = refunds.iter().map(|refund| refund.amount.amount).collect();
+            assert_eq!(refunds.iter().sum::<i64>(), 8_483, "{refunds:?}");
+            assert_eq!(parted.refunded, isk(8_483));
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            let mut issued: Vec<i64> = (events.dispatched::<RefundIssued>().iter())
+                .map(|issued| issued.amount.amount)
+                .collect();
+            issued.sort_unstable();
+            let mut kept = refunds.clone();
+            kept.sort_unstable();
+            assert_eq!(issued, kept, "each event says what its refund gave back");
+
+            // Refunded on 0.2, each gives back its total, to the króna...
+            let whole = Order::find_or_fail(made.0).await.unwrap();
+            let mut back = Vec::new();
+            for ticket in whole
+                .tickets()
+                .order_by(Ticket::number)
+                .get()
+                .await
+                .unwrap()
+            {
+                back.push(ticket.refund().await.unwrap().amount.amount);
+            }
+            assert_eq!(back, [4_241, 4_242, 4_242]);
+            let rest = parted.refund().await.unwrap();
+            assert_eq!(rest.amount, isk(4_242));
+            for id in [made.0, made.1] {
+                let order = Order::find_or_fail(id).await.unwrap();
+                let given: i64 = (order.refunds().get().await.unwrap().iter())
+                    .map(|refund| refund.amount.amount)
+                    .sum();
+                assert_eq!((order.refunded, given), (order.total, order.total.amount));
+            }
         })
         .await;
 }

@@ -47,6 +47,7 @@ mod http;
 mod models;
 mod money;
 mod payments;
+mod percent;
 mod service_provider;
 mod services;
 pub mod testing;
@@ -75,6 +76,7 @@ pub use models::{
     SeatStatus, Section, TaxRate, Ticket, TicketStatus, TicketType, Unpaid, UserKey, Venue,
     WaitlistEntry, WaitlistStatus,
 };
+pub use money::{AmountOff, FeeAmount};
 pub use payments::{
     CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, Payment, PaymentEvent,
     PaymentGateway, Received, Webhook, Webhooks,
@@ -84,12 +86,13 @@ pub use payments::{
     Stripe, is_for as stripe_event_is_for, parse as parse_stripe_event,
     sign as sign_stripe_webhook, verify as verify_stripe_signature,
 };
+pub use percent::Percent;
 pub use service_provider::TicketingServiceProvider;
 #[doc(hidden)]
 pub use services::tickets::consistent;
 pub use services::{
     Admission, Checkout, CheckoutSession, CreateWaitingRoom, JoinWaitlist, MapRow, MapSeat,
-    MapSection, SeatMap, Stats, Sweep, Tickets, WaitingRoom, Waitlist,
+    MapSection, Quote, QuoteRequest, SeatMap, Stats, Sweep, Tickets, WaitingRoom, Waitlist,
 };
 
 /// The types most code needs, in one import.

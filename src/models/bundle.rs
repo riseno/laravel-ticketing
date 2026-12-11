@@ -5,7 +5,7 @@ use laravel::db::{self, col, values};
 use laravel::model::{BelongsTo, BelongsToMany, join_row, model};
 use laravel::time::Timestamp;
 
-use crate::{Error, Event, HoldRequest, Money, TicketType};
+use crate::{Error, Event, HoldRequest, Money, QuoteRequest, TicketType};
 
 const ITEMS: &str = "ticketing_bundle_items";
 
@@ -97,6 +97,19 @@ impl Bundle {
             ticket_type,
             quantity: 1,
         }
+    }
+
+    /// Start pricing `quantity` of the bundle as checkout would now, without holding it: its
+    /// price split across its ticket types, as a hold's is, each taxed at its rates, and the
+    /// event's fees. It checks no stock or limits, so the hold can still refuse.
+    ///
+    /// ```no_run
+    /// # async fn example(weekend: laravel_ticketing::Bundle) -> laravel::Result<()> {
+    /// let quote = weekend.quote(2).with_promo("EARLY").await?;
+    /// # Ok(()) }
+    /// ```
+    pub const fn quote(&self, quantity: i64) -> QuoteRequest<'_> {
+        QuoteRequest::of_bundle(self, quantity)
     }
 
     /// Its ticket types, in id order, each with how many of it one bundle has, in one query.

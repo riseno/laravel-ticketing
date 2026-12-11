@@ -3,13 +3,36 @@ use laravel::view::Html;
 
 use crate::payments::fake;
 use crate::services::checkout::Urls;
-use crate::{Event, Order, OrderStatus, Webhooks};
+use crate::{Event, LineKind, Order, OrderStatus, Webhooks};
 
 /// `GET /ticketing/fake-checkout/{session}`, where the fake gateway sends a buyer outside
 /// production: the order, and buttons that pay or cancel its session as Stripe's checkout would.
 pub(crate) async fn show(Params(session): Params<String>) -> laravel::Result<Html> {
     let order = order(&session).await?;
     let event = Event::find_or_fail(order.event_id).await?;
+    // Its lines, as Stripe's checkout would show them: what's sold, the discount, fees and taxes...
+    let lines: String = (order.lines().get().await?.iter())
+        .map(|line| {
+            let name = match line.kind {
+                LineKind::Tax if line.inclusive => {
+                    format!("{} {}%, included", line.description, line.percent)
+                }
+                LineKind::Tax => format!("{} {}%", line.description, line.percent),
+                _ if line.quantity > 1 => format!("{} × {}", line.quantity, line.description),
+                _ => line.description.clone(),
+            };
+            let indent = if line.parent.is_some() {
+                " style=\"padding-left: 1.5rem\""
+            } else {
+                ""
+            };
+            format!(
+                "<tr><td{indent}>{}</td><td>{}</td></tr>\n",
+                escape(&name),
+                line.amount
+            )
+        })
+        .collect();
     let action = format!("{}/{}", fake::CHECKOUT, escape(&session));
     let buttons = if order.status == OrderStatus::Pending {
         format!(
@@ -27,7 +50,10 @@ pub(crate) async fn show(Params(session): Params<String>) -> laravel::Result<Htm
 <title>Fake checkout</title>
 <body style="font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 2rem auto">
 <h1>Fake checkout</h1>
-<p>Order {id}: {quantity} tickets for {event}, {total}.</p>
+<p>Order {id}: {quantity} tickets for {event}.</p>
+<table>
+{lines}<tr><th>Total</th><th>{total}</th></tr>
+</table>
 <p>This is the fake gateway's page, which takes no money: paying sends the webhook a Stripe payment would.</p>
 {buttons}
 </body>

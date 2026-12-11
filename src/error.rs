@@ -226,12 +226,12 @@ pub enum Error {
     #[error("the tax rate {tax_rate} can't be set up like that: {message}")]
     #[status(422)]
     InvalidTaxRate { tax_rate: String, message: String },
-    /// A fee can't be set up, or charged, like that.
-    #[error("the fee {fee} can't be set up or charged like that: {message}")]
+    /// A fee can't be charged like that, as it's set up or as a ticket type would be.
+    #[error("the fee {fee} can't be charged like that: {message}")]
     #[status(422)]
     InvalidFee { fee: String, message: String },
-    /// A promo code can't be set up like that.
-    #[error("the promo code {code} can't be set up like that: {message}")]
+    /// A promo code can't be used like that, as it's set up or as a ticket type would be.
+    #[error("the promo code {code} can't be used like that: {message}")]
     #[status(422)]
     InvalidPromoCode { code: String, message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
@@ -370,10 +370,10 @@ impl Error {
                 format!("The tax rate {tax_rate} can't be set up like that: {message}.")
             }
             Self::InvalidFee { fee, message } => {
-                format!("The fee {fee} can't be set up or charged like that: {message}.")
+                format!("The fee {fee} can't be charged like that: {message}.")
             }
             Self::InvalidPromoCode { code, message } => {
-                format!("The promo code {code} can't be set up like that: {message}.")
+                format!("The promo code {code} can't be used like that: {message}.")
             }
             Self::Gateway(_) => {
                 "The payment provider couldn't be reached. Try again in a moment.".to_owned()

@@ -6,7 +6,7 @@ use laravel::time::Timestamp;
 use super::{
     CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Received, Webhook, Webhooks,
 };
-use crate::{Error, Money, Order};
+use crate::{Error, Money, Order, OrderLine};
 
 /// Where the fake's checkout page is, outside production: `/{session}` shows the order, and
 /// `/{session}/pay` and `/{session}/cancel` pay or expire the session.
@@ -37,13 +37,16 @@ struct FakeState {
 }
 
 /// A checkout session the fake opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct FakeSession {
     pub id: String,
     pub url: String,
     pub order_id: i64,
     pub amount: Money,
+    /// The order's lines, as checkout gave them to the gateway: what a gateway's line items, such
+    /// as Stripe's, are made of.
+    pub lines: Vec<OrderLine>,
     pub idempotency_key: String,
     /// When its hold runs out, as checkout asked.
     pub expires_at: Timestamp,
@@ -293,6 +296,7 @@ impl PaymentGateway for FakeGateway {
             url: url.clone(),
             order_id: request.order.id,
             amount: request.order.total,
+            lines: request.lines.clone(),
             idempotency_key: request.idempotency_key.clone(),
             expires_at: request.expires_at,
         });

@@ -32,7 +32,7 @@ Requirements: Rust 1.99, `laravel-rust` 0.3.0, and PostgreSQL 13 or later or MyS
 
 ```toml
 [dependencies]
-laravel-ticketing = "0.1"
+laravel-ticketing = "0.2"
 ```
 
 **Upgrading from 0.1?** Money is laravel-currency's `Money` now, in ISO 4217's minor units, and a migration moves what 0.1 stored to them, so stop every server and let the queue empty before you deploy and `migrate`. [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01), in the CHANGELOG, has the steps and what changes in code, JSON, stored data and events.
@@ -110,11 +110,12 @@ let vip = concert.ticket_types().create()
     .await?;
 ```
 
-- **Money** is [laravel-currency](https://crates.io/crates/laravel-currency)'s `Money`, which the prelude brings in: `Money::of("49.00", "USD")?`, or `Money::of_minor(4900, "USD")?` in cents. `amount` counts the currency's minor units as ISO 4217 does, cents, yen or fils, and a model field `price: Money` is the columns `price_amount` and `price_currency`, and `{"amount": 4900, "currency": "USD"}` in JSON. Adding, multiplying, sharing and formatting it are laravel-currency's.
+- **Money** is [laravel-currency](https://crates.io/crates/laravel-currency)'s `Money`, which the prelude brings in: `Money::of("49.00", "USD")?`, or `Money::of_minor(4900, "USD")?` in cents. An integer given to `of` is whole units, so `Money::of(49, "USD")?` is $49.00. `amount` counts the currency's minor units as ISO 4217 does, cents, yen or fils, and a model field `price: Money` is the columns `price_amount` and `price_currency`, and `{"amount": 4900, "currency": "USD"}` in JSON. Adding, multiplying, sharing and formatting it are laravel-currency's.
 - **Capacity**: a ticket type sells `capacity`, and a **pool** caps several types together, so the venue's 800 holds whatever the mix.
 - **Timed slots** are ticket types with a start and an end, each with its own capacity: `.slot_starts_at(ten).slot_ends_at(half_past)`. A pool gives the day its limit.
 - **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::of("39.00", "USD")?).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
 - **Promo codes** take a percentage or an amount off, `.percent_off(20)` or `.amount_off(Money::of("10.00", "USD")?)`, with optional `max_uses` and `expires_at`. Codes match without regard to case.
+- **Percentages**, a promo code's, a tax rate's or a fee's, are `Percent`s, which take what laravel-currency's money takes: an integer, `.percent_off(20)`, or decimal text, `.percent_off("12.5")`, and never a float.
 - **Limits**: `max_per_order` caps one hold, `max_per_user` caps what one user holds and buys of the type, and the event's `max_per_user` caps it across all its types together, each counted in the database: `Event::create().name("Rust Fest").max_per_user(8)`.
 
 ## Charge taxes and fees
@@ -131,6 +132,7 @@ concert.fees().create().name("Booking fee").amount(Money::of("1.50", "USD")?).aw
 concert.fees().create().name("Service fee").amount(Money::of("2.00", "USD")?).per_order(true).taxed(true).await?;
 concert.fees().create().name("Card fee").percent("2.5").refundable(false).await?;     // of what the tickets cost
 
+let quote = ga.quote(2).with_promo("EARLY").await?;                                  // before anything's held
 let order = hold.checkout().with_promo("EARLY").await?.order;
 println!("{} less {}, plus {} in fees and {} in tax: {}", order.subtotal, order.discount, order.fees, order.tax, order.total);
 for line in order.lines().get().await? {
@@ -139,13 +141,14 @@ for line in order.lines().get().await? {
 ```
 
 - **A rate is in the prices unless it says otherwise**, as VAT is in Europe: a $49.00 ticket with 20% VAT in it costs $49.00, $8.17 of it VAT. Where tax is added at checkout, as US sales tax is, set `.inclusive(false)`: then $49.00 costs $49.00 plus the tax.
-- **Whose rates**: a ticket type's own, when it has any, or else its event's. Several rates on one ticket type, such as a state's and a city's, are each a percentage of the same price, not of each other. A zero-rated or exempt ticket type has a rate of `"0"` of its own, named as its invoices should say.
+- **Whose rates**: a ticket type's own, when it has any, or else its event's, which `ticket_type.applicable_tax_rates()` lists, as `ticket_type.fees()` lists the fees its tickets pay. Several rates on one ticket type, such as a state's and a city's, are each a percentage of the same price, not of each other. A zero-rated or exempt ticket type has a rate of `"0"` of its own, named as its invoices should say.
 - **Promo codes come off before tax**, as in Pretix: off the price with the tax in it for a rate in the prices, and off the price before tax for one added at checkout. Several ticket types share the discount by what they cost, each then taxed at its own rates.
 - **Fees** are a fixed amount a ticket, `.amount(money)`, one an order, with `.per_order(true)`, or a percentage of what the tickets cost after their discount, `.percent("2.5")`. Each is a line of its own, and `order.fees` adds up those the buyer pays. An `.absorbed(true)` fee is the organiser's: the order records it and doesn't charge it. A `.taxed(true)` fee is taxed as the tickets it's charged on are, split by what they cost. Fees aren't discounted, and tickets that cost nothing, as with a code for all of it, have none.
 - **One currency with a fixed fee or an amount off**: a fee's `.amount(..)` and a promo code's `.amount_off(..)` are in the currency of the event's ticket types, so creating or changing a fee, a code or a ticket type that would mix them is refused with `InvalidFee` or `InvalidPromoCode`. An event without either may sell in several currencies. These checks are the models' hooks, which writes through the query builder, `insert` or `upsert` skip, as the framework documents; checkout still refuses a fee below nothing or in another currency than the order's.
-- **The totals follow from the lines**: each tax is worked out on its own line and rounded half up, once, to an amount Stripe takes, and `total` is `subtotal` less `discount`, plus `fees` and the taxes the prices don't include. `tax` is every tax, those in the prices too.
+- **The totals follow from the lines**: each tax is worked out on its own line and rounded half up, once, to an amount Stripe takes, a taxed fee's too, whatever tickets it's on, and `total` is `subtotal` less `discount`, plus `fees` and the taxes the prices don't include. `tax` is every tax, those in the prices too.
+- **A quote** is what a checkout would charge now, line by line, through checkout's own pricing, before anything's held: `ga.quote(2)`, `reserved.quote_seats(seat_ids)` or `weekend.quote(2)`, with `.with_promo(code)`, which takes no use of the code. A quote holds nothing and checks no stock or limits, so the hold can still refuse; `reserved.quote(2)` prices the best seats a hold would take now. Its `lines` and totals are an order's, and it's JSON for a price page.
 - **An order keeps its lines** as they were priced, with the rates and fees in force at checkout, so a rate changed or deleted later never changes an order made before. Each line has its kind (`Ticket`, `Seat`, `Bundle`, `Discount`, `Tax` or `Fee`), quantity, unit price and amount, a tax's percent and whether the price includes it, and the number of the line it's under, enough to render an invoice from. Refunds are shared out from the lines, so updating or deleting one fails.
-- **Stripe gets a line item for each line**: the tickets, seats or bundles after their discount, each fee the buyer pays, and each rate added at checkout, with the computed tax. The taxes in the prices are in the items' prices. These are plain line items rather than Stripe's tax rates, so Stripe charges exactly the order's total, rounded as the order is, and a payment of another amount is still left unsettled.
+- **Stripe gets a line item for each line**: the tickets, seats or bundles after their discount, each fee the buyer pays, and each rate added at checkout, with the computed tax. The taxes in the prices are in the items' prices. A line without a discount is its quantity at its unit price; one with a discount is one item of what it comes to, as `2 × Lawn` at 80.00 for two at 45.00 less 10.00, since Stripe's line items have no discount. These are plain line items rather than Stripe's tax rates, so Stripe charges exactly the order's total, rounded as the order is, and a payment of another amount is still left unsettled.
 - **Refunds give back each ticket's share** of the tax and fees with its price, and `refund.tax` and `refund.fees` say how much. A fee that's `.refundable(false)` stays out of refunds of tickets and of `order.refund()`; `order.refund().amount(..)` can still give it back, even once the tickets are refunded. Money given back without its tickets, by `.amount(..)`, the gateway's dashboard or a late payment's refund, carries the tax and fees in proportion to what's left of each, so an order's refunds never give back more of either than it charged.
 - **Events** carry the totals: `OrderPaid` the order's `subtotal`, `discount`, `tax`, `fees` and `total`, and `RefundIssued` the `tax` and `fees` in its `amount`.
 - **The tax on a buyer's country**, such as EU VAT for buyers abroad, isn't supported yet: the rates are the ticket type's or the event's, whoever buys.
@@ -451,7 +454,16 @@ async fn buying_a_ticket(app: Application) -> laravel::Result<()> {
 }
 ```
 
-A test that builds its own application can share one fake between its instances: `TicketingServiceProvider::new().gateway(gateway.clone())`. `gateway.fail(true)` makes every call fail, as an outage would, and `gateway.partly_refunded_webhook(&id, amount)` is a partial refund made in the dashboard. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
+A test that builds its own application can share one fake between its instances: `TicketingServiceProvider::new().gateway(gateway.clone())`. `gateway.fail(true)` makes every call fail, as an outage would, and `gateway.partly_refunded_webhook(&id, amount)` is a partial refund made in the dashboard. Each of `gateway.sessions()` keeps the `lines` checkout gave it, and the fake's checkout page shows them. `Outbox::publish()` publishes the events a test waits for, with `event::fake()` to record them.
+
+**What Stripe is sent.** The Stripe gateway calls Stripe through the framework's HTTP client, so in a test whose application has `STRIPE_SECRET=sk_test_...`, `client::fake()` answers for Stripe and keeps each form, its `line_items` among them:
+
+```rust
+let http = client::fake().with("api.stripe.com/*", json!({ "id": "cs_test_1", "url": "https://checkout.stripe.com/c/pay/cs_test_1" }));
+ga.hold(2).await?.checkout().with_promo("EARLY").await?;
+let form = http.sent()[0].data();
+assert_eq!(form["line_items[0][price_data][product_data][name]"], "2 × General admission");
+```
 
 **Time.** Holds run out, refunds are sent again and waiting rooms let batches in by the database's clock. `refresh_database` runs each test in one transaction, which stops that clock (PostgreSQL's `now()` is the transaction's start), and `app.travel(..)` moves only the application's clock. `laravel_ticketing::testing::travel(span)` lets `span` pass for the package's timers instead, then the sweeper and the waiting room's turn do what they would:
 

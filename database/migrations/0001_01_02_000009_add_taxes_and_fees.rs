@@ -1,4 +1,4 @@
-use laravel::db::{self, Transaction, col, values};
+use laravel::db::{self, Driver, Transaction, col, values};
 use laravel::time::Timestamp;
 use laravel_currency::MoneyBlueprint;
 use serde_json::{Value, json};
@@ -30,8 +30,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 table.id();
                 table.foreign_id("event_id").references("ticketing_events").cascade_on_delete();
                 table.string("name");
-                table.big_integer("amount_amount").nullable();
-                table.string("amount_currency").length(8).nullable();
+                table.big_integer("amount").nullable();
+                table.string("currency").length(8).nullable();
                 table.string("percent").length(32).nullable();
                 table.boolean("per_order").default(false);
                 table.boolean("taxed").default(false);
@@ -59,7 +59,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 table.big_integer("fee_id").nullable();
                 table.big_integer("quantity");
                 table.money("unit_price");
-                table.money("amount");
+                table.big_integer("amount");
+                table.string("currency").length(8);
                 table.money("base");
                 table.string("percent").length(32).nullable();
                 table.boolean("inclusive").default(false);
@@ -70,7 +71,24 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             })
             .await?;
     }
-    for (table, from) in [("ticketing_orders", "total"), ("ticketing_refunds", "amount")] {
+    // A refund's money in plain columns, which 0.1 named amount_amount and amount_currency. MySQL
+    // won't rename a column its check uses, so there the check goes and comes back in the same
+    // statement, which a stop can't split...
+    if tx.schema().has_column("ticketing_refunds", "amount_amount").await? {
+        if matches!(tx.driver(), Driver::MySql | Driver::MariaDb) {
+            tx.query("ALTER TABLE ticketing_refunds DROP CHECK ticketing_refunds_amount, RENAME COLUMN amount_amount TO amount, RENAME COLUMN amount_currency TO currency, ADD CONSTRAINT ticketing_refunds_amount CHECK (amount >= 0 AND quantity >= 0)")
+                .statement()
+                .await?;
+        } else {
+            tx.schema()
+                .alter("ticketing_refunds", |table| {
+                    table.rename_column("amount_amount", "amount");
+                    table.rename_column("amount_currency", "currency");
+                })
+                .await?;
+        }
+    }
+    for (table, from) in [("ticketing_orders", "total_currency"), ("ticketing_refunds", "currency")] {
         if !tx.schema().has_column(table, "tax_amount").await? {
             tx.schema()
                 .alter(table, |table| {
@@ -82,11 +100,18 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 .await?;
         }
         tx.query(db::AssertSqlSafe(format!(
-            "UPDATE {table} SET tax_currency = {from}_currency, fees_currency = {from}_currency"
+            "UPDATE {table} SET tax_currency = {from}, fees_currency = {from}"
         )))
         .statement()
         .await?;
     }
+    // A promo code's percentage off is a percent as a tax rate's is, which may have decimals...
+    tx.schema()
+        .alter("ticketing_promo_codes", |table| {
+            (table.string("percent_off").length(32).nullable().change())
+                .using(db::raw!("CAST(percent_off AS VARCHAR(32))"));
+        })
+        .await?;
     // A promo code's amount off is in its event's currency, when its ticket types have one; one
     // left without is in the order's, as before...
     if !tx.schema().has_column("ticketing_promo_codes", "amount_off_currency").await? {
@@ -182,8 +207,8 @@ async fn lines() -> laravel::Result<()> {
                 quantity: quantity,
                 unit_price_amount: unit,
                 unit_price_currency: currency,
-                amount_amount: order.subtotal_amount,
-                amount_currency: currency,
+                amount: order.subtotal_amount,
+                currency: currency,
                 base_amount: 0,
                 base_currency: currency,
                 created_at: order.created_at,
@@ -201,8 +226,8 @@ async fn lines() -> laravel::Result<()> {
                     quantity: 1,
                     unit_price_amount: -order.discount_amount,
                     unit_price_currency: currency,
-                    amount_amount: -order.discount_amount,
-                    amount_currency: currency,
+                    amount: -order.discount_amount,
+                    currency: currency,
                     base_amount: 0,
                     base_currency: currency,
                     created_at: order.created_at,
@@ -215,7 +240,8 @@ async fn lines() -> laravel::Result<()> {
 }
 
 /// The events not published yet carry the totals events have now: `OrderPaid` its order's
-/// subtotal and discount and no tax or fee, `RefundIssued` no tax or fee.
+/// subtotal and discount and no tax or fee, `RefundIssued` its refund's amount, which migration 8
+/// may have shared out again, and no tax or fee.
 async fn events() -> laravel::Result<()> {
     let events: Vec<(i64, String, String)> = db::table("ticketing_outbox")
         .select(["id", "name", "payload"])
@@ -235,6 +261,14 @@ async fn events() -> laravel::Result<()> {
             let (subtotal, currency, discount) = order.unwrap_or_default();
             event["subtotal"] = json!({ "amount": subtotal, "currency": currency });
             event["discount"] = json!({ "amount": discount, "currency": currency });
+        } else {
+            let amount: Option<i64> = db::table("ticketing_refunds")
+                .filter(col("id").eq(event["refund_id"].as_i64().unwrap_or_default()))
+                .value("amount")
+                .await?;
+            if let Some(amount) = amount {
+                event["amount"]["amount"] = amount.into();
+            }
         }
         event["tax"] = nothing.clone();
         event["fees"] = nothing;

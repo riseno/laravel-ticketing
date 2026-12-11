@@ -18,10 +18,10 @@ use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     Currency, EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, LineKind, OrderLine,
-    OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment, PaymentEvent, PaymentGateway, Received,
-    RefundFailed, RefundIssued, RefundStatus, SeatStatus, Stripe, TicketCheckedIn, TicketIssued,
-    TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus,
-    Webhook, Webhooks, consistent, sign_stripe_webhook, testing,
+    OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment, PaymentEvent, PaymentGateway, Quote,
+    Received, RefundFailed, RefundIssued, RefundStatus, SeatStatus, Stripe, TicketCheckedIn,
+    TicketIssued, TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted, WaitlistOffered,
+    WaitlistStatus, Webhook, Webhooks, consistent, sign_stripe_webhook, testing,
 };
 use serde_json::json;
 use sha2::Sha256;
@@ -4353,6 +4353,14 @@ async fn the_fake_checkout_page_sends_each_buyer_back_to_their_own_checkouts_url
         .assert_redirect_to("/tickets");
 }
 
+/// Whether `error` is laravel-currency's refusal of `text`, which isn't a number.
+fn invalid_number(error: &laravel::Error, text: &str) -> bool {
+    matches!(
+        laravel_currency::Error::from_laravel(error),
+        Some(laravel_currency::Error::InvalidNumber { text: refused }) if refused == text
+    )
+}
+
 /// The order's lines, as (kind, description, quantity, amount, percent, inclusive).
 async fn lines_of(order: &Order) -> Vec<(LineKind, String, i64, i64, Option<String>, bool)> {
     (order.lines().get().await.unwrap().into_iter())
@@ -4362,7 +4370,7 @@ async fn lines_of(order: &Order) -> Vec<(LineKind, String, i64, i64, Option<Stri
                 line.description,
                 line.quantity,
                 line.amount.amount,
-                line.percent,
+                line.percent.is_some().then(|| line.percent.to_string()),
                 line.inclusive,
             )
         })
@@ -4490,12 +4498,7 @@ async fn an_events_tax_rates_price_its_tickets_unless_a_ticket_type_has_its_own(
                 ]
             );
 
-            for (name, percent) in [
-                ("VAT", "120"),
-                ("VAT", "twenty"),
-                ("VAT", "-1"),
-                (" ", "20"),
-            ] {
+            for (name, percent) in [("VAT", "120"), ("VAT", "-1"), (" ", "20")] {
                 let refused = (concert.tax_rates().create())
                     .name(name)
                     .percent(percent)
@@ -4503,8 +4506,15 @@ async fn an_events_tax_rates_price_its_tickets_unless_a_ticket_type_has_its_own(
                     .unwrap_err();
                 assert!(refused.is_invalid_tax_rate(), "{refused}");
             }
+            // ...and text that isn't a number is refused as money refuses it.
+            let refused = (concert.tax_rates().create())
+                .name("VAT")
+                .percent("twenty")
+                .await
+                .unwrap_err();
+            assert!(invalid_number(&refused, "twenty"), "{refused}");
             let refused = vat.update().percent("abc").await.unwrap_err();
-            assert!(refused.is_invalid_tax_rate(), "{refused}");
+            assert!(invalid_number(&refused, "abc"), "{refused}");
         })
         .await;
 }
@@ -4530,11 +4540,11 @@ async fn booking_fees_are_charged_per_ticket_per_order_or_as_a_percentage_and_sh
                 .unwrap();
             assert_eq!(
                 (
-                    booking.amount(),
-                    booking.percent.clone(),
+                    booking.amount.money(),
+                    booking.percent.is_some(),
                     booking.refundable
                 ),
-                (Some(usd(150)), None, true)
+                (Some(usd(150)), false, true)
             );
             (fees.create())
                 .name("Service fee")
@@ -4548,7 +4558,7 @@ async fn booking_fees_are_charged_per_ticket_per_order_or_as_a_percentage_and_sh
                 .percent("2.5")
                 .await
                 .unwrap();
-            assert_eq!(card.amount(), None);
+            assert_eq!(card.amount.money(), None);
             (fees.create())
                 .name("Platform fee")
                 .amount(usd(50))
@@ -4603,11 +4613,17 @@ async fn booking_fees_are_charged_per_ticket_per_order_or_as_a_percentage_and_sh
                 fees.create().name("Neither").await,
                 fees.create().name("Euros").amount(euros).await,
                 fees.create().name("Odd").percent("1").per_order(true).await,
-                fees.create().name("Wordy").percent("one").await,
             ] {
                 let refused = refused.unwrap_err();
                 assert!(refused.is_invalid_fee(), "{refused}");
             }
+            let refused = fees
+                .create()
+                .name("Wordy")
+                .percent("one")
+                .await
+                .unwrap_err();
+            assert!(invalid_number(&refused, "one"), "{refused}");
             let refused = (concert.promo_codes().create())
                 .code("EUROS")
                 .amount_off(euros)
@@ -4642,7 +4658,7 @@ async fn an_order_keeps_the_rates_and_fees_it_was_priced_with() {
 
             // Staff change the rate and the fee, and delete them...
             vat.update().percent("25").await.unwrap();
-            fee.update().amount_amount(300).await.unwrap();
+            fee.update().amount(usd(300)).await.unwrap();
             let order = Order::find_or_fail(checkout.order.id).await.unwrap();
             assert_eq!(
                 (lines_of(&order).await, totals(&order)),
@@ -4824,6 +4840,378 @@ async fn a_bundles_refund_gives_back_the_tax_of_each_ticket_type_in_it() {
         .await;
 }
 
+/// Lines, as (kind, description, quantity, amount, percent), and their totals.
+type Priced = (Vec<(LineKind, String, i64, i64, String)>, [i64; 5]);
+
+/// A quote's lines and totals.
+fn quoted(quote: &Quote) -> Priced {
+    let lines = (quote.lines.iter())
+        .map(|line| {
+            (
+                line.kind,
+                line.description.clone(),
+                line.quantity,
+                line.amount.amount,
+                line.percent.to_string(),
+            )
+        })
+        .collect();
+    let totals = [
+        quote.subtotal.amount,
+        quote.discount.amount,
+        quote.tax.amount,
+        quote.fees.amount,
+        quote.total.amount,
+    ];
+    (lines, totals)
+}
+
+/// An order's lines and totals, as [`quoted`] gives a quote's.
+async fn priced_as(order: &Order) -> Priced {
+    let lines = (order.lines().get().await.unwrap().into_iter())
+        .map(|line| {
+            (
+                line.kind,
+                line.description,
+                line.quantity,
+                line.amount.amount,
+                line.percent.to_string(),
+            )
+        })
+        .collect();
+    (lines, totals(order))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quote_is_what_a_checkout_would_charge_and_holds_nothing() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let hall = Venue::create().name("Town Hall").await.unwrap();
+            let stalls = hall.sections().create().name("Stalls").await.unwrap();
+            stalls.add_row("A", 1..=4).await.unwrap();
+            stalls.add_row("B", 1..=4).await.unwrap();
+            let concert = Event::create()
+                .name("Rust Fest")
+                .venue(&hall)
+                .await
+                .unwrap();
+            let ga = (concert.ticket_types().create())
+                .name("General admission")
+                .capacity(3)
+                .max_per_order(2)
+                .price(usd(4900))
+                .await
+                .unwrap();
+            let child = priced(&concert, "Child", 2000).await;
+            let reserved = (concert.ticket_types().create())
+                .name("Reserved")
+                .capacity(0)
+                .price(usd(4900))
+                .await
+                .unwrap();
+            (reserved.add_seats(&stalls).rows(["A"]))
+                .price(usd(7900))
+                .await
+                .unwrap();
+            reserved.add_seats(&stalls).await.unwrap();
+            let reserved = fresh(&reserved).await;
+            let weekend = (concert.bundles().create())
+                .name("Weekend")
+                .price(usd(6000))
+                .await
+                .unwrap();
+            weekend.add(&ga).await.unwrap();
+            weekend.add(&child).await.unwrap();
+            (concert.tax_rates().create())
+                .name("VAT")
+                .percent(20)
+                .await
+                .unwrap();
+            (child.tax_rates().create())
+                .name("VAT zero-rated")
+                .percent(0)
+                .await
+                .unwrap();
+            let fees = concert.fees();
+            (fees.create().name("Booking fee").amount(usd(150)))
+                .taxed(true)
+                .await
+                .unwrap();
+            fees.create().name("Card fee").percent(3).await.unwrap();
+            (concert.promo_codes().create().code("EARLY"))
+                .percent_off("12.5")
+                .await
+                .unwrap();
+            (concert.promo_codes().create().code("ONCE"))
+                .percent_off(10)
+                .max_uses(1)
+                .await
+                .unwrap();
+
+            // Two tickets, a code, the event's VAT, a fee a ticket and a percentage, as checkout
+            // prices them, and nothing held or used...
+            let quote = ga.quote(2).with_promo("early").await.unwrap();
+            assert_eq!(quoted(&quote).1, [9800, 1225, 1429 + 50, 300 + 257, 9132]);
+            let uses: i64 = (PromoCode::query().get().await.unwrap().iter())
+                .map(|code| code.uses)
+                .sum();
+            assert_eq!((fresh(&ga).await.held, uses), (0, 0));
+            let checkout = (ga.hold(2).await.unwrap().checkout())
+                .with_promo("EARLY")
+                .await
+                .unwrap();
+            assert_eq!(quoted(&quote), priced_as(&checkout.order).await);
+            let json = serde_json::to_value(&quote).unwrap();
+            assert_eq!(json["total"], json!({"amount": 9132, "currency": "USD"}));
+            assert_eq!(json["lines"][2]["percent"], json!("20"));
+
+            // ...the best seats a hold would take, each at its own price, and seats chosen...
+            let quote = reserved.quote(2).await.unwrap();
+            let checkout = reserved.hold(2).await.unwrap().checkout().await.unwrap();
+            assert_eq!(quoted(&quote), priced_as(&checkout.order).await);
+            assert_eq!(quote.subtotal, usd(15_800));
+            let chosen = [
+                seat(&stalls, "B", "1").await.id,
+                seat(&stalls, "A", "1").await.id,
+            ];
+            let quote = reserved.quote_seats(chosen).await.unwrap();
+            let checkout = (reserved.hold_seats(chosen).await.unwrap().checkout())
+                .await
+                .unwrap();
+            assert_eq!(quoted(&quote), priced_as(&checkout.order).await);
+            assert_eq!(quote.subtotal, usd(7900 + 4900));
+
+            // ...a bundle split across its ticket types, each taxed at its own rates...
+            let quote = weekend.quote(1).await.unwrap();
+            let checkout = weekend.hold(1).await.unwrap().checkout().await.unwrap();
+            assert_eq!(quoted(&quote), priced_as(&checkout.order).await);
+
+            // ...and with no stock checked nor limits, so the hold can still refuse.
+            let sold_out = ga.quote(3).await.unwrap();
+            assert_eq!(sold_out.subtotal, usd(14_700));
+            assert!(ga.hold(1).await.unwrap_err().is_sold_out());
+            let used = (child.hold(1).await.unwrap().checkout())
+                .with_promo("ONCE")
+                .await
+                .unwrap();
+            assert_eq!(used.order.discount, usd(200));
+            for (refusal, check) in [
+                (refused(ga.quote(0).await), "invalid_quantity"),
+                (
+                    refused(ga.quote(1).with_promo("LATE").await),
+                    "promo_code_not_found",
+                ),
+                (
+                    refused(child.quote(1).with_promo("ONCE").await),
+                    "promo_code_used_up",
+                ),
+                (
+                    refused(ga.quote_seats([chosen[0]]).await),
+                    "seat_not_for_sale",
+                ),
+            ] {
+                assert_eq!(refusal.code(), check, "{refusal}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_types_tax_rates_are_its_own_or_its_events_and_its_fees_its_events() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            let child = priced(&concert, "Child", 2000).await;
+            let names = |rates: Vec<TaxRate>| -> Vec<String> {
+                rates.into_iter().map(|rate| rate.name).collect()
+            };
+            assert!(ga.applicable_tax_rates().get().await.unwrap().is_empty());
+            (concert.tax_rates().create().name("VAT"))
+                .percent(20)
+                .await
+                .unwrap();
+            (child.tax_rates().create().name("VAT zero-rated"))
+                .percent(0)
+                .await
+                .unwrap();
+            (child.tax_rates().create().name("Levy"))
+                .percent("2.5")
+                .inclusive(false)
+                .await
+                .unwrap();
+            assert_eq!(
+                names(ga.applicable_tax_rates().get().await.unwrap()),
+                ["VAT"]
+            );
+            assert_eq!(
+                names(child.applicable_tax_rates().get().await.unwrap()),
+                ["VAT zero-rated", "Levy"]
+            );
+            (concert.fees().create().name("Booking fee"))
+                .amount(usd(150))
+                .await
+                .unwrap();
+            let fees: Vec<String> = (child.fees().get().await.unwrap().into_iter())
+                .map(|fee| fee.name)
+                .collect();
+            assert_eq!(fees, ["Booking fee"]);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fees_and_promo_codes_take_percents_as_text_or_integers_and_show_their_money_in_json() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            let fees = concert.fees();
+            let booking = fees
+                .create()
+                .name("Booking fee")
+                .amount(usd(150))
+                .await
+                .unwrap();
+            let card = fees.create().name("Card fee").percent(3).await.unwrap();
+            let codes = concert.promo_codes();
+            let friends = (codes.create().code("FRIENDS"))
+                .amount_off(usd(1000))
+                .await
+                .unwrap();
+            let early = (codes.create().code("EARLY"))
+                .percent_off("12.5")
+                .await
+                .unwrap();
+
+            let booking = serde_json::to_value(&booking).unwrap();
+            assert_eq!(
+                (&booking["amount"], &booking["percent"]),
+                (&json!({"amount": 150, "currency": "USD"}), &json!(null))
+            );
+            let card = serde_json::to_value(&card).unwrap();
+            assert_eq!(
+                (&card["amount"], &card["percent"]),
+                (&json!(null), &json!("3"))
+            );
+            let friends = serde_json::to_value(&friends).unwrap();
+            assert_eq!(
+                (&friends["amount_off"], &friends["percent_off"]),
+                (&json!({"amount": 1000, "currency": "USD"}), &json!(null))
+            );
+            assert_eq!(
+                serde_json::to_value(&early).unwrap()["percent_off"],
+                json!("12.5")
+            );
+
+            // 12.5% of 98.00, exactly, rounded down...
+            assert_eq!(early.discount(&usd(9800)), usd(1225));
+            let order = (ga.hold(2).await.unwrap().checkout())
+                .with_promo("EARLY")
+                .await
+                .unwrap()
+                .order;
+            assert_eq!(totals(&order), [9800, 1225, 0, 300 + 257, 9132]);
+            // ...and a percentage off past 100 refused, as a fee's or a rate's is.
+            let refused = (codes.create().code("FREE"))
+                .percent_off(150)
+                .await
+                .unwrap_err();
+            assert!(refused.is_invalid_promo_code(), "{refused}");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_of_another_currency_says_what_to_do_next() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (concert, mut lawn) = concert(10).await;
+            let euros = Money::of("1.50", "EUR").unwrap();
+            assert_eq!(
+                refused(
+                    (concert.fees().create().name("Euro fee"))
+                        .amount(euros)
+                        .await
+                )
+                .message(),
+                "The fee Euro fee can't be charged like that: it's in EUR, and the event's tickets are in USD, so charge it in USD or make it a percentage."
+            );
+            assert_eq!(
+                refused(
+                    (concert.promo_codes().create().code("EUROS"))
+                        .amount_off(euros)
+                        .await
+                )
+                .message(),
+                "The promo code EUROS can't be used like that: its amount off is in EUR, and the event's tickets are in USD, so take it off in USD or make it a percentage off."
+            );
+            (concert.fees().create().name("Booking fee"))
+                .amount(usd(150))
+                .await
+                .unwrap();
+            assert_eq!(
+                refused(lawn.update().price(euros).await).message(),
+                "The fee Booking fee can't be charged like that: it's in USD, and the ticket type General admission would be in EUR, so price General admission in USD, or make the fee a percentage or delete it first."
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fake_gateway_keeps_the_lines_it_was_given_and_its_page_shows_them() {
+    let cluster = one().await;
+    let page = cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            (concert.tax_rates().create().name("Sales tax"))
+                .percent("8.875")
+                .inclusive(false)
+                .await
+                .unwrap();
+            (concert.fees().create().name("Booking fee"))
+                .amount(usd(250))
+                .await
+                .unwrap();
+            (concert.promo_codes().create().code("EARLY"))
+                .amount_off(usd(1000))
+                .await
+                .unwrap();
+            let checkout = (ga.hold(2).await.unwrap().checkout())
+                .with_promo("EARLY")
+                .await
+                .unwrap();
+            let session = cluster.gateway.sessions().pop().unwrap();
+            let lines: Vec<(String, i64)> = (session.lines.iter())
+                .map(|line| (line.description.clone(), line.amount.amount))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    ("General admission".into(), 9800),
+                    ("EARLY".into(), -1000),
+                    ("Sales tax".into(), 781),
+                    ("Booking fee".into(), 500),
+                ]
+            );
+            assert_eq!(session.amount, checkout.order.total);
+            checkout.url.replace("http://tickets.test", "")
+        })
+        .await;
+    cluster
+        .app()
+        .get(&page)
+        .await
+        .assert_ok()
+        .assert_see("2 × General admission")
+        .assert_see("-10.00 USD")
+        .assert_see("Sales tax 8.875%")
+        .assert_see("2 × Booking fee")
+        .assert_see("Pay 100.81 USD");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fees_and_amounts_off_stay_in_their_events_currency_whatever_is_changed() {
     let cluster = one().await;
@@ -4850,8 +5238,11 @@ async fn fees_and_amounts_off_stay_in_their_events_currency_whatever_is_changed(
 
             // A change is refused for what creating would refuse...
             for refused in [
-                booking.update().amount_currency(euros).await,
-                booking.update().amount_amount(-500).await,
+                booking
+                    .update()
+                    .amount(Money::of_minor(150, euros).unwrap())
+                    .await,
+                booking.update().amount(usd(-500)).await,
                 booking.update().percent("1").await,
                 booking.update().name(" ").await,
                 card.update().percent("250").await,
@@ -4861,8 +5252,11 @@ async fn fees_and_amounts_off_stay_in_their_events_currency_whatever_is_changed(
                 assert!(refused.is_invalid_fee(), "{refused}");
             }
             for refused in [
-                friends.update().amount_off_currency(euros).await,
-                friends.update().amount_off_amount(-1000).await,
+                friends
+                    .update()
+                    .amount_off(Money::of_minor(1000, euros).unwrap())
+                    .await,
+                friends.update().amount_off(usd(-1000)).await,
             ] {
                 let refused = refused.unwrap_err();
                 assert!(refused.is_invalid_promo_code(), "{refused}");
@@ -4937,7 +5331,7 @@ async fn fees_and_amounts_off_stay_in_their_events_currency_whatever_is_changed(
             // ...and a fee written past the model is refused at checkout, not charged.
             db::table("ticketing_fees")
                 .filter(col("id").eq(booking.id))
-                .update(values! { amount_amount: -500 })
+                .update(values! { amount: -500 })
                 .await
                 .unwrap();
             let refused = ga.hold(1).await.unwrap().checkout().await.unwrap_err();

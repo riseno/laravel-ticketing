@@ -222,6 +222,39 @@ impl Seating {
     }
 }
 
+/// What a quote of seats of `ticket_type` prices, at `price` but for seats with their own: the
+/// seats it chose, whatever their status, or the best side by side a hold would take now, in seat
+/// order, or why there are none.
+pub(crate) async fn quoted(
+    ticket_type: &TicketType,
+    spec: &Spec,
+    price: i64,
+) -> laravel::Result<Result<Vec<Sold>, Error>> {
+    let mut seating = Seating::read(ticket_type, &[spec]).await?;
+    let places = match &spec.seats {
+        Some(seats) => (seats.iter())
+            .map(|seat| match seating.chosen.get(seat) {
+                Some(place) if place.ticket_type_id == ticket_type.id => Ok(place.clone()),
+                _ => Err(Error::SeatNotForSale {
+                    ticket_type: ticket_type.name.clone(),
+                    seat: *seat,
+                }),
+            })
+            .collect(),
+        None => seating.take(spec).await?,
+    };
+    Ok(places.map(|mut places| {
+        places.sort_by_key(|place| (place.section_id, place.row_index, place.position));
+        (places.into_iter())
+            .map(|place| Sold {
+                seat_id: place.seat_id,
+                label: place.label,
+                held_price: Some(place.price.unwrap_or(price)),
+            })
+            .collect()
+    }))
+}
+
 /// Whether best-available picking may give a hold this seat: an accessible or companion seat only
 /// to a hold that asked for an accessible seat.
 const fn fits(place: &Place, accessible: bool) -> bool {

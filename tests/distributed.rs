@@ -4470,10 +4470,8 @@ async fn orders_checked_out_on_servers_while_staff_change_the_rate_each_have_one
         .on(1, async || {
             for order in &orders {
                 let taxes: Vec<String> = (order.lines().get().await.unwrap().into_iter())
-                    .filter_map(|line| {
-                        line.percent
-                            .filter(|_| line.kind == laravel_ticketing::LineKind::Tax)
-                    })
+                    .filter(|line| line.kind == laravel_ticketing::LineKind::Tax)
+                    .map(|line| line.percent.to_string())
                     .collect();
                 assert!(taxes.len() == 2 && taxes[0] == taxes[1], "{taxes:?}");
                 let total = if taxes[0] == "20" {

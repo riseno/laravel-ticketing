@@ -48,8 +48,8 @@ pub enum RefundStatus {
 pub struct Refund {
     pub id: i64,
     pub order_id: i64,
-    /// What goes back to the buyer.
-    #[embed]
+    /// What goes back to the buyer, in the columns `amount` and `currency`.
+    #[embed(prefix = "")]
     pub amount: Money,
     /// The tax in `amount`.
     #[embed]
@@ -295,8 +295,8 @@ pub(crate) async fn create(
         .insert_get_id(
             values! {
                 order_id: order.id,
-                amount_amount: amount,
-                amount_currency: &order.total.currency,
+                amount: amount,
+                currency: &order.total.currency,
                 tax_amount: back.tax,
                 tax_currency: &order.total.currency,
                 fees_amount: back.fees,

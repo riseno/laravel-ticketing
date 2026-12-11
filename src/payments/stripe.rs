@@ -331,11 +331,7 @@ fn lines(lines: &[OrderLine]) -> Option<Vec<(String, i64, i64)>> {
         .iter()
         .filter(|line| line.kind == LineKind::Tax && line.counts())
     {
-        let name = format!(
-            "{} {}%",
-            tax.description,
-            tax.percent.as_deref().unwrap_or("0")
-        );
+        let name = format!("{} {}%", tax.description, tax.percent);
         let amount = tax.amount.to_stripe_amount().ok()?;
         match taxes.iter_mut().find(|(seen, _)| *seen == name) {
             Some((_, sum)) => *sum += amount,
