@@ -151,7 +151,10 @@ pub(crate) fn price(
             (Some(amount), _) if fee.per_order => (1, amount, zero),
             (Some(amount), _) => (tickets, amount, zero),
             (None, Some(percent)) if !percent.within_100() => {
-                return Err(invalid(format!("its percent, {percent}, isn't from 0 to 100")).into());
+                return Err(invalid(format!(
+                    "its percent, {percent}, isn't a number from 0 to 100"
+                ))
+                .into());
             }
             (None, Some(percent)) => {
                 let amount = charged.exact().multiply(percent).divide(100);
@@ -245,7 +248,10 @@ fn exact_taxes(
     if let Some(rate) = rates.iter().find(|rate| !rate.percent.within_100()) {
         return Err(Error::InvalidTaxRate {
             tax_rate: rate.name.clone(),
-            message: format!("its percent, {}, isn't from 0 to 100", rate.percent),
+            message: format!(
+                "its percent, {}, isn't a number from 0 to 100",
+                rate.percent
+            ),
         }
         .into());
     }

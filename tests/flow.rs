@@ -4353,14 +4353,6 @@ async fn the_fake_checkout_page_sends_each_buyer_back_to_their_own_checkouts_url
         .assert_redirect_to("/tickets");
 }
 
-/// Whether `error` is laravel-currency's refusal of `text`, which isn't a number.
-fn invalid_number(error: &laravel::Error, text: &str) -> bool {
-    matches!(
-        laravel_currency::Error::from_laravel(error),
-        Some(laravel_currency::Error::InvalidNumber { text: refused }) if refused == text
-    )
-}
-
 /// The order's lines, as (kind, description, quantity, amount, percent, inclusive).
 async fn lines_of(order: &Order) -> Vec<(LineKind, String, i64, i64, Option<String>, bool)> {
     (order.lines().get().await.unwrap().into_iter())
@@ -4498,7 +4490,12 @@ async fn an_events_tax_rates_price_its_tickets_unless_a_ticket_type_has_its_own(
                 ]
             );
 
-            for (name, percent) in [("VAT", "120"), ("VAT", "-1"), (" ", "20")] {
+            for (name, percent) in [
+                ("VAT", "120"),
+                ("VAT", "twenty"),
+                ("VAT", "-1"),
+                (" ", "20"),
+            ] {
                 let refused = (concert.tax_rates().create())
                     .name(name)
                     .percent(percent)
@@ -4506,15 +4503,8 @@ async fn an_events_tax_rates_price_its_tickets_unless_a_ticket_type_has_its_own(
                     .unwrap_err();
                 assert!(refused.is_invalid_tax_rate(), "{refused}");
             }
-            // ...and text that isn't a number is refused as money refuses it.
-            let refused = (concert.tax_rates().create())
-                .name("VAT")
-                .percent("twenty")
-                .await
-                .unwrap_err();
-            assert!(invalid_number(&refused, "twenty"), "{refused}");
             let refused = vat.update().percent("abc").await.unwrap_err();
-            assert!(invalid_number(&refused, "abc"), "{refused}");
+            assert!(refused.is_invalid_tax_rate(), "{refused}");
         })
         .await;
 }
@@ -4613,17 +4603,11 @@ async fn booking_fees_are_charged_per_ticket_per_order_or_as_a_percentage_and_sh
                 fees.create().name("Neither").await,
                 fees.create().name("Euros").amount(euros).await,
                 fees.create().name("Odd").percent("1").per_order(true).await,
+                fees.create().name("Wordy").percent("one").await,
             ] {
                 let refused = refused.unwrap_err();
                 assert!(refused.is_invalid_fee(), "{refused}");
             }
-            let refused = fees
-                .create()
-                .name("Wordy")
-                .percent("one")
-                .await
-                .unwrap_err();
-            assert!(invalid_number(&refused, "one"), "{refused}");
             let refused = (concert.promo_codes().create())
                 .code("EUROS")
                 .amount_off(euros)
@@ -5113,12 +5097,15 @@ async fn fees_and_promo_codes_take_percents_as_text_or_integers_and_show_their_m
                 .unwrap()
                 .order;
             assert_eq!(totals(&order), [9800, 1225, 0, 300 + 257, 9132]);
-            // ...and a percentage off past 100 refused, as a fee's or a rate's is.
-            let refused = (codes.create().code("FREE"))
-                .percent_off(150)
-                .await
-                .unwrap_err();
-            assert!(refused.is_invalid_promo_code(), "{refused}");
+            // ...and a percentage off past 100, or that isn't a number, refused, as a fee's or a
+            // rate's is.
+            for percent in ["150", "half"] {
+                let refused = (codes.create().code("FREE"))
+                    .percent_off(percent)
+                    .await
+                    .unwrap_err();
+                assert!(refused.is_invalid_promo_code(), "{refused}");
+            }
         })
         .await;
 }
