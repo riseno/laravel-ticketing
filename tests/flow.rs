@@ -17,11 +17,11 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, LineKind, OrderLine, OrderPaid,
-    OrderRefunded, OrderStatus, Outbox, Payment, PaymentGateway, Received, RefundFailed,
-    RefundIssued, RefundStatus, SeatStatus, Stripe, TicketCheckedIn, TicketIssued, TicketStatus,
-    TicketsHeld, WaitingRoom, WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus, Webhook,
-    Webhooks, consistent, sign_stripe_webhook, testing,
+    Currency, EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, LineKind, OrderLine,
+    OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment, PaymentEvent, PaymentGateway, Received,
+    RefundFailed, RefundIssued, RefundStatus, SeatStatus, Stripe, TicketCheckedIn, TicketIssued,
+    TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted, WaitlistOffered, WaitlistStatus,
+    Webhook, Webhooks, consistent, sign_stripe_webhook, testing,
 };
 use serde_json::json;
 use sha2::Sha256;
@@ -4675,6 +4675,11 @@ async fn an_order_keeps_the_rates_and_fees_it_was_priced_with() {
                 (usd(5050), usd(817), usd(150))
             );
             assert_eq!(lines_of(&order).await, before);
+            // ...its lines can't be changed or deleted...
+            let mut line = order.lines().first().await.unwrap().unwrap();
+            assert!(line.update().amount(usd(1)).await.is_err());
+            assert!(line.delete().await.is_err());
+            assert_eq!(lines_of(&order).await, before);
             // ...while a new one has none.
             let order = ga.hold(1).await.unwrap().checkout().await.unwrap().order;
             assert_eq!(totals(&order), [4900, 0, 0, 0, 4900]);
@@ -4815,6 +4820,213 @@ async fn a_bundles_refund_gives_back_the_tax_of_each_ticket_type_in_it() {
             assert_eq!(first.amount.add(second.amount).unwrap(), order.total);
             assert_eq!(first.tax.add(second.tax).unwrap(), order.tax);
             assert!((first.amount.amount - second.amount.amount).abs() <= 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fees_and_amounts_off_stay_in_their_events_currency_whatever_is_changed() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let ga = priced(&concert, "General admission", 4900).await;
+            let mut booking = (concert.fees().create())
+                .name("Booking fee")
+                .amount(usd(150))
+                .await
+                .unwrap();
+            let mut card = (concert.fees().create())
+                .name("Card fee")
+                .percent("2.5")
+                .await
+                .unwrap();
+            let mut friends = (concert.promo_codes().create())
+                .code("FRIENDS")
+                .amount_off(usd(1000))
+                .await
+                .unwrap();
+            let euros = Currency::of("EUR").unwrap();
+
+            // A change is refused for what creating would refuse...
+            for refused in [
+                booking.update().amount_currency(euros).await,
+                booking.update().amount_amount(-500).await,
+                booking.update().percent("1").await,
+                booking.update().name(" ").await,
+                card.update().percent("250").await,
+                card.update().per_order(true).await,
+            ] {
+                let refused = refused.unwrap_err();
+                assert!(refused.is_invalid_fee(), "{refused}");
+            }
+            for refused in [
+                friends.update().amount_off_currency(euros).await,
+                friends.update().amount_off_amount(-1000).await,
+            ] {
+                let refused = refused.unwrap_err();
+                assert!(refused.is_invalid_promo_code(), "{refused}");
+            }
+            let refused = (concert.promo_codes().create())
+                .code("BACKWARDS")
+                .amount_off(usd(-1000))
+                .await
+                .unwrap_err();
+            assert!(refused.is_invalid_promo_code(), "{refused}");
+            // ...a code changed is kept in capitals, as a new one is...
+            friends.update().code("pals").await.unwrap();
+            assert_eq!(
+                PromoCode::find_or_fail(friends.id).await.unwrap().code,
+                "PALS"
+            );
+
+            // ...and a ticket type in another currency than the fee or the code is refused, made
+            // or changed, while an event without either may mix currencies...
+            let mut ga = ga;
+            for refused in [
+                ga.update()
+                    .price(Money::of("49.00", "EUR").unwrap())
+                    .await
+                    .map(drop),
+                (concert.ticket_types().create())
+                    .name("Abroad")
+                    .capacity(10)
+                    .price(Money::of("49.00", "EUR").unwrap())
+                    .await
+                    .map(drop),
+            ] {
+                let refused = refused.unwrap_err();
+                assert!(refused.is_invalid_fee(), "{refused}");
+                assert!(refused.to_string().contains("in USD"), "{refused}");
+            }
+            Fee::find_or_fail(card.id)
+                .await
+                .unwrap()
+                .delete()
+                .await
+                .unwrap();
+            let fee = Fee::find_or_fail(booking.id).await.unwrap();
+            fee.delete().await.unwrap();
+            let refused = ga.update().price(Money::of("49.00", "EUR").unwrap()).await;
+            assert!(refused.unwrap_err().is_invalid_promo_code());
+            let abroad = Event::create().name("Rust Fest Berlin").await.unwrap();
+            (abroad.fees().create())
+                .name("Card fee")
+                .percent("2.5")
+                .await
+                .unwrap();
+            priced(&abroad, "General admission", 4900).await;
+            (abroad.ticket_types().create())
+                .name("Abroad")
+                .capacity(10)
+                .price(Money::of("49.00", "EUR").unwrap())
+                .await
+                .unwrap();
+            let booking = (concert.fees().create())
+                .name("Booking fee")
+                .amount(usd(150))
+                .await
+                .unwrap();
+
+            let order = (ga.hold(2).await.unwrap().checkout())
+                .with_promo("pals")
+                .await
+                .unwrap()
+                .order;
+            assert_eq!(totals(&order), [9800, 1000, 0, 300, 9100]);
+            // ...and a fee written past the model is refused at checkout, not charged.
+            db::table("ticketing_fees")
+                .filter(col("id").eq(booking.id))
+                .update(values! { amount_amount: -500 })
+                .await
+                .unwrap();
+            let refused = ga.hold(1).await.unwrap().checkout().await.unwrap_err();
+            assert!(refused.is_invalid_fee(), "{refused}");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refunds_of_any_kind_give_back_no_more_tax_or_fees_than_the_order_charged() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let ga = priced(&concert, "General admission", 5000).await;
+            (concert.tax_rates().create())
+                .name("Sales tax")
+                .percent("10")
+                .inclusive(false)
+                .await
+                .unwrap();
+            (concert.fees().create())
+                .name("Service fee")
+                .amount(usd(3000))
+                .per_order(true)
+                .refundable(false)
+                .await
+                .unwrap();
+            // What an order's refunds gave back, but those the gateway couldn't pay...
+            let given = async |order: &Order| {
+                let refunds = (order.refunds())
+                    .filter(Refund::status.ne(RefundStatus::Failed))
+                    .get()
+                    .await
+                    .unwrap();
+                let sum = |part: fn(&Refund) -> i64| refunds.iter().map(part).sum::<i64>();
+                [
+                    sum(|refund| refund.amount.amount),
+                    sum(|refund| refund.tax.amount),
+                    sum(|refund| refund.fees.amount),
+                ]
+            };
+
+            // The tickets, then the fee they kept, as money...
+            let (order, _, _) = bought(&cluster, &ga.hold(3).await.unwrap()).await;
+            assert_eq!(totals(&order), [15_000, 0, 1500, 3000, 19_500]);
+            let tickets = order.refund().await.unwrap();
+            assert_eq!((tickets.tax, tickets.fees), (usd(1500), usd(0)));
+            let fee = order.refund().amount(usd(3000)).await.unwrap();
+            assert_eq!((fee.tax, fee.fees), (usd(0), usd(3000)));
+            assert_eq!(given(&order).await, [19_500, 1500, 3000]);
+
+            // ...a ticket, then the rest refunded in the gateway's dashboard...
+            let (order, tickets, session) = bought(&cluster, &ga.hold(3).await.unwrap()).await;
+            tickets[0].refund().await.unwrap();
+            Webhooks::receive(cluster.gateway.refunded_webhook(&session))
+                .await
+                .unwrap();
+            assert_eq!(given(&order).await, [19_500, 1500, 3000]);
+
+            // ...money a little at a time, then a lot, a ticket for an amount, the rest of the
+            // tickets, and what's left...
+            let (order, tickets, _) = bought(&cluster, &ga.hold(3).await.unwrap()).await;
+            for _ in 0..3 {
+                order.refund().amount(usd(1)).await.unwrap();
+            }
+            order.refund().amount(usd(10_000)).await.unwrap();
+            tickets[0].refund().amount(usd(1000)).await.unwrap();
+            order.refund().await.unwrap();
+            let rest = Order::find_or_fail(order.id).await.unwrap();
+            let rest = rest.total.subtract(rest.refunded).unwrap();
+            order.refund().amount(rest).await.unwrap();
+            assert_eq!(given(&order).await, [19_500, 1500, 3000]);
+
+            // ...and a ticket's refund the gateway couldn't pay, then the rest and the fee.
+            let (order, tickets, _) = bought(&cluster, &ga.hold(3).await.unwrap()).await;
+            tickets[0].refund().await.unwrap();
+            let refund_id = cluster.gateway.refunds().last().unwrap().id.clone();
+            Webhooks::receive(Webhook {
+                id: "evt_refund_failed".into(),
+                gateway: "fake".into(),
+                kind: "refund.failed".into(),
+                event: Some(PaymentEvent::RefundFailed { refund_id }),
+            })
+            .await
+            .unwrap();
+            order.refund().await.unwrap();
+            order.refund().amount(usd(3000)).await.unwrap();
+            assert_eq!(given(&order).await, [19_500, 1500, 3000]);
         })
         .await;
 }

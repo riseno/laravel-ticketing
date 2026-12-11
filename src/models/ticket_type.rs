@@ -1,11 +1,13 @@
 use laravel::db::{self, col};
-use laravel::model::{BelongsTo, HasMany, model};
+use laravel::model::{BelongsTo, Changes, Draft, HasMany, Hooks, model};
 use laravel::time::Timestamp;
 
 use laravel_currency::Currency;
 
 use crate::database::clock;
-use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, TaxRate, Waitlist};
+use crate::{
+    Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, TaxRate, Waitlist,
+};
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
 /// time slot, a shared [`Pool`], [`PriceTier`]s, limits per order and per user, and seats.
@@ -15,6 +17,10 @@ use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, TaxRate, Wait
 ///
 /// `sold` and `held` are counters the database keeps: a hold adds to `held` only while
 /// `capacity - sold - held` covers it, so no number of servers can sell more than `capacity`.
+///
+/// An event with fixed fees or promo codes with an amount off sells in their currency: a ticket
+/// type made or changed into another is refused with [`Error::InvalidFee`] or
+/// [`Error::InvalidPromoCode`].
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -43,7 +49,7 @@ use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, TaxRate, Wait
 ///     .await?;
 /// # Ok(()) }
 /// ```
-#[model(table = "ticketing_ticket_types")]
+#[model(table = "ticketing_ticket_types", hooks)]
 #[non_exhaustive]
 pub struct TicketType {
     pub id: i64,
@@ -188,5 +194,57 @@ impl TicketType {
             .first()
             .await?
             .map(|ticket_type| ticket_type.price.currency))
+    }
+}
+
+impl Hooks for TicketType {
+    async fn creating(ticket_type: &mut Draft<Self>) -> laravel::Result<()> {
+        let (Some(event), Some(currency)) = (
+            ticket_type.get(Self::event_id).copied(),
+            ticket_type.get(Self::price.currency).copied(),
+        ) else {
+            return Ok(());
+        };
+        let name = ticket_type.get(Self::name).cloned().unwrap_or_default();
+        one_currency(event, &name, currency).await
+    }
+
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        one_currency(self.event_id, &self.name, self.price.currency).await
+    }
+}
+
+/// Refuse a ticket type of `event` in `currency` when the event's fixed fees or amounts off are
+/// in another, as they must be in its tickets' currency.
+async fn one_currency(event: i64, name: &str, currency: Currency) -> laravel::Result<()> {
+    let other = |kept: Currency| {
+        format!("it's in {kept}, and the event's ticket type {name} would be in {currency}")
+    };
+    let fee = Fee::query()
+        .filter(Fee::event_id.eq(event) & Fee::amount_currency.ne(currency))
+        .first()
+        .await?;
+    if let Some(fee) = fee {
+        let message = other(fee.amount_currency.unwrap_or(currency));
+        return Err(Error::InvalidFee {
+            fee: fee.name,
+            message,
+        }
+        .into());
+    }
+    let code = PromoCode::query()
+        .filter(PromoCode::event_id.eq(event) & PromoCode::amount_off_currency.ne(currency))
+        .first()
+        .await?;
+    match code {
+        Some(code) => {
+            let message = other(code.amount_off_currency.unwrap_or(currency));
+            Err(Error::InvalidPromoCode {
+                code: code.code,
+                message,
+            }
+            .into())
+        }
+        None => Ok(()),
     }
 }

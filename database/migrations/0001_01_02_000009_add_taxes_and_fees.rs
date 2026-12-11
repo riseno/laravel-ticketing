@@ -6,69 +6,81 @@ use serde_json::{Value, json};
 /// Taxes and booking fees: tax rates on events and ticket types, fees on events, and each order's
 /// lines, kept as it was priced. Orders made before have a line of what they cost, and one of
 /// their discount, and no tax or fee; their refunds have none either.
+///
+/// On MySQL each schema change commits, so a run stopped part way keeps what it did before the
+/// stop, and the next run skips each step done already: a table that's there, columns that are,
+/// orders with lines.
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    tx.schema()
-        .create("ticketing_tax_rates", |table| {
-            table.id();
-            table.foreign_id("event_id").nullable().references("ticketing_events").cascade_on_delete();
-            table.foreign_id("ticket_type_id").nullable().references("ticketing_ticket_types").cascade_on_delete();
-            table.string("name");
-            table.string("percent").length(32);
-            table.boolean("inclusive").default(true);
-            table.timestamps();
-        })
-        .await?;
-    tx.schema()
-        .create("ticketing_fees", |table| {
-            table.id();
-            table.foreign_id("event_id").references("ticketing_events").cascade_on_delete();
-            table.string("name");
-            table.big_integer("amount_amount").nullable();
-            table.string("amount_currency").length(8).nullable();
-            table.string("percent").length(32).nullable();
-            table.boolean("per_order").default(false);
-            table.boolean("taxed").default(false);
-            table.boolean("absorbed").default(false);
-            table.boolean("refundable").default(true);
-            table.timestamps();
-        })
-        .await?;
-    // No foreign keys but the order's: a line keeps what it was priced with after its ticket
-    // type, seat, rate or fee is gone...
-    tx.schema()
-        .create("ticketing_order_lines", |table| {
-            table.id();
-            table.foreign_id("order_id").references("ticketing_orders").cascade_on_delete();
-            table.big_integer("number");
-            table.string("kind").length(16);
-            table.big_integer("parent").nullable();
-            table.text("description");
-            table.big_integer("ticket_type_id").nullable();
-            table.big_integer("seat_id").nullable();
-            table.big_integer("bundle_id").nullable();
-            table.big_integer("tax_rate_id").nullable();
-            table.big_integer("fee_id").nullable();
-            table.big_integer("quantity");
-            table.money("unit_price");
-            table.money("amount");
-            table.money("base");
-            table.string("percent").length(32).nullable();
-            table.boolean("inclusive").default(false);
-            table.boolean("absorbed").default(false);
-            table.boolean("refundable").default(false);
-            table.timestamps();
-            table.unique(["order_id", "number"]);
-        })
-        .await?;
-    for (table, from) in [("ticketing_orders", "total"), ("ticketing_refunds", "amount")] {
+    if !tx.schema().has_table("ticketing_tax_rates").await? {
         tx.schema()
-            .alter(table, |table| {
-                for money in ["tax", "fees"] {
-                    table.big_integer(format!("{money}_amount")).default(0);
-                    table.string(format!("{money}_currency")).length(8).default("");
-                }
+            .create("ticketing_tax_rates", |table| {
+                table.id();
+                table.foreign_id("event_id").nullable().references("ticketing_events").cascade_on_delete();
+                table.foreign_id("ticket_type_id").nullable().references("ticketing_ticket_types").cascade_on_delete();
+                table.string("name");
+                table.string("percent").length(32);
+                table.boolean("inclusive").default(true);
+                table.timestamps();
             })
             .await?;
+    }
+    if !tx.schema().has_table("ticketing_fees").await? {
+        tx.schema()
+            .create("ticketing_fees", |table| {
+                table.id();
+                table.foreign_id("event_id").references("ticketing_events").cascade_on_delete();
+                table.string("name");
+                table.big_integer("amount_amount").nullable();
+                table.string("amount_currency").length(8).nullable();
+                table.string("percent").length(32).nullable();
+                table.boolean("per_order").default(false);
+                table.boolean("taxed").default(false);
+                table.boolean("absorbed").default(false);
+                table.boolean("refundable").default(true);
+                table.timestamps();
+            })
+            .await?;
+    }
+    // No foreign keys but the order's: a line keeps what it was priced with after its ticket
+    // type, seat, rate or fee is gone...
+    if !tx.schema().has_table("ticketing_order_lines").await? {
+        tx.schema()
+            .create("ticketing_order_lines", |table| {
+                table.id();
+                table.foreign_id("order_id").references("ticketing_orders").cascade_on_delete();
+                table.big_integer("number");
+                table.string("kind").length(16);
+                table.big_integer("parent").nullable();
+                table.text("description");
+                table.big_integer("ticket_type_id").nullable();
+                table.big_integer("seat_id").nullable();
+                table.big_integer("bundle_id").nullable();
+                table.big_integer("tax_rate_id").nullable();
+                table.big_integer("fee_id").nullable();
+                table.big_integer("quantity");
+                table.money("unit_price");
+                table.money("amount");
+                table.money("base");
+                table.string("percent").length(32).nullable();
+                table.boolean("inclusive").default(false);
+                table.boolean("absorbed").default(false);
+                table.boolean("refundable").default(false);
+                table.timestamps();
+                table.unique(["order_id", "number"]);
+            })
+            .await?;
+    }
+    for (table, from) in [("ticketing_orders", "total"), ("ticketing_refunds", "amount")] {
+        if !tx.schema().has_column(table, "tax_amount").await? {
+            tx.schema()
+                .alter(table, |table| {
+                    for money in ["tax", "fees"] {
+                        table.big_integer(format!("{money}_amount")).default(0);
+                        table.string(format!("{money}_currency")).length(8).default("");
+                    }
+                })
+                .await?;
+        }
         tx.query(db::AssertSqlSafe(format!(
             "UPDATE {table} SET tax_currency = {from}_currency, fees_currency = {from}_currency"
         )))
@@ -77,11 +89,13 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     }
     // A promo code's amount off is in its event's currency, when its ticket types have one; one
     // left without is in the order's, as before...
-    tx.schema()
-        .alter("ticketing_promo_codes", |table| {
-            table.string("amount_off_currency").length(8).nullable();
-        })
-        .await?;
+    if !tx.schema().has_column("ticketing_promo_codes", "amount_off_currency").await? {
+        tx.schema()
+            .alter("ticketing_promo_codes", |table| {
+                table.string("amount_off_currency").length(8).nullable();
+            })
+            .await?;
+    }
     tx.query("UPDATE ticketing_promo_codes SET amount_off_currency = (SELECT MIN(price_currency) FROM ticketing_ticket_types t WHERE t.event_id = ticketing_promo_codes.event_id) WHERE amount_off IS NOT NULL AND event_id IN (SELECT event_id FROM ticketing_ticket_types GROUP BY event_id HAVING COUNT(DISTINCT price_currency) = 1)")
         .statement()
         .await?;
@@ -111,8 +125,8 @@ struct Before {
     updated_at: Timestamp,
 }
 
-/// A line for each order of what it cost, its ticket type's tickets or its bundles, and one of
-/// its discount under it.
+/// A line for each order without lines of what it cost, its ticket type's tickets or its
+/// bundles, and one of its discount under it.
 async fn lines() -> laravel::Result<()> {
     let mut after = 0;
     loop {
@@ -137,6 +151,7 @@ async fn lines() -> laravel::Result<()> {
                 "o.updated_at",
             ])
             .filter(col("o.id").gt(after))
+            .filter(db::raw!("NOT EXISTS (SELECT 1 FROM ticketing_order_lines l WHERE l.order_id = o.id)"))
             .order_by("o.id")
             .limit(500)
             .get()

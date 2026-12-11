@@ -74,7 +74,7 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                     .await?;
                 refund::create(
                     &order,
-                    pricing::proportion(&order, order.total.amount),
+                    refund::left(&order).await?,
                     0,
                     "payment_after_expiry",
                     RefundStatus::Pending,
@@ -209,9 +209,10 @@ pub(crate) async fn refunded(
     } else {
         0
     };
+    let left = refund::left(&order).await?;
     let refund = refund::create(
         &order,
-        pricing::proportion(&order, extra),
+        pricing::proportion(left, order.total.currency, extra),
         voided as usize,
         "gateway",
         RefundStatus::Refunded,

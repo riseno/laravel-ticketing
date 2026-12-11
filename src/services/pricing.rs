@@ -11,7 +11,7 @@ use laravel_currency::{Currency, Money, Rounding};
 
 use crate::models::tax_rate;
 use crate::money::{round_for_stripe, shares};
-use crate::{Error, Fee, LineKind, Order, OrderLine, TaxRate, Ticket};
+use crate::{Error, Fee, LineKind, OrderLine, TaxRate, Ticket};
 
 /// A ticket, seat or bundle line to price, with the taxes on it, or for a bundle, its ticket
 /// lines with theirs.
@@ -143,6 +143,10 @@ pub(crate) fn price(
                     amount.currency
                 ))
                 .into());
+            }
+            // Only a write past the model's checks stores one, which mustn't pay the buyer...
+            (Some(amount), _) if amount.is_negative() => {
+                return Err(invalid("its amount is less than nothing".into()).into());
             }
             (Some(amount), _) if fee.per_order => (1, amount, zero),
             (Some(amount), _) => (tickets, amount, zero),
@@ -367,18 +371,18 @@ pub(crate) fn kept(lines: &[OrderLine]) -> i64 {
         .sum()
 }
 
-/// The tax and the fees in `amount` given back of `order` as money, in proportion to what the
-/// order's total has of each: all of them for its whole total.
-pub(crate) fn proportion(order: &Order, amount: i64) -> Share {
-    in_proportion(order.total, order.tax.amount, order.fees.amount, amount)
-}
-
-fn in_proportion(total: Money, tax: i64, fees: i64, amount: i64) -> Share {
-    if amount == total.amount {
-        return Share { amount, tax, fees };
+/// The tax and the fees in `amount` given back as money, in `currency`, in proportion to what's
+/// `left` of each to give back: all that's left of them for all that's left.
+pub(crate) fn proportion(left: Share, currency: Currency, amount: i64) -> Share {
+    if amount == left.amount {
+        return left;
     }
-    let weights = [tax, fees, (total.amount - tax - fees).max(0)];
-    let parts = shares(Money { amount, ..total }, &weights);
+    let weights = [
+        left.tax,
+        left.fees,
+        (left.amount - left.tax - left.fees).max(0),
+    ];
+    let parts = shares(Money { amount, currency }, &weights);
     let part = |nth: usize| parts.get(nth).map_or(0, |part| part.amount);
     Share {
         amount,
@@ -786,29 +790,25 @@ mod tests {
     }
 
     #[test]
-    fn money_given_back_carries_the_tax_and_fees_in_proportion() {
+    fn money_given_back_carries_the_tax_and_fees_left_in_proportion() {
         let order = priced(
             vec![tickets(1, 2, 5000, vec![rate(1, "VAT", "20", false)])],
             None,
             &[fee(1, Some(usd(500)), None)],
         );
         assert_eq!(totals(&order), [10_000, 0, 2000, 1000, 13_000]);
-        let proportion = |amount| in_proportion(order.total, 2000, 1000, amount);
+        let left = |amount, tax, fees| Share { amount, tax, fees };
+        let proportion = |of, amount| proportion(of, order.total.currency, amount);
         assert_eq!(
-            proportion(13_000),
-            Share {
-                amount: 13_000,
-                tax: 2000,
-                fees: 1000
-            }
+            proportion(left(13_000, 2000, 1000), 13_000),
+            left(13_000, 2000, 1000)
         );
         assert_eq!(
-            proportion(1300),
-            Share {
-                amount: 1300,
-                tax: 200,
-                fees: 100
-            }
+            proportion(left(13_000, 2000, 1000), 1300),
+            left(1300, 200, 100)
         );
+        // ...of what's left of each, so all that's left is the fee a refund of the tickets kept.
+        assert_eq!(proportion(left(1000, 0, 1000), 1000), left(1000, 0, 1000));
+        assert_eq!(proportion(left(1000, 0, 1000), 400), left(400, 0, 400));
     }
 }

@@ -3,8 +3,11 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
 use common::{User, after, application, user};
-use laravel::db::{self, col};
+use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::testing::prelude::*;
 use laravel_ticketing::prelude::*;
@@ -461,6 +464,135 @@ async fn a_currency_laravel_currency_doesnt_know_stops_the_upgrade_until_it_is_d
                 .await
                 .unwrap();
             assert_eq!(codes, ["BGN"]);
+        })
+        .await;
+}
+
+/// A ticket type's price as stored.
+async fn price(ticket_type: i64) -> (i64, String) {
+    let price: Option<(i64, String)> = db::table("ticketing_ticket_types")
+        .select(["price_amount", "price_currency"])
+        .filter(col("id").eq(ticket_type))
+        .first()
+        .await
+        .unwrap();
+    price.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_stopped_part_way_runs_again_and_changes_everything_once() {
+    let mut made = (0, 0);
+    let cluster = after(async |url| {
+        let (app, gateway) = version_0_1(url).await;
+        made = app
+            .scope(async || {
+                let airwaves = old::Event::create().name("Iceland Airwaves").await.unwrap();
+                let ga = (airwaves.ticket_types().create())
+                    .name("General admission")
+                    .capacity(10)
+                    .price(old::Money::new(500_000, "isk"))
+                    .await
+                    .unwrap();
+                let order = bought(&gateway, &ga.hold(2).await.unwrap(), None).await;
+                (ga.id, order.id)
+            })
+            .await;
+    })
+    .await;
+    // The migration stops at a statement, as when its server dies there: 1 stops 0.2's first
+    // at its events, after the money in every table; 2 stops the second at its events, after
+    // the orders' lines...
+    let stop = Arc::new(AtomicU8::new(1));
+    let lines = Arc::new(AtomicBool::new(false));
+    let (stops, lined) = (Arc::clone(&stop), Arc::clone(&lines));
+    cluster
+        .on(0, async || {
+            db::manager().before_executing(move |query| {
+                let sql = query.sql.trim_start().to_lowercase();
+                if sql.starts_with("insert") && sql.contains("ticketing_order_lines") {
+                    lined.store(true, Ordering::SeqCst);
+                }
+                let events = sql.starts_with("update") && sql.contains("ticketing_outbox");
+                match stops.load(Ordering::SeqCst) {
+                    1 if events => Err(laravel::Error::msg("the server died")),
+                    2 if events && lined.load(Ordering::SeqCst) => {
+                        Err(laravel::Error::msg("the server died"))
+                    }
+                    _ => Ok(()),
+                }
+            });
+        })
+        .await;
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_failed();
+    let kept = cluster.on(0, async || price(made.0).await).await;
+    assert_eq!(kept, (500_000, "isk".to_owned()), "nothing changed");
+    stop.store(2, Ordering::SeqCst);
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_failed();
+    assert!(lines.load(Ordering::SeqCst));
+    stop.store(0, Ordering::SeqCst);
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    cluster
+        .on(0, async || {
+            let isk = |amount: i64| Money::of(amount, "ISK").unwrap();
+            assert_eq!(price(made.0).await, (5_000, "ISK".to_owned()));
+            let order = Order::find_or_fail(made.1).await.unwrap();
+            assert_eq!(
+                (order.subtotal, order.tax, order.fees, order.total),
+                (isk(10_000), isk(0), isk(0), isk(10_000))
+            );
+            let lines = order.lines().get().await.unwrap();
+            assert!(
+                lines.len() == 1
+                    && (lines[0].kind, lines[0].amount) == (LineKind::Ticket, isk(10_000)),
+                "{lines:?}"
+            );
+            let events = event::fake();
+            Outbox::publish().await.unwrap();
+            events.assert_dispatched_where::<OrderPaid>(|paid| {
+                paid.order_id == made.1
+                    && (paid.subtotal, paid.tax, paid.total) == (isk(10_000), isk(0), isk(10_000))
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_in_0_1s_shape_after_the_upgrade_is_kept_back_not_published() {
+    let cluster = common::cluster(1).await;
+    cluster
+        .on(0, async || {
+            // As a 0.1 server left running after the migration would write it, in Stripe's units...
+            db::table("ticketing_outbox")
+                .insert(values! {
+                    event_id: "01JOLD",
+                    name: "OrderPaid",
+                    payload: r#"{"id":"01JOLD","order_id":1,"user_id":null,"total":{"amount":500000,"currency":"isk"},"late":false}"#,
+                    created_at: laravel::now().timestamp(),
+                })
+                .await
+                .unwrap();
+            let events = event::fake();
+            assert_eq!(Outbox::publish().await.unwrap(), 0);
+            events.assert_not_dispatched::<OrderPaid>();
+            let error: Option<String> = db::table("ticketing_outbox")
+                .filter(col("event_id").eq("01JOLD"))
+                .value("last_error")
+                .await
+                .unwrap();
+            assert!(error.is_some_and(|error| error.contains("subtotal")));
         })
         .await;
 }

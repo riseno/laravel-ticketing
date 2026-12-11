@@ -1,4 +1,4 @@
-use laravel::model::{BelongsTo, Draft, Hooks, model};
+use laravel::model::{BelongsTo, Changes, Draft, Hooks, model};
 use laravel::time::Timestamp;
 use laravel_currency::Currency;
 
@@ -99,47 +99,69 @@ impl FeeCreate {
 
 impl Hooks for Fee {
     async fn creating(fee: &mut Draft<Self>) -> laravel::Result<()> {
-        let name = fee.get(Self::name).cloned().unwrap_or_default();
-        let invalid = |message: &str| Error::InvalidFee {
-            fee: name.clone(),
-            message: message.to_owned(),
-        };
-        if name.trim().is_empty() {
-            return Err(invalid("give it the name buyers see, such as Booking fee").into());
+        check(
+            fee.get(Self::event_id).copied().unwrap_or_default(),
+            &fee.get(Self::name).cloned().unwrap_or_default(),
+            nullable(
+                fee.get(Self::amount_amount).copied().flatten(),
+                fee.get(Self::amount_currency).copied().flatten(),
+            ),
+            fee.get(Self::percent).cloned().flatten(),
+            fee.get(Self::per_order).copied().unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        check(
+            self.event_id,
+            &self.name,
+            self.amount(),
+            self.percent.clone(),
+            self.per_order,
+        )
+        .await
+    }
+}
+
+/// Refuse a fee without a name, with both an amount and a percent or neither, a percent per order
+/// or not from 0 to 100, or an amount below nothing or in another currency than `event`'s tickets.
+async fn check(
+    event: i64,
+    name: &str,
+    amount: Option<Money>,
+    percent: Option<String>,
+    per_order: bool,
+) -> laravel::Result<()> {
+    let invalid = |message: &str| Error::InvalidFee {
+        fee: name.to_owned(),
+        message: message.to_owned(),
+    };
+    if name.trim().is_empty() {
+        return Err(invalid("give it the name buyers see, such as Booking fee").into());
+    }
+    match (amount, percent) {
+        (Some(_), Some(_)) | (None, None) => Err(invalid(
+            "give it an amount or a percent, and only one: a fee of both is two fees",
+        )
+        .into()),
+        (None, Some(_)) if per_order => {
+            Err(invalid("a percentage is of the order's tickets, so leave out per_order").into())
         }
-        let amount = nullable(
-            fee.get(Self::amount_amount).copied().flatten(),
-            fee.get(Self::amount_currency).copied().flatten(),
-        );
-        let percent = fee.get(Self::percent).cloned().flatten();
-        let per_order = fee.get(Self::per_order).copied().unwrap_or_default();
-        match (amount, percent) {
-            (Some(_), Some(_)) | (None, None) => Err(invalid(
-                "give it an amount or a percent, and only one: a fee of both is two fees",
-            )
-            .into()),
-            (None, Some(_)) if per_order => Err(invalid(
-                "a percentage is of the order's tickets, so leave out per_order",
-            )
-            .into()),
-            (None, Some(percent)) if tax_rate::percent(&percent).is_none() => {
-                Err(invalid("its percent must be a number from 0 to 100, such as 2.5").into())
-            }
-            (Some(amount), None) if amount.is_negative() => {
-                Err(invalid("its amount can't be less than nothing").into())
-            }
-            (Some(amount), None) => {
-                let event = fee.get(Self::event_id).copied().unwrap_or_default();
-                match TicketType::other_currency(event, amount.currency).await? {
-                    Some(other) => Err(invalid(&format!(
-                        "it's in {}, and the event's tickets are in {other}",
-                        amount.currency
-                    ))
-                    .into()),
-                    None => Ok(()),
-                }
-            }
-            (None, Some(_)) => Ok(()),
+        (None, Some(percent)) if tax_rate::percent(&percent).is_none() => {
+            Err(invalid("its percent must be a number from 0 to 100, such as 2.5").into())
         }
+        (Some(amount), None) if amount.is_negative() => {
+            Err(invalid("its amount can't be less than nothing").into())
+        }
+        (Some(amount), None) => match TicketType::other_currency(event, amount.currency).await? {
+            Some(other) => Err(invalid(&format!(
+                "it's in {}, and the event's tickets are in {other}",
+                amount.currency
+            ))
+            .into()),
+            None => Ok(()),
+        },
+        (None, Some(_)) => Ok(()),
     }
 }

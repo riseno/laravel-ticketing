@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -4484,6 +4484,80 @@ async fn orders_checked_out_on_servers_while_staff_change_the_rate_each_have_one
                 assert_eq!(order.total, usd(total), "{taxes:?}");
                 assert!(adds_up(order).await);
             }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_checked_out_while_staff_move_its_rate_to_the_event_has_one_rate_or_the_other() {
+    let cluster = cluster(2).await;
+    let (concert, own, hold) = cluster
+        .on(0, async || {
+            let (concert, ga) = concert(10).await;
+            let own = (ga.tax_rates().create())
+                .name("Reduced")
+                .percent("5")
+                .inclusive(false)
+                .await
+                .unwrap();
+            (concert, own, ga.hold(1).await.unwrap())
+        })
+        .await;
+    // Server 0's checkout waits after its first read of rates until staff on server 1 have moved
+    // the rate, or 2 s have passed, as SQLite's one writer then waits for the checkout...
+    let (read, was_read) = std::sync::mpsc::channel::<()>();
+    let (moved, was_moved) = std::sync::mpsc::channel::<()>();
+    let (read, was_moved) = (Mutex::new(read), Mutex::new(was_moved));
+    let armed = AtomicBool::new(true);
+    cluster
+        .on(0, async || {
+            db::listen(move |query| {
+                if query.sql.contains("ticketing_tax_rates") && armed.swap(false, Ordering::SeqCst)
+                {
+                    let _ = read.lock().unwrap().send(());
+                    let waited = was_moved.lock().unwrap();
+                    let _ = waited.recv_timeout(Duration::from_secs(2));
+                }
+            });
+        })
+        .await;
+    let checkout = {
+        let app = cluster.apps[0].clone();
+        tokio::spawn(async move {
+            app.scope(async || hold.checkout().await.unwrap().order)
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || was_read.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    cluster
+        .on(1, async || {
+            db::transaction(async |_| {
+                own.delete().await?;
+                (concert.tax_rates().create())
+                    .name("VAT")
+                    .percent("20")
+                    .inclusive(false)
+                    .await
+                    .map(drop)
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+    let _ = moved.send(());
+    let order = checkout.await.unwrap();
+    cluster
+        .on(1, async || {
+            let taxes: Vec<(String, i64)> = (order.lines().get().await.unwrap().into_iter())
+                .filter(|line| line.kind == laravel_ticketing::LineKind::Tax)
+                .map(|line| (line.description, line.amount.amount))
+                .collect();
+            let (before, after) = ([("Reduced".to_owned(), 245)], [("VAT".to_owned(), 980)]);
+            assert!(taxes == before || taxes == after, "{taxes:?}");
+            assert!(adds_up(&order).await);
         })
         .await;
 }

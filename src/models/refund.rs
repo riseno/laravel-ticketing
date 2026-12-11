@@ -183,6 +183,7 @@ impl RefundRequest {
         } else {
             Vec::new()
         };
+        let left = left(&order).await?;
         let refundable = order.total.subtract(order.refunded)?;
         let back = match &self.amount {
             Some(amount) if amount.currency != order.total.currency => {
@@ -203,8 +204,8 @@ impl RefundRequest {
                 }
                 .into());
             }
-            Some(amount) => pricing::proportion(&order, amount.amount),
-            None => given_back(&order, &tickets, everything, refundable.amount).await?,
+            Some(amount) => pricing::proportion(left, order.total.currency, amount.amount),
+            None => given_back(&order, &tickets, everything, left).await?,
         };
         let refund = create(
             &order,
@@ -237,6 +238,21 @@ impl IntoFuture for RefundRequest {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.run())
     }
+}
+
+/// What's left to give back of `order`, read in the caller's transaction with the order locked:
+/// its total less what its refunds gave back, and of that, the tax and the fees they didn't.
+pub(crate) async fn left(order: &Order) -> laravel::Result<Share> {
+    let given = Refund::query()
+        .filter(Refund::order_id.eq(order.id) & Refund::status.ne(RefundStatus::Failed))
+        .get()
+        .await?;
+    let sum = |part: fn(&Refund) -> i64| given.iter().map(part).sum::<i64>();
+    Ok(Share {
+        amount: order.total.amount - order.refunded.amount,
+        tax: (order.tax.amount - sum(|refund| refund.tax.amount)).max(0),
+        fees: (order.fees.amount - sum(|refund| refund.fees.amount)).max(0),
+    })
 }
 
 /// Insert a refund of `back` from `order`, in the caller's transaction, and count it in the
@@ -444,15 +460,16 @@ async fn with_their_bundles(order: &Order, ids: &[i64]) -> laravel::Result<Vec<i
     Ok(all)
 }
 
-/// What a refund of `tickets` of `order` gives back, of the `refundable` left: their shares of
-/// the order's lines, without its fees that aren't refundable and their taxes. The order's last
+/// What a refund of `tickets` of `order` gives back, of what's `left`: their shares of the
+/// order's lines, without its fees that aren't refundable and their taxes. The order's last
 /// tickets, or with `everything` all of them, get what's left but those fees, so the refunds of
 /// an order 0.1 refunded in part, which split the odd cents otherwise, still add up to its total.
+/// The tax and the fees in it are never more than what's left of them.
 async fn given_back(
     order: &Order,
     tickets: &[Ticket],
     everything: bool,
-    refundable: i64,
+    left: Share,
 ) -> laravel::Result<Share> {
     let lines = order.lines().get().await?;
     let all = order.tickets().order_by(Ticket::number).get().await?;
@@ -465,17 +482,18 @@ async fn given_back(
             back.fees += share.fees;
         }
     }
-    let left = (all.iter())
+    let valid = (all.iter())
         .filter(|ticket| ticket.status == TicketStatus::Valid)
         .count();
-    let last = everything || tickets.len() == left;
+    let last = everything || tickets.len() == valid;
+    let rest = (left.amount - pricing::kept(&lines)).max(0);
     if all.is_empty() {
-        back = pricing::proportion(order, (refundable - pricing::kept(&lines)).max(0));
+        back = pricing::proportion(left, order.total.currency, rest);
     } else if last {
-        back.amount = (refundable - pricing::kept(&lines)).max(0);
+        back.amount = rest;
     }
-    back.amount = back.amount.min(refundable);
-    back.tax = back.tax.min(back.amount);
-    back.fees = back.fees.min(back.amount);
+    back.amount = back.amount.min(left.amount);
+    back.tax = back.tax.min(left.tax).min(back.amount);
+    back.fees = back.fees.min(left.fees).min(back.amount - back.tax);
     Ok(back)
 }

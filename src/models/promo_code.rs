@@ -1,5 +1,5 @@
 use laravel::db::{self, col};
-use laravel::model::{BelongsTo, Draft, Hooks, Model, model};
+use laravel::model::{BelongsTo, Changes, Draft, Hooks, Model, model};
 use laravel::time::Timestamp;
 use laravel_currency::Currency;
 
@@ -67,19 +67,34 @@ impl Hooks for PromoCode {
             code.get(Self::amount_off_currency).copied().flatten(),
         );
         let event = code.get(Self::event_id).copied().unwrap_or_default();
-        if let Some(amount_off) = amount_off
-            && let Some(other) = TicketType::other_currency(event, amount_off.currency).await?
-        {
-            return Err(Error::InvalidPromoCode {
-                code: upper.unwrap_or_default(),
-                message: format!(
-                    "its amount off is in {}, and the event's tickets are in {other}",
-                    amount_off.currency
-                ),
-            }
-            .into());
-        }
-        Ok(())
+        check(event, &upper.unwrap_or_default(), amount_off).await
+    }
+
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        self.code = self.code.trim().to_uppercase();
+        check(self.event_id, &self.code, self.amount_off()).await
+    }
+}
+
+/// Refuse an amount off below nothing, or in another currency than `event`'s tickets.
+async fn check(event: i64, code: &str, amount_off: Option<Money>) -> laravel::Result<()> {
+    let Some(amount_off) = amount_off else {
+        return Ok(());
+    };
+    let invalid = |message: String| Error::InvalidPromoCode {
+        code: code.to_owned(),
+        message,
+    };
+    if amount_off.is_negative() {
+        return Err(invalid("its amount off can't be less than nothing".into()).into());
+    }
+    match TicketType::other_currency(event, amount_off.currency).await? {
+        Some(other) => Err(invalid(format!(
+            "its amount off is in {}, and the event's tickets are in {other}",
+            amount_off.currency
+        ))
+        .into()),
+        None => Ok(()),
     }
 }
 
@@ -126,9 +141,12 @@ impl PromoCode {
     /// ```
     #[must_use]
     pub fn discount(&self, subtotal: &Money) -> Money {
-        let percent = self
-            .percent_off
-            .map_or(0, |percent| subtotal.amount * percent.clamp(0, 100) / 100);
+        // In 128 bits, as a currency the application defines with many decimals can make a
+        // subtotal that a percentage of would overflow 64...
+        let percent = self.percent_off.map_or(0, |percent| {
+            let off = i128::from(subtotal.amount) * i128::from(percent.clamp(0, 100)) / 100;
+            i64::try_from(off).unwrap_or(subtotal.amount)
+        });
         // An amount off set before 0.2 for an event of several currencies has none: the order's...
         let amount = match (self.amount_off_amount, self.amount_off_currency) {
             (Some(amount), None) => amount,
@@ -136,7 +154,7 @@ impl PromoCode {
             _ => 0,
         }
         .max(0);
-        let off = percent + amount;
+        let off = percent.saturating_add(amount);
         if off >= subtotal.amount {
             return *subtotal;
         }
@@ -192,5 +210,41 @@ impl PromoCode {
             .decrement("uses", 1)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(percent_off: Option<i64>, amount_off: Option<Money>) -> PromoCode {
+        PromoCode {
+            id: 1,
+            event_id: 1,
+            code: "EARLY".into(),
+            percent_off,
+            amount_off_amount: amount_off.map(|amount| amount.amount),
+            amount_off_currency: amount_off.map(|amount| amount.currency),
+            max_uses: None,
+            uses: 0,
+            expires_at: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            event: Default::default(),
+            __connection: Default::default(),
+        }
+    }
+
+    #[test]
+    fn takes_a_share_of_any_subtotal_off_without_overflowing() {
+        // Ten units of a currency with 17 decimals is nearly the largest amount money holds...
+        let points = Currency::define("TKTPT17", 17).unwrap();
+        let subtotal = Money::of(10, points).unwrap();
+        let off = |percent| code(Some(percent), None).discount(&subtotal).amount;
+        assert_eq!(off(100), subtotal.amount);
+        assert_eq!(off(50), subtotal.amount / 2);
+        assert_eq!(off(0), 0);
+        let most = Money::of_minor(i64::MAX, points).unwrap();
+        assert_eq!(code(Some(1), Some(most)).discount(&subtotal), subtotal);
     }
 }

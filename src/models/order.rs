@@ -447,18 +447,29 @@ pub(crate) const LINES: &str = "ticketing_order_lines";
 /// its seats, or a bundle with a line for each ticket type in it. A ticket type with tax rates of
 /// its own is taxed by those, and the others by their event's.
 async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
-    // ponytail: rates by ticket type only; a buyer's country, as for EU VAT, would choose among
-    // them here, with the address checkout gives.
-    let event_rates = TaxRate::query()
-        .filter(TaxRate::event_id.eq(hold.event_id))
+    let held = hold.parts().await?;
+    // The event's rates and its ticket types' in one read, so a rate staff move from one to the
+    // other as the order is priced is in it once, where a read of each could, on PostgreSQL, see
+    // it in neither. ponytail: rates by ticket type only; a buyer's country, as for EU VAT, would
+    // choose among them here, with the address checkout gives.
+    let types: Vec<i64> = held.iter().map(|part| part.ticket_type_id).collect();
+    let rates = TaxRate::query()
+        .filter(TaxRate::event_id.eq(hold.event_id) | TaxRate::ticket_type_id.is_in(types))
         .order_by(TaxRate::id)
         .get()
         .await?;
+    let event_rates: Vec<TaxRate> = (rates.iter())
+        .filter(|rate| rate.event_id == Some(hold.event_id))
+        .cloned()
+        .collect();
     let mut sold = Vec::new();
     let mut parts = Vec::new();
-    for part in hold.parts().await? {
+    for part in held {
         let ticket_type = TicketType::find_or_fail(part.ticket_type_id).await?;
-        let own = (ticket_type.tax_rates().order_by(TaxRate::id).get()).await?;
+        let own: Vec<TaxRate> = (rates.iter())
+            .filter(|rate| rate.ticket_type_id == Some(ticket_type.id))
+            .cloned()
+            .collect();
         let rates = if own.is_empty() {
             event_rates.clone()
         } else {

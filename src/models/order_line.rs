@@ -1,4 +1,4 @@
-use laravel::model::model;
+use laravel::model::{Changes, Hooks, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,8 @@ pub enum LineKind {
 /// invoice can be rendered from them.
 ///
 /// Lines are numbered from 1, and a discount, a tax, or a bundle's ticket line names the line it's
-/// under in `parent`. A fee's taxes are under the fee.
+/// under in `parent`. A fee's taxes are under the fee. Refunds are shared out from them, so
+/// updating or deleting one fails.
 ///
 /// ```no_run
 /// use laravel_ticketing::{LineKind, Order};
@@ -46,7 +47,7 @@ pub enum LineKind {
 /// }
 /// # Ok(()) }
 /// ```
-#[model(table = "ticketing_order_lines")]
+#[model(table = "ticketing_order_lines", hooks)]
 #[non_exhaustive]
 pub struct OrderLine {
     pub id: i64,
@@ -92,6 +93,22 @@ pub struct OrderLine {
     pub refundable: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+impl Hooks for OrderLine {
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        Err(kept())
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        Err(kept())
+    }
+}
+
+fn kept() -> laravel::Error {
+    laravel::Error::msg(
+        "an order's lines are kept as it was priced, and its refunds are shared out from them",
+    )
 }
 
 impl OrderLine {
