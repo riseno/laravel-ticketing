@@ -1,10 +1,11 @@
 use laravel::db::{self, col};
 use laravel::model::{BelongsTo, Draft, Hooks, Model, model};
 use laravel::time::Timestamp;
+use laravel_currency::Currency;
 
 use crate::database::clock;
-use crate::money::down_for_stripe;
-use crate::{Error, Event, Money};
+use crate::money::{down_for_stripe, nullable};
+use crate::{Error, Event, Money, TicketType};
 
 /// A discount for an event's orders: a percentage or a fixed amount off, with an optional limit
 /// on its uses and an optional expiry. Codes are stored in capitals and matched without regard to
@@ -14,12 +15,16 @@ use crate::{Error, Event, Money};
 /// last use leave one with it and the other with [`Error::PromoCodeUsedUp`]. A use comes back when
 /// the order expires unpaid.
 ///
+/// The discount comes off the tickets' prices before tax is worked out on them, as in Pretix: off
+/// the price with tax for a rate the prices include, and off the price before tax for a rate added
+/// at checkout. Fees aren't discounted.
+///
 /// ```no_run
-/// use laravel_ticketing::Event;
+/// use laravel_ticketing::{Event, Money};
 ///
 /// # async fn example(concert: Event) -> laravel::Result<()> {
 /// concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
-/// concert.promo_codes().create().code("FRIENDS").amount_off(1000).await?;
+/// concert.promo_codes().create().code("FRIENDS").amount_off(Money::of("10.00", "USD")?).await?;
 /// # Ok(()) }
 /// ```
 #[model(table = "ticketing_promo_codes", hooks)]
@@ -30,9 +35,13 @@ pub struct PromoCode {
     pub code: String,
     /// The percentage off the subtotal, from 1 to 100.
     pub percent_off: Option<i64>,
-    /// The amount off the subtotal, in the minor units of the order's currency, as
-    /// [`Money::amount`] counts them: `1000` is $10.00 off a USD order.
-    pub amount_off: Option<i64>,
+    /// The amount off the subtotal in its currency's minor units, which
+    /// [`amount_off`](Self::amount_off) reads as money.
+    #[column("amount_off")]
+    #[serde(skip)]
+    pub amount_off_amount: Option<i64>,
+    #[serde(skip)]
+    pub amount_off_currency: Option<Currency>,
     /// How many orders may use the code, or `None` for any number.
     pub max_uses: Option<i64>,
     /// How many orders have it now.
@@ -49,16 +58,65 @@ pub struct PromoCode {
 
 impl Hooks for PromoCode {
     async fn creating(code: &mut Draft<Self>) -> laravel::Result<()> {
-        if let Some(upper) = code.get(Self::code).map(|code| code.trim().to_uppercase()) {
-            code.set(Self::code, upper);
+        let upper = code.get(Self::code).map(|code| code.trim().to_uppercase());
+        if let Some(upper) = &upper {
+            code.set(Self::code, upper.clone());
+        }
+        let amount_off = nullable(
+            code.get(Self::amount_off_amount).copied().flatten(),
+            code.get(Self::amount_off_currency).copied().flatten(),
+        );
+        let event = code.get(Self::event_id).copied().unwrap_or_default();
+        if let Some(amount_off) = amount_off
+            && let Some(other) = TicketType::other_currency(event, amount_off.currency).await?
+        {
+            return Err(Error::InvalidPromoCode {
+                code: upper.unwrap_or_default(),
+                message: format!(
+                    "its amount off is in {}, and the event's tickets are in {other}",
+                    amount_off.currency
+                ),
+            }
+            .into());
         }
         Ok(())
     }
 }
 
+impl PromoCodeCreate {
+    /// Take `amount` off the subtotal, in the currency of the event's ticket types.
+    ///
+    /// ```no_run
+    /// use laravel_ticketing::{Event, Money};
+    ///
+    /// # async fn example(concert: Event) -> laravel::Result<()> {
+    /// concert.promo_codes().create().code("FRIENDS").amount_off(Money::of("10.00", "USD")?).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn amount_off(self, amount: Money) -> Self {
+        self.amount_off_amount(amount.amount)
+            .amount_off_currency(amount.currency)
+    }
+}
+
 impl PromoCode {
+    /// The amount the code takes off, for a code that takes an amount off.
+    ///
+    /// ```no_run
+    /// # fn example(code: laravel_ticketing::PromoCode) {
+    /// if let Some(off) = code.amount_off() {
+    ///     println!("{} takes {off} off", code.code);
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn amount_off(&self) -> Option<Money> {
+        nullable(self.amount_off_amount, self.amount_off_currency)
+    }
+
     /// What the code takes off `subtotal`: never more than the subtotal, and rounded down to an
     /// amount Stripe takes in the currency, such as tens of fils for KWD, so the total is one too.
+    /// An amount off in another currency than the subtotal's takes nothing off.
     ///
     /// ```
     /// use laravel_ticketing::Money;
@@ -71,7 +129,13 @@ impl PromoCode {
         let percent = self
             .percent_off
             .map_or(0, |percent| subtotal.amount * percent.clamp(0, 100) / 100);
-        let amount = self.amount_off.unwrap_or(0).max(0);
+        // An amount off set before 0.2 for an event of several currencies has none: the order's...
+        let amount = match (self.amount_off_amount, self.amount_off_currency) {
+            (Some(amount), None) => amount,
+            (Some(amount), Some(currency)) if currency == subtotal.currency => amount,
+            _ => 0,
+        }
+        .max(0);
         let off = percent + amount;
         if off >= subtotal.amount {
             return *subtotal;

@@ -11,6 +11,8 @@
 //! stock to the next in line complete the flow. A [`WaitingRoom`] holds a rush back: a fair place
 //! in line, batches let in at its rate, and signed admission tokens that holds need. Prices are
 //! laravel-currency's [`Money`], in ISO 4217's minor units, which Stripe is sent in its own.
+//! [`TaxRate`]s, in the prices or added to them, and booking [`Fee`]s price each order at
+//! checkout, line by line, and it keeps its [`OrderLine`]s as they were priced.
 //!
 //! Every guarantee is the database's: conditional updates, unique constraints, and transitions
 //! guarded by the status they expect, timed by the database's clock. Any server can serve any
@@ -67,10 +69,11 @@ pub use http::stripe_webhook;
 // Money is laravel-currency's, so an application needs no other dependency to price tickets.
 pub use laravel_currency::{Currency, Money, Rounding};
 pub use models::{
-    AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, HasTickets, Hold,
-    HoldRecord, HoldRequest, HoldStatus, Order, OrderStatus, Paid, Pool, PriceTier, PromoCode,
-    Refund, RefundRequest, RefundStatus, Seat, SeatStatus, Section, Ticket, TicketStatus,
-    TicketType, Unpaid, UserKey, Venue, WaitlistEntry, WaitlistStatus,
+    AddRow, AddSeats, AddToBundle, Bundle, BundleItem, CheckIn, Event, EventSeat, Fee, FeeCreate,
+    HasTickets, Hold, HoldRecord, HoldRequest, HoldStatus, LineKind, Order, OrderLine, OrderStatus,
+    Paid, Pool, PriceTier, PromoCode, Refund, RefundRequest, RefundStatus, Seat, SeatStatus,
+    Section, TaxRate, Ticket, TicketStatus, TicketType, Unpaid, UserKey, Venue, WaitlistEntry,
+    WaitlistStatus,
 };
 pub use payments::{
     CheckoutRequest, FakeGateway, FakeRefund, FakeSession, GatewaySession, Payment, PaymentEvent,
@@ -96,7 +99,8 @@ pub use services::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        Admission, Bundle, Error, Event, HasTickets, Hold, Money, Order, Pool, PriceTier,
-        PromoCode, Refund, Seat, Section, Ticket, TicketType, TicketingError, Tickets, Venue,
+        Admission, Bundle, Error, Event, Fee, HasTickets, Hold, Money, Order, Pool, PriceTier,
+        PromoCode, Refund, Seat, Section, TaxRate, Ticket, TicketType, TicketingError, Tickets,
+        Venue,
     };
 }

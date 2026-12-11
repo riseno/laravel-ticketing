@@ -8,7 +8,11 @@ use crate::database::stock::{self, Stock};
 use crate::database::{clock, seats};
 use crate::events::{OrderCancelled, outbox};
 use crate::models::hold;
-use crate::{Error, HoldRecord, Money, Refund, RefundRequest, Ticket, TicketStatus, Waitlist};
+use crate::services::pricing::{self, Sold};
+use crate::{
+    Bundle, Error, Fee, HoldRecord, LineKind, Money, OrderLine, PromoCode, Refund, RefundRequest,
+    TaxRate, Ticket, TicketStatus, TicketType, Waitlist,
+};
 
 pub(crate) const ORDERS: &str = "ticketing_orders";
 
@@ -57,11 +61,21 @@ pub struct Order {
     /// The bundle it's for, for the order of a hold of a bundle, whose `ticket_type_id` is the
     /// first of the bundle's.
     pub bundle_id: Option<i64>,
+    /// What its tickets, seats or bundles cost, at their prices: with the taxes the prices
+    /// include, without those added at checkout.
     #[embed]
     pub subtotal: Money,
+    /// What its promo code took off.
     #[embed]
     pub discount: Money,
-    /// What the buyer pays.
+    /// Its taxes: those the prices include, and those added to them.
+    #[embed]
+    pub tax: Money,
+    /// The booking fees the buyer pays.
+    #[embed]
+    pub fees: Money,
+    /// What the buyer pays: the subtotal, less the discount, plus the fees and the taxes the
+    /// prices don't include.
     #[embed]
     pub total: Money,
     pub promo_code_id: Option<i64>,
@@ -104,11 +118,28 @@ pub struct Order {
 }
 
 impl Order {
+    /// Its lines, in order: its tickets, seats or bundles, the discount and taxes on each, and
+    /// its fees with their taxes, as they were priced at checkout. A query, as a relation's is.
+    ///
+    /// ```no_run
+    /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
+    /// for line in order.lines().get().await? {
+    ///     println!("{} {}", line.description, line.amount);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn lines(&self) -> db::Builder<OrderLine> {
+        OrderLine::query()
+            .filter(OrderLine::order_id.eq(self.id))
+            .order_by(OrderLine::number)
+    }
+
     /// Start refunding the order. Awaiting it refunds everything left: it voids the tickets,
     /// puts their stock back on sale and offers it to the waitlist, then sends what's left of the
-    /// total to the gateway. [`tickets`](RefundRequest::tickets) refunds some tickets, at their
-    /// share, and [`amount`](RefundRequest::amount) some money. A gateway that fails is tried
-    /// again by the sweeper, with the same idempotency key.
+    /// total to the gateway, but its fees that aren't refundable. [`tickets`](RefundRequest::tickets)
+    /// refunds some tickets, at their share of its lines, tax and fees included, and
+    /// [`amount`](RefundRequest::amount) some money. A gateway that fails is tried again by the
+    /// sweeper, with the same idempotency key.
     ///
     /// ```no_run
     /// use laravel_ticketing::{Money, RefundStatus};
@@ -122,7 +153,8 @@ impl Order {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::OrderNotPaid`] for an order that isn't paid or is refunded already,
+    /// Fails with [`Error::OrderNotPaid`] for an order that isn't paid or is refunded already, but
+    /// for a refund of money only, which may give back what a refund of its tickets kept,
     /// [`Error::TicketsUsed`] for a ticket that was checked in, [`Error::TicketVoid`] for one
     /// refunded already, [`Error::RefundTooLarge`] past what's left to refund,
     /// [`Error::InvalidRefund`] for a ticket of another order or an amount of nothing, or when
@@ -300,15 +332,12 @@ impl Order {
             > 0)
     }
 
-    /// The hold's order, created pending at its subtotal when it has none, for a payment taken
-    /// outside checkout.
+    /// The hold's order, created pending when it has none, for a payment taken outside checkout.
     pub(crate) async fn for_hold(hold: &HoldRecord, gateway: &str) -> laravel::Result<Self> {
         if let Some(order) = Self::first_where(Self::hold_id.eq(hold.id)).await? {
             return Ok(order);
         }
-        let (quantity, subtotal) = hold.whole().await?;
-        let discount = Money::zero(subtotal.currency)?;
-        create(hold, quantity, None, &subtotal, &discount, None, gateway).await
+        create(hold, None, None, gateway).await
     }
 }
 
@@ -331,17 +360,22 @@ impl OrderStatus {
     }
 }
 
-/// Insert a pending order for `hold`'s `quantity` tickets, in the caller's transaction.
+/// Insert a pending order for `hold`, with `promo`'s discount, and its lines, priced now, in the
+/// caller's transaction.
 pub(crate) async fn create(
     hold: &HoldRecord,
-    quantity: i64,
     email: Option<&str>,
-    subtotal: &Money,
-    discount: &Money,
-    promo_code: Option<i64>,
+    promo: Option<&PromoCode>,
     gateway: &str,
 ) -> laravel::Result<Order> {
-    let total = subtotal.subtract(*discount)?;
+    let (quantity, subtotal) = hold.whole().await?;
+    let discount = promo.map(|promo| (promo.code.as_str(), promo.discount(&subtotal)));
+    let fees = Fee::query()
+        .filter(Fee::event_id.eq(hold.event_id))
+        .order_by(Fee::id)
+        .get()
+        .await?;
+    let priced = pricing::price(sold(hold).await?, discount, &fees, subtotal.currency)?;
     let now = clock::now()?;
     let id = db::table(ORDERS)
         .insert_get_id(
@@ -353,32 +387,175 @@ pub(crate) async fn create(
                 email: email,
                 quantity: quantity,
                 bundle_id: hold.bundle_id,
-                subtotal_amount: subtotal.amount,
-                subtotal_currency: &subtotal.currency,
-                discount_amount: discount.amount,
-                discount_currency: &discount.currency,
-                total_amount: total.amount,
-                total_currency: &total.currency,
+                subtotal_amount: priced.subtotal.amount,
+                subtotal_currency: &priced.subtotal.currency,
+                discount_amount: priced.discount.amount,
+                discount_currency: &priced.discount.currency,
+                tax_amount: priced.tax.amount,
+                tax_currency: &priced.tax.currency,
+                fees_amount: priced.fees.amount,
+                fees_currency: &priced.fees.currency,
+                total_amount: priced.total.amount,
+                total_currency: &priced.total.currency,
                 refunded_amount: 0,
-                refunded_currency: &total.currency,
-                promo_code_id: promo_code,
+                refunded_currency: &priced.total.currency,
+                promo_code_id: promo.map(|promo| promo.id),
                 status: OrderStatus::Pending,
                 gateway: gateway,
                 created_at: now.clone(),
-                updated_at: now,
+                updated_at: now.clone(),
             },
             "id",
         )
         .await?;
+    let rows: Vec<_> = (priced.lines.iter())
+        .map(|line| {
+            values! {
+                order_id: id,
+                number: line.number,
+                kind: line.kind,
+                parent: line.parent,
+                description: &line.description,
+                ticket_type_id: line.ticket_type_id,
+                seat_id: line.seat_id,
+                bundle_id: line.bundle_id,
+                tax_rate_id: line.tax_rate_id,
+                fee_id: line.fee_id,
+                quantity: line.quantity,
+                unit_price_amount: line.unit_price.amount,
+                unit_price_currency: &line.unit_price.currency,
+                amount_amount: line.amount.amount,
+                amount_currency: &line.amount.currency,
+                base_amount: line.base.amount,
+                base_currency: &line.base.currency,
+                percent: line.percent.as_deref(),
+                inclusive: line.inclusive,
+                absorbed: line.absorbed,
+                refundable: line.refundable,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }
+        })
+        .collect();
+    db::table(LINES).insert(rows).await?;
     Order::find_or_fail(id).await
+}
+
+pub(crate) const LINES: &str = "ticketing_order_lines";
+
+/// What `hold` sells, line by line, each with the taxes on it: a ticket type's tickets, each of
+/// its seats, or a bundle with a line for each ticket type in it. A ticket type with tax rates of
+/// its own is taxed by those, and the others by their event's.
+async fn sold(hold: &HoldRecord) -> laravel::Result<Vec<Sold>> {
+    // ponytail: rates by ticket type only; a buyer's country, as for EU VAT, would choose among
+    // them here, with the address checkout gives.
+    let event_rates = TaxRate::query()
+        .filter(TaxRate::event_id.eq(hold.event_id))
+        .order_by(TaxRate::id)
+        .get()
+        .await?;
+    let mut sold = Vec::new();
+    let mut parts = Vec::new();
+    for part in hold.parts().await? {
+        let ticket_type = TicketType::find_or_fail(part.ticket_type_id).await?;
+        let own = (ticket_type.tax_rates().order_by(TaxRate::id).get()).await?;
+        let rates = if own.is_empty() {
+            event_rates.clone()
+        } else {
+            own
+        };
+        let tickets = tickets(&ticket_type, part.quantity, part.subtotal)?;
+        if part.bundle_id.is_some() {
+            parts.push(Sold {
+                line: tickets,
+                rates,
+                parts: Vec::new(),
+            });
+            continue;
+        }
+        // A seat a line, each at its price, when the hold has every one of them still...
+        let seats = if ticket_type.seated {
+            seats::priced(part.id).await?
+        } else {
+            Vec::new()
+        };
+        let prices: i64 = seats.iter().filter_map(|seat| seat.held_price).sum();
+        if seats.is_empty()
+            || i64::try_from(seats.len()).ok() != Some(part.quantity)
+            || prices != part.subtotal.amount
+        {
+            sold.push(Sold {
+                line: tickets,
+                rates,
+                parts: Vec::new(),
+            });
+            continue;
+        }
+        for seat in seats {
+            let price = Money {
+                amount: seat.held_price.unwrap_or(0),
+                ..part.subtotal
+            };
+            let description = format!("{} — {}", ticket_type.name, seat.label);
+            let mut line = pricing::line(LineKind::Seat, description, 1, price, price);
+            line.ticket_type_id = Some(ticket_type.id);
+            line.seat_id = Some(seat.seat_id);
+            sold.push(Sold {
+                line,
+                rates: rates.clone(),
+                parts: Vec::new(),
+            });
+        }
+    }
+    if let (Some(bundle), Some(bundles)) = (hold.bundle_id, hold.bundle_quantity) {
+        let name = Bundle::find_or_fail(bundle).await?.name;
+        let amount = Money::sum(parts.iter().map(|part| part.line.amount))?;
+        let mut line = pricing::line(
+            LineKind::Bundle,
+            name,
+            bundles,
+            unit(amount, bundles)?,
+            amount,
+        );
+        line.bundle_id = Some(bundle);
+        sold.push(Sold {
+            line,
+            rates: Vec::new(),
+            parts,
+        });
+    }
+    Ok(sold)
+}
+
+/// The line of `quantity` tickets of `ticket_type` at `amount` together.
+fn tickets(ticket_type: &TicketType, quantity: i64, amount: Money) -> laravel::Result<OrderLine> {
+    let unit = unit(amount, quantity)?;
+    let mut line = pricing::line(LineKind::Ticket, &ticket_type.name, quantity, unit, amount);
+    line.ticket_type_id = Some(ticket_type.id);
+    Ok(line)
+}
+
+/// What one of `quantity` costs, of `amount` together: rounded half up, when it doesn't divide
+/// evenly, as a bundle's share may not.
+fn unit(amount: Money, quantity: i64) -> laravel::Result<Money> {
+    Ok(amount.divide(quantity.max(1), laravel_currency::Rounding::HalfUp)?)
 }
 
 /// Lock the paid order's row and read it, in the caller's transaction, or refuse one that isn't
 /// paid.
 pub(crate) async fn paid(id: i64, action: &'static str) -> laravel::Result<Order> {
+    paid_or(id, action, &[]).await
+}
+
+/// [`paid`], or also in one of `statuses`.
+pub(crate) async fn paid_or(
+    id: i64,
+    action: &'static str,
+    statuses: &[OrderStatus],
+) -> laravel::Result<Order> {
     lock(id).await?;
     let order = Order::find_or_fail(id).await?;
-    if order.status != OrderStatus::Paid {
+    if order.status != OrderStatus::Paid && !statuses.contains(&order.status) {
         return Err(Error::OrderNotPaid {
             order: id,
             status: order.status.as_str().to_owned(),

@@ -2,8 +2,10 @@ use laravel::db::{self, col};
 use laravel::model::{BelongsTo, HasMany, model};
 use laravel::time::Timestamp;
 
+use laravel_currency::Currency;
+
 use crate::database::clock;
-use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, Waitlist};
+use crate::{Event, EventSeat, HoldRequest, Money, Pool, PriceTier, TaxRate, Waitlist};
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
 /// time slot, a shared [`Pool`], [`PriceTier`]s, limits per order and per user, and seats.
@@ -82,6 +84,9 @@ pub struct TicketType {
     /// Its seats on sale, for a ticket type with seats.
     #[has_many]
     pub seats: HasMany<EventSeat>,
+    /// Its own taxes, which it's taxed by in place of its event's.
+    #[has_many]
+    pub tax_rates: HasMany<TaxRate>,
 }
 
 impl TicketType {
@@ -170,5 +175,18 @@ impl TicketType {
     #[must_use]
     pub const fn waitlist(&self) -> Waitlist<'_> {
         Waitlist::new(self)
+    }
+
+    /// A currency other than `currency` that a ticket type of `event` is priced in, if one is,
+    /// for a fee or an amount off that must be in the tickets' currency.
+    pub(crate) async fn other_currency(
+        event: i64,
+        currency: Currency,
+    ) -> laravel::Result<Option<Currency>> {
+        Ok(Self::query()
+            .filter(Self::event_id.eq(event) & Self::price.currency.ne(currency))
+            .first()
+            .await?
+            .map(|ticket_type| ticket_type.price.currency))
     }
 }

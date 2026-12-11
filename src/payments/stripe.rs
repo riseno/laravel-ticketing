@@ -12,7 +12,7 @@ use sha2::Sha256;
 
 use super::{CheckoutRequest, GatewaySession, PaymentEvent, PaymentGateway, Webhook};
 use crate::models::order;
-use crate::{Error, Money, Order, StripeConfig};
+use crate::{Error, LineKind, Money, Order, OrderLine, StripeConfig};
 
 /// The metadata key that names the order of a session the package opened. A buyer can't set
 /// metadata, as they can a Payment Link's `client_reference_id`, so only it is trusted.
@@ -157,22 +157,7 @@ impl PaymentGateway for Stripe {
 
     async fn create_checkout(&self, request: &CheckoutRequest) -> laravel::Result<GatewaySession> {
         let order = &request.order;
-        // Without a discount, the line shows the quantity at the unit price, when the tickets
-        // cost the same to the cent and Stripe takes that price; otherwise, and for a bundle, one
-        // line of the total...
-        let unit = (order.subtotal.amount)
-            .checked_div(order.quantity)
-            .filter(|unit| unit * order.quantity == order.subtotal.amount)
-            .map(|amount| Money {
-                amount,
-                ..order.subtotal
-            });
-        let (quantity, unit_amount) = match unit.map(Money::to_stripe_amount) {
-            Some(Ok(unit)) if order.discount.amount == 0 && order.bundle_id.is_none() => {
-                (order.quantity, unit)
-            }
-            _ => (1, order.total.to_stripe_amount()?),
-        };
+        let items = items(request)?;
         let form = |expires_at: i64| {
             let mut form = vec![
                 field("mode", "payment"),
@@ -180,17 +165,19 @@ impl PaymentGateway for Stripe {
                 field("cancel_url", &request.cancel_url),
                 field("client_reference_id", order.id),
                 field("expires_at", expires_at),
-                field("line_items[0][quantity]", quantity),
-                field(
-                    "line_items[0][price_data][currency]",
-                    order.total.stripe_currency(),
-                ),
-                field("line_items[0][price_data][unit_amount]", unit_amount),
-                field(
-                    "line_items[0][price_data][product_data][name]",
-                    &request.description,
-                ),
             ];
+            for (n, (name, quantity, unit_amount)) in items.iter().enumerate() {
+                let item = |key: &str| format!("line_items[{n}]{key}");
+                form.extend([
+                    field(&item("[quantity]"), quantity),
+                    field(
+                        &item("[price_data][currency]"),
+                        order.total.stripe_currency(),
+                    ),
+                    field(&item("[price_data][unit_amount]"), unit_amount),
+                    field(&item("[price_data][product_data][name]"), name),
+                ]);
+            }
             form.extend(metadata("metadata", order.id));
             form.extend(metadata("payment_intent_data[metadata]", order.id));
             if let Some(email) = &order.email {
@@ -270,6 +257,97 @@ impl PaymentGateway for Stripe {
             .map(str::to_owned)
             .ok_or_else(|| Error::Gateway("Stripe answered a refund without an id".into()).into())
     }
+}
+
+/// The most line items Stripe takes in a session.
+const ITEMS: usize = 100;
+
+/// The session's line items, as (name, quantity, unit amount in Stripe's units): each ticket,
+/// seat or bundle line, less its discount, each fee the buyer pays, and the taxes added to them,
+/// a line a rate. The prices' own taxes are in them. A line shows its quantity at its unit price
+/// when that's what it comes to and Stripe takes it, else one of its amount. When an item is an
+/// amount Stripe doesn't take, or they don't come to the total, or are more than Stripe takes, one
+/// line of the total: what Stripe charges is always the order's total, as the payment's amount
+/// check needs.
+fn items(request: &CheckoutRequest) -> laravel::Result<Vec<(String, i64, i64)>> {
+    let total = request.order.total.to_stripe_amount()?;
+    let whole = vec![(request.description.clone(), 1, total)];
+    let Some(items) = lines(&request.lines) else {
+        return Ok(whole);
+    };
+    let charged: i64 = (items.iter())
+        .map(|(_, quantity, unit)| quantity * unit)
+        .sum();
+    Ok(
+        if items.is_empty() || items.len() > ITEMS || charged != total {
+            whole
+        } else {
+            items
+        },
+    )
+}
+
+/// The items of `lines`, or `None` when one is an amount Stripe doesn't take, such as a seat at
+/// 5.125 KWD.
+fn lines(lines: &[OrderLine]) -> Option<Vec<(String, i64, i64)>> {
+    let parent = |line: &OrderLine| {
+        line.parent
+            .and_then(|parent| lines.iter().find(|up| up.number == parent))
+    };
+    let mut items = Vec::new();
+    let sold = |line: &&OrderLine| {
+        line.counts() && !matches!(line.kind, LineKind::Discount | LineKind::Tax)
+    };
+    for line in lines.iter().filter(sold) {
+        // Its discount, or its bundle's ticket lines'...
+        let off: i64 = (lines.iter())
+            .filter(|off| off.kind == LineKind::Discount)
+            .filter(|off| {
+                parent(off)
+                    .is_some_and(|on| on.number == line.number || on.parent == Some(line.number))
+            })
+            .map(|off| off.amount.amount)
+            .sum();
+        let amount = Money {
+            amount: line.amount.amount + off,
+            ..line.amount
+        };
+        if amount.is_zero() {
+            continue;
+        }
+        let whole = line.unit_price.times(line.quantity).ok() == Some(amount);
+        items.push(match line.unit_price.to_stripe_amount() {
+            Ok(unit) if off == 0 && whole => (line.description.clone(), line.quantity, unit),
+            _ if line.quantity > 1 => (
+                format!("{} × {}", line.quantity, line.description),
+                1,
+                amount.to_stripe_amount().ok()?,
+            ),
+            _ => (line.description.clone(), 1, amount.to_stripe_amount().ok()?),
+        });
+    }
+    let mut taxes: Vec<(String, i64)> = Vec::new();
+    for tax in lines
+        .iter()
+        .filter(|line| line.kind == LineKind::Tax && line.counts())
+    {
+        let name = format!(
+            "{} {}%",
+            tax.description,
+            tax.percent.as_deref().unwrap_or("0")
+        );
+        let amount = tax.amount.to_stripe_amount().ok()?;
+        match taxes.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, sum)) => *sum += amount,
+            None => taxes.push((name, amount)),
+        }
+    }
+    items.extend(
+        (taxes.into_iter())
+            .filter(|(_, amount)| *amount != 0)
+            .map(|(name, amount)| (name, 1, amount)),
+    );
+    Some(items)
 }
 
 /// Check a `Stripe-Signature` header against the body it signed: `t=` is when, and any `v1=` is

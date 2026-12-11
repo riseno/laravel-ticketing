@@ -64,8 +64,8 @@ pub struct HoldRecord {
     /// The ticket type's price when the hold was made.
     #[embed]
     pub unit_price: Money,
-    /// What its tickets cost together, before any promo code, which checkout charges: the unit
-    /// price for each, or for a seat with a price of its own, that price.
+    /// What its tickets cost together at their prices, before any promo code, tax added at
+    /// checkout or fee: the unit price for each, or for a seat with a price of its own, that price.
     #[embed]
     pub subtotal: Money,
     pub status: HoldStatus,

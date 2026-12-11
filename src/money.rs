@@ -1,12 +1,28 @@
 //! The amounts the package works out itself, discounts and shares, as amounts Stripe takes.
 //! `Money` is laravel-currency's.
 
-use laravel_currency::{Money, Rounding};
+use laravel_currency::{Currency, Error, ExactMoney, Money, Rounding};
+
+/// An amount kept in two nullable columns, as money, as `#[embed]` takes no `Option<Money>` yet.
+pub(crate) fn nullable(amount: Option<i64>, currency: Option<Currency>) -> Option<Money> {
+    Some(Money {
+        amount: amount?,
+        currency: currency?,
+    })
+}
 
 /// `amount` rounded down to one Stripe takes, such as whole krónur for ISK or tens of fils for
 /// KWD, or as it is in a currency Stripe doesn't have, such as one the application defined.
 pub(crate) fn down_for_stripe(amount: Money) -> Money {
     amount.for_stripe(Rounding::Down).unwrap_or(amount)
+}
+
+/// `exact` rounded once, by `rounding`, to an amount Stripe takes, such as tens of fils for KWD,
+/// or to the minor unit in a currency Stripe doesn't have, such as one the application defined.
+pub(crate) fn round_for_stripe(exact: ExactMoney, rounding: Rounding) -> Result<Money, Error> {
+    let unit = (Money::of_minor(1, exact.currency())?.for_stripe(Rounding::Up))
+        .map_or(1, |unit| unit.amount);
+    exact.divide(unit).round(rounding)?.times(unit)
 }
 
 /// `total` shared by `weights`, each share an amount Stripe takes, adding up to the total exactly;
@@ -72,6 +88,20 @@ mod tests {
             amounts(Money::of(10, points).unwrap(), &[1, 1, 1]),
             [4, 3, 3]
         );
+    }
+
+    #[test]
+    fn rounds_once_to_amounts_stripe_takes() {
+        let round = |amount: &str, currency| {
+            round_for_stripe(ExactMoney::of(amount, currency).unwrap(), Rounding::HalfUp)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(round("1.2345", "KWD"), "1.230 KWD");
+        assert_eq!(round("1.235", "KWD"), "1.240 KWD");
+        assert_eq!(round("8.165", "USD"), "8.17 USD");
+        assert_eq!(round("100.495", "MGA"), "100.00 MGA");
+        assert_eq!(round("7.5", "ISK"), "8 ISK");
     }
 
     #[test]

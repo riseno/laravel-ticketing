@@ -11,7 +11,8 @@ use crate::database::clock;
 use crate::events::{OrderRefunded, RefundFailed, RefundIssued, outbox};
 use crate::models::order::{self, ORDERS};
 use crate::models::ticket::TICKETS;
-use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, money, payments};
+use crate::services::pricing::{self, Share};
+use crate::{Error, Money, Order, OrderStatus, Ticket, TicketStatus, payments};
 
 pub(crate) const REFUNDS: &str = "ticketing_refunds";
 
@@ -50,6 +51,12 @@ pub struct Refund {
     /// What goes back to the buyer.
     #[embed]
     pub amount: Money,
+    /// The tax in `amount`.
+    #[embed]
+    pub tax: Money,
+    /// The booking fees in `amount`.
+    #[embed]
+    pub fees: Money,
     /// How many tickets it voided, none for a refund of money only.
     pub quantity: i64,
     /// `requested`, `payment_after_expiry`, or `gateway` for one made in the gateway's dashboard.
@@ -108,9 +115,10 @@ impl RefundRequest {
         }
     }
 
-    /// Refund only these tickets of the order, each at its share of the order's total: the total
-    /// split by ticket, as each was priced, so the shares of every ticket add up to the total,
-    /// discount included. A ticket of a bundle is refunded with the other tickets of its bundle.
+    /// Refund only these tickets of the order, each at its share of the order's lines: each line
+    /// split across the tickets it's for, as each was priced, so the shares of every ticket add
+    /// up to the total, discount, tax and fees included, but the fees that aren't refundable. A
+    /// ticket of a bundle is refunded with the other tickets of its bundle.
     ///
     /// ```no_run
     /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
@@ -127,7 +135,8 @@ impl RefundRequest {
     }
 
     /// Refund this amount: money only, with the tickets kept, or, with
-    /// [`tickets`](Self::tickets), in place of their share, such as less a fee.
+    /// [`tickets`](Self::tickets), in place of their share, such as less a fee. Money only may also
+    /// be given back of an order whose tickets were all refunded, such as the fees they kept.
     ///
     /// ```no_run
     /// use laravel_ticketing::Money;
@@ -150,7 +159,12 @@ impl RefundRequest {
 
     /// Make the refund in the caller's transaction, the order's row locked first.
     async fn make(&self) -> laravel::Result<Refund> {
-        let order = order::paid(self.order, "refunded").await?;
+        // Money alone may also be given back of an order whose tickets were all refunded, such
+        // as the fees a refund of them kept...
+        let refunded = [OrderStatus::Refunding, OrderStatus::Refunded];
+        let money = self.tickets.is_none() && self.amount.is_some();
+        let order =
+            order::paid_or(self.order, "refunded", if money { &refunded } else { &[] }).await?;
         let invalid = |message: &str| Error::InvalidRefund {
             order: order.id,
             message: message.to_owned(),
@@ -170,7 +184,7 @@ impl RefundRequest {
             Vec::new()
         };
         let refundable = order.total.subtract(order.refunded)?;
-        let amount = match &self.amount {
+        let back = match &self.amount {
             Some(amount) if amount.currency != order.total.currency => {
                 return Err(invalid(&format!(
                     "the amount must be in its currency, {}",
@@ -189,36 +203,12 @@ impl RefundRequest {
                 }
                 .into());
             }
-            Some(amount) => amount.amount,
-            None if everything => refundable.amount,
-            // A money-only refund may have taken some of the tickets' shares already, and the
-            // order's last tickets get what's left, so the refunds of an order 0.1 refunded in
-            // part, which split the odd cents otherwise, still add up to its total...
-            None => {
-                let left = (order.tickets())
-                    .filter(Ticket::status.eq(TicketStatus::Valid))
-                    .count()
-                    .await?;
-                if u64::try_from(tickets.len()).is_ok_and(|tickets| tickets == left) {
-                    refundable.amount
-                } else {
-                    let shares = money::shares(order.total, &weights(&order).await?);
-                    let share = |ticket: &Ticket| {
-                        let nth = usize::try_from(ticket.number - 1).ok();
-                        nth.and_then(|nth| shares.get(nth))
-                            .map_or(0, |share| share.amount)
-                    };
-                    tickets
-                        .iter()
-                        .map(share)
-                        .sum::<i64>()
-                        .min(refundable.amount)
-                }
-            }
+            Some(amount) => pricing::proportion(&order, amount.amount),
+            None => given_back(&order, &tickets, everything, refundable.amount).await?,
         };
         let refund = create(
             &order,
-            amount,
+            back,
             tickets.len(),
             "requested",
             RefundStatus::Pending,
@@ -249,15 +239,16 @@ impl IntoFuture for RefundRequest {
     }
 }
 
-/// Insert a refund of `amount` from `order`, in the caller's transaction, and count it in the
+/// Insert a refund of `back` from `order`, in the caller's transaction, and count it in the
 /// order's `refunded`, by an update that refuses to pass what the order paid.
 pub(crate) async fn create(
     order: &Order,
-    amount: i64,
+    back: Share,
     quantity: usize,
     reason: &str,
     status: RefundStatus,
 ) -> laravel::Result<Refund> {
+    let amount = back.amount;
     // Nothing to count for nothing, and MySQL reports an update that changes no value as none...
     let counted = amount == 0
         || db::table(ORDERS)
@@ -290,6 +281,10 @@ pub(crate) async fn create(
                 order_id: order.id,
                 amount_amount: amount,
                 amount_currency: &order.total.currency,
+                tax_amount: back.tax,
+                tax_currency: &order.total.currency,
+                fees_amount: back.fees,
+                fees_currency: &order.total.currency,
                 quantity: i64::try_from(quantity).unwrap_or(i64::MAX),
                 reason: reason,
                 status: status,
@@ -408,6 +403,8 @@ pub(crate) async fn issued(refund: &Refund) -> laravel::Result<()> {
         order_id: order.id,
         user_id: order.user_id,
         amount: refund.amount,
+        tax: refund.tax,
+        fees: refund.fees,
         ticket_ids,
         reason: refund.reason.clone(),
     })
@@ -447,18 +444,38 @@ async fn with_their_bundles(order: &Order, ids: &[i64]) -> laravel::Result<Vec<i
     Ok(all)
 }
 
-/// What each ticket of the order weighs in its refund share, by number: its price, or one each
-/// when its tickets don't all say, such as before they're issued.
-async fn weights(order: &Order) -> laravel::Result<Vec<i64>> {
-    let prices: Vec<i64> = order
-        .tickets()
-        .order_by(Ticket::number)
-        .pluck(Ticket::price.amount)
-        .await?;
-    let counted = usize::try_from(order.quantity).is_ok_and(|quantity| prices.len() == quantity);
-    Ok(if counted {
-        prices
-    } else {
-        vec![1; usize::try_from(order.quantity).unwrap_or(0)]
-    })
+/// What a refund of `tickets` of `order` gives back, of the `refundable` left: their shares of
+/// the order's lines, without its fees that aren't refundable and their taxes. The order's last
+/// tickets, or with `everything` all of them, get what's left but those fees, so the refunds of
+/// an order 0.1 refunded in part, which split the odd cents otherwise, still add up to its total.
+async fn given_back(
+    order: &Order,
+    tickets: &[Ticket],
+    everything: bool,
+    refundable: i64,
+) -> laravel::Result<Share> {
+    let lines = order.lines().get().await?;
+    let all = order.tickets().order_by(Ticket::number).get().await?;
+    let split = pricing::split(&lines, &all);
+    let mut back = Share::default();
+    for (ticket, share) in all.iter().zip(&split) {
+        if tickets.iter().any(|refunded| refunded.id == ticket.id) {
+            back.amount += share.amount;
+            back.tax += share.tax;
+            back.fees += share.fees;
+        }
+    }
+    let left = (all.iter())
+        .filter(|ticket| ticket.status == TicketStatus::Valid)
+        .count();
+    let last = everything || tickets.len() == left;
+    if all.is_empty() {
+        back = pricing::proportion(order, (refundable - pricing::kept(&lines)).max(0));
+    } else if last {
+        back.amount = (refundable - pricing::kept(&lines)).max(0);
+    }
+    back.amount = back.amount.min(refundable);
+    back.tax = back.tax.min(back.amount);
+    back.fees = back.fees.min(back.amount);
+    Ok(back)
 }

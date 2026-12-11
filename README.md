@@ -7,6 +7,7 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 - [Install](#install)
 - [At a glance](#at-a-glance)
 - [Define what's for sale](#define-whats-for-sale)
+- [Charge taxes and fees](#charge-taxes-and-fees)
 - [Sell reserved seats](#sell-reserved-seats)
 - [Sell bundles](#sell-bundles)
 - [Hold tickets](#hold-tickets)
@@ -66,6 +67,8 @@ let concert = Event::create().name("Rust Fest").starts_at(starts).max_per_user(8
 let ga = concert.ticket_types().create()
     .name("General admission").capacity(500).price(Money::of("49.00", "USD")?).await?;
 concert.promo_codes().create().code("EARLY").percent_off(20).max_uses(100).await?;
+concert.tax_rates().create().name("VAT").percent("20").await?;      // in the prices, or .inclusive(false)
+concert.fees().create().name("Booking fee").amount(Money::of("1.50", "USD")?).await?; // a line of its own
 
 let hold = ga.hold(2).for_user(&user).expires_in(10.minutes()).await?; // or Err(SoldOut)
 let hold = reserved.hold_seats(seat_ids).for_user(&user).await?;     // or Err(SeatTaken)
@@ -111,8 +114,40 @@ let vip = concert.ticket_types().create()
 - **Capacity**: a ticket type sells `capacity`, and a **pool** caps several types together, so the venue's 800 holds whatever the mix.
 - **Timed slots** are ticket types with a start and an end, each with its own capacity: `.slot_starts_at(ten).slot_ends_at(half_past)`. A pool gives the day its limit.
 - **Price tiers** price a window: `ga.price_tiers().create().name("Early bird").price(Money::of("39.00", "USD")?).ends_at(cutoff)`. A type with tiers sells only while one is on, at the one that started last, by the database's clock.
-- **Promo codes** take a percentage or an amount off, with optional `max_uses` and `expires_at`. Codes match without regard to case.
+- **Promo codes** take a percentage or an amount off, `.percent_off(20)` or `.amount_off(Money::of("10.00", "USD")?)`, with optional `max_uses` and `expires_at`. Codes match without regard to case.
 - **Limits**: `max_per_order` caps one hold, `max_per_user` caps what one user holds and buys of the type, and the event's `max_per_user` caps it across all its types together, each counted in the database: `Event::create().name("Rust Fest").max_per_user(8)`.
+
+## Charge taxes and fees
+
+Tax rates and booking fees are models of an event, and checkout prices each order with those in force then: a line for its tickets, seats or bundle, and the discount, taxes and fees on them.
+
+```rust
+concert.tax_rates().create().name("VAT").percent("20").await?;                        // in the prices
+children.tax_rates().create().name("VAT zero-rated").percent("0").await?;              // the event's don't apply
+day_pass.tax_rates().create().name("State tax").percent("6.25").inclusive(false).await?;
+day_pass.tax_rates().create().name("City tax").percent("2.5").inclusive(false).await?; // both added at checkout
+
+concert.fees().create().name("Booking fee").amount(Money::of("1.50", "USD")?).await?;  // a ticket
+concert.fees().create().name("Service fee").amount(Money::of("2.00", "USD")?).per_order(true).taxed(true).await?;
+concert.fees().create().name("Card fee").percent("2.5").refundable(false).await?;     // of what the tickets cost
+
+let order = hold.checkout().with_promo("EARLY").await?.order;
+println!("{} less {}, plus {} in fees and {} in tax: {}", order.subtotal, order.discount, order.fees, order.tax, order.total);
+for line in order.lines().get().await? {
+    println!("{:?} {} × {}: {}", line.kind, line.quantity, line.description, line.amount);
+}
+```
+
+- **A rate is in the prices unless it says otherwise**, as VAT is in Europe: a $49.00 ticket with 20% VAT in it costs $49.00, $8.17 of it VAT. Where tax is added at checkout, as US sales tax is, set `.inclusive(false)`: then $49.00 costs $49.00 plus the tax.
+- **Whose rates**: a ticket type's own, when it has any, or else its event's. Several rates on one ticket type, such as a state's and a city's, are each a percentage of the same price, not of each other. A zero-rated or exempt ticket type has a rate of `"0"` of its own, named as its invoices should say.
+- **Promo codes come off before tax**, as in Pretix: off the price with the tax in it for a rate in the prices, and off the price before tax for one added at checkout. Several ticket types share the discount by what they cost, each then taxed at its own rates.
+- **Fees** are a fixed amount a ticket, `.amount(money)`, one an order, with `.per_order(true)`, or a percentage of what the tickets cost after their discount, `.percent("2.5")`. Each is a line of its own, and `order.fees` adds up those the buyer pays. An `.absorbed(true)` fee is the organiser's: the order records it and doesn't charge it. A `.taxed(true)` fee is taxed as the tickets it's charged on are, split by what they cost. Fees aren't discounted, and tickets that cost nothing, as with a code for all of it, have none.
+- **The totals follow from the lines**: each tax is worked out on its own line and rounded half up, once, to an amount Stripe takes, and `total` is `subtotal` less `discount`, plus `fees` and the taxes the prices don't include. `tax` is every tax, those in the prices too.
+- **An order keeps its lines** as they were priced, with the rates and fees in force at checkout, so a rate changed or deleted later never changes an order made before. Each line has its kind (`Ticket`, `Seat`, `Bundle`, `Discount`, `Tax` or `Fee`), quantity, unit price and amount, a tax's percent and whether the price includes it, and the number of the line it's under, enough to render an invoice from.
+- **Stripe gets a line item for each line**: the tickets, seats or bundles after their discount, each fee the buyer pays, and each rate added at checkout, with the computed tax. The taxes in the prices are in the items' prices. These are plain line items rather than Stripe's tax rates, so Stripe charges exactly the order's total, rounded as the order is, and a payment of another amount is still left unsettled.
+- **Refunds give back each ticket's share** of the tax and fees with its price, and `refund.tax` and `refund.fees` say how much. A fee that's `.refundable(false)` stays out of refunds of tickets and of `order.refund()`; `order.refund().amount(..)` can still give it back, even once the tickets are refunded.
+- **Events** carry the totals: `OrderPaid` the order's `subtotal`, `discount`, `tax`, `fees` and `total`, and `RefundIssued` the `tax` and `fees` in its `amount`.
+- **The tax on a buyer's country**, such as EU VAT for buyers abroad, isn't supported yet: the rates are the ticket type's or the event's, whoever buys.
 
 ## Sell reserved seats
 
@@ -235,7 +270,7 @@ return Ok(Redirect::to(checkout.url));
 - **Late payments**: a payment that lands after its hold ran out keeps its tickets while the stock is there and the buyer's limits and admission allow them, as a hold would now. When they don't, it's refunded automatically, with `refund_reason = "payment_after_expiry"`. Stripe's delayed methods, such as SEPA and ACH debits, pay late as a rule.
 - **The amount it charged**: a payment of another amount than the order's total is left unsettled, and logged as an error, for you to look into.
 - **Amounts Stripe takes**: Stripe gets each amount in its own units, which aren't ISO 4217's for a few currencies, so 5,000 ISK is sent as `500000`. A promo code's discount is rounded down, and refunds are split by ticket, to amounts Stripe charges: whole ariary for MGA, tens of fils for BHD, JOD, KWD, OMR and TND, and hundredths of the dinar for IQD and LYD.
-- **A free order**, such as with a 100% code, is paid at checkout without the gateway.
+- **A free order**, such as with a 100% code, is paid at checkout without the gateway, and has no fee.
 - **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`. It closes the buyer's open checkout session first, so they can't pay there too. While the gateway can't close it, the payment fails with `Error::Gateway` and records nothing, so take no money yet.
 - **Another gateway**: implement `PaymentGateway`, register it with `TicketingServiceProvider::new().gateway(..)`, and send its webhooks to `Webhooks::receive`.
 
@@ -282,7 +317,7 @@ let order = order.cancel().await?;                                      // a com
 ```
 
 - **Each refund is a `Refund`**, in `order.refunds()`, with its `amount`, its `tickets()` and its `status`: `Refunded`, or `Pending` while the gateway retries. Its tickets are void and their stock back on sale, offered to the waitlist and uncounted from the buyer's limits, before the gateway is called.
-- **A ticket's share** is the order's total split by ticket, so refunding every ticket refunds the total, discount included. No order is refunded more than it paid: a share is capped at what's left, and an amount past it is `Error::RefundTooLarge`.
+- **A ticket's share** is its share of each of the order's lines, its price less its discount, plus its taxes and fees, split by laravel-currency's allocation, so refunding every ticket refunds the total to the cent, but the fees that aren't refundable. No order is refunded more than it paid: a share is capped at what's left, and an amount past it is `Error::RefundTooLarge`.
 - **The order follows its tickets**: it stays `Paid` while a ticket is valid, and its `refunded` says how much went back. Refunding its last ticket makes it `Refunding`, then `Refunded` once every refund reached the gateway.
 - **Stripe gets a partial refund** of each refund's amount, with an idempotency key of its own, `ticketing-refund-{id}`. A refund the gateway refuses keeps its error, and the sweeper sends it again with the same key.
 - **A ticket checked in** isn't refunded or cancelled (`Error::TicketsUsed`); `order.refund().tickets(..)` refunds the others.
@@ -349,6 +384,7 @@ The database is the only thing servers share, so any of them can serve any reque
 | Duplicate and out-of-order webhooks | the gateway and its event id as primary key, and status-guarded transitions; one that arrives too early is retried |
 | A ticket type changed while servers hold with the one they loaded | the stock update also matches its pool, seats and limits, so a stale copy takes nothing |
 | A checkout retried on another server after a crash | the order keeps the first try's `expires_at`, so every retry sends Stripe the same form under the same key |
+| A rate or a fee changed while servers check out | each order is priced from one read of its rates and fees, and its lines are written in the transaction that makes it |
 | Duplicate checkouts | `orders.hold_id` unique, `ticketing_idempotency_keys`, Stripe's `Idempotency-Key` |
 | Two gates, one ticket | `UPDATE ... WHERE checked_in_at IS NULL` |
 | Refunds of one ticket, or a refund and a scan | the order's row locked first, its tickets read `FOR UPDATE` and voided `WHERE status = 'valid' AND checked_in_at IS NULL` |
@@ -458,7 +494,7 @@ Open `http://localhost:8000`, sign in with a name, hold tickets, check out with 
 
 ## What isn't supported yet
 
-Several prices for one seat, such as an adult's and a child's; choosing the seats of a bundle, whose holds take the best side by side; and refunding part of a bundle.
+Several prices for one seat, such as an adult's and a child's; choosing the seats of a bundle, whose holds take the best side by side; refunding part of a bundle; and taxes by the buyer's country, such as EU VAT for buyers abroad, or rounded on the total rather than on each line.
 
 ## License
 

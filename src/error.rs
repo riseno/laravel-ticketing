@@ -222,6 +222,18 @@ pub enum Error {
     #[error("{bundle} can't be set up or held like that: {message}")]
     #[status(422)]
     InvalidBundle { bundle: String, message: String },
+    /// A tax rate can't be set up like that.
+    #[error("the tax rate {tax_rate} can't be set up like that: {message}")]
+    #[status(422)]
+    InvalidTaxRate { tax_rate: String, message: String },
+    /// A fee can't be set up, or charged, like that.
+    #[error("the fee {fee} can't be set up or charged like that: {message}")]
+    #[status(422)]
+    InvalidFee { fee: String, message: String },
+    /// A promo code can't be set up like that.
+    #[error("the promo code {code} can't be set up like that: {message}")]
+    #[status(422)]
+    InvalidPromoCode { code: String, message: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error(
         "the payment gateway failed: {0}; a checkout can be tried again, and the sweeper sends refunds and expiries again"
@@ -353,6 +365,15 @@ impl Error {
             }
             Self::InvalidBundle { bundle, message } => {
                 format!("{bundle} can't be set up or held like that: {message}.")
+            }
+            Self::InvalidTaxRate { tax_rate, message } => {
+                format!("The tax rate {tax_rate} can't be set up like that: {message}.")
+            }
+            Self::InvalidFee { fee, message } => {
+                format!("The fee {fee} can't be set up or charged like that: {message}.")
+            }
+            Self::InvalidPromoCode { code, message } => {
+                format!("The promo code {code} can't be set up like that: {message}.")
             }
             Self::Gateway(_) => {
                 "The payment provider couldn't be reached. Try again in a moment.".to_owned()
@@ -488,6 +509,9 @@ checks! {
     is_admission_used_up => AdmissionUsedUp,
     is_invalid_waiting_room => InvalidWaitingRoom,
     is_invalid_bundle => InvalidBundle,
+    is_invalid_tax_rate => InvalidTaxRate,
+    is_invalid_fee => InvalidFee,
+    is_invalid_promo_code => InvalidPromoCode,
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,
@@ -638,6 +662,18 @@ mod tests {
             Error::InvalidWaitingRoom { message: text() },
             Error::InvalidBundle {
                 bundle: "Weekend".into(),
+                message: text(),
+            },
+            Error::InvalidTaxRate {
+                tax_rate: "VAT".into(),
+                message: text(),
+            },
+            Error::InvalidFee {
+                fee: "Booking fee".into(),
+                message: text(),
+            },
+            Error::InvalidPromoCode {
+                code: "EARLY".into(),
                 message: text(),
             },
             Error::Gateway("card_declined".into()),

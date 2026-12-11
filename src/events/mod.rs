@@ -136,6 +136,13 @@ events! {
     OrderPaid {
         pub order_id: i64,
         pub user_id: Option<i64>,
+        /// The order's tickets at their prices, its promo code's discount, its taxes and its
+        /// fees, as [`Order`](crate::Order) has them.
+        pub subtotal: Money,
+        pub discount: Money,
+        pub tax: Money,
+        pub fees: Money,
+        /// What was paid.
         pub total: Money,
         /// Whether the payment came after its hold ran out, and the stock was still there.
         pub late: bool,
@@ -216,6 +223,9 @@ events! {
         pub order_id: i64,
         pub user_id: Option<i64>,
         pub amount: Money,
+        /// The tax and the booking fees in `amount`.
+        pub tax: Money,
+        pub fees: Money,
         /// The tickets it voided, none for a refund of money only.
         pub ticket_ids: Vec<i64>,
         /// `requested`, `payment_after_expiry` or `gateway`, for a refund made in the gateway's

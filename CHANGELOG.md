@@ -7,6 +7,15 @@
 - Discounts round down by `for_stripe`, and refund shares, a bundle's parts and its tickets' prices are split by `allocate_for_stripe`, which gives an odd cent to the first shares, where 0.1 gave it to the last.
 - A refund of an order's last tickets gives back what's left of the order, so one that 0.1 refunded in part still adds up to its total.
 - A migration, `0001_01_02_000008`, puts every stored currency code in capitals and rescales the amounts of ISK, UGX, UYI, MGA, CLF, UYW, IQD and LYD, in the money columns, the seats' own prices, the promo codes' amounts off, and the events and webhooks still to be handled. It stops at a currency laravel-currency doesn't know, and says how to define it.
+- Taxes: `event.tax_rates()` and `ticket_type.tax_rates()` create `TaxRate`s, such as `.name("VAT").percent("20")`, in the prices unless `.inclusive(false)` adds them at checkout. A ticket type with rates of its own is taxed by those instead of its event's; several rates on one ticket type are each a percentage of the same price; a zero-rated or exempt type has a rate of `"0"`.
+- Booking fees: `event.fees()` creates `Fee`s of `.amount(money)` a ticket, or with `.per_order(true)` an order, or a `.percent("2.5")` of the tickets after their discount; `.taxed(true)` taxes one as its tickets are, `.absorbed(true)` records it without charging the buyer, and `.refundable(false)` keeps it out of refunds of tickets.
+- **Breaking:** orders have `tax` and `fees`, and `total` adds the fees and the taxes added at checkout to the subtotal less the discount. Each order keeps its `OrderLine`s (`order.lines()`): its tickets, seats or bundle with a line for each ticket type in it, and the discount, taxes and fees on them, priced at checkout with the rates and fees in force then. Each tax is rounded half up, once, on its own line, to an amount Stripe takes.
+- A promo code comes off the tickets before tax: off the price with tax for a rate in the prices, off the price before tax for one added at checkout. **Breaking:** `.amount_off(..)` takes `Money`, in the currency of the event's ticket types, and `amount_off()` reads it.
+- Stripe Checkout gets a line item for each ticket, seat or bundle line after its discount, each fee the buyer pays and each tax rate added at checkout, with the computed tax, which come to the order's total; `CheckoutRequest` has the order's `lines`.
+- **Breaking:** a ticket's refund is its share of each of the order's lines, so of the tax and fees with its price, and `Refund` has the `tax` and `fees` in it. `order.refund()` and refunds of tickets leave out fees that aren't refundable, and `.amount(..)` may give back money of an order whose tickets were all refunded.
+- **Breaking:** `OrderPaid` carries `subtotal`, `discount`, `tax` and `fees` beside `total`, and `RefundIssued` the `tax` and `fees` in its `amount`.
+- New refusals: `InvalidTaxRate`, `InvalidFee`, `InvalidPromoCode`.
+- A migration, `0001_01_02_000009`, adds `ticketing_tax_rates`, `ticketing_fees` and `ticketing_order_lines`, the orders' and refunds' `tax` and `fees`, and promo codes' `amount_off_currency`. Orders made before have a line of what they cost and one of their discount, and no tax or fee.
 
 ## Upgrading from 0.1
 
@@ -60,6 +69,25 @@ gateway.partly_refunded_webhook(&session, order.total);
 - the outbox's events not published yet and the webhooks not handled yet, whose money is rescaled and in capitals. Published events and handled webhooks are history the package doesn't read again, and stay as 0.1 wrote them.
 
 An amount of ISK, UGX or UYI that isn't whole units, which only a price set so or a 0.1.0 discount could make, goes to the nearest unit. A currency laravel-currency doesn't know stops the migration with an error that names the table and the code, and says to define it; nothing is changed until it runs again.
+
+**Taxes and fees.** An order made after the upgrade is priced with the event's tax rates and fees, and one made before keeps what it cost, with a line of it and one of its discount, and no tax or fee:
+
+- `order.total` is `subtotal` less `discount`, plus `fees` and the taxes added at checkout. An event without rates or fees sells at the same totals as before.
+- A promo code's amount off takes money, in the currency of the event's ticket types; the migration gives each code its event's currency when the event's ticket types have one, and a code left without takes its amount off in the order's currency, as before:
+
+```rust
+// 0.1
+concert.promo_codes().create().code("FRIENDS").amount_off(1000).await?;
+let off = code.amount_off; // Option<i64>
+
+// 0.2
+concert.promo_codes().create().code("FRIENDS").amount_off(Money::of("10.00", "USD")?).await?;
+let off = code.amount_off(); // Option<Money>
+```
+
+- A ticket's refund is its share of each of the order's lines, its price and its share of the discount, tax and fees, each split by `allocate_for_stripe`. A fee created `.refundable(false)` stays out of it.
+- Stripe Checkout shows a line item for each line of the order, so a session for seats has a line a seat, and one with a discount shows the tickets at their price less it, where 0.1 sent one line of the total.
+- `OrderPaid` carries `subtotal`, `discount`, `tax` and `fees`, and `RefundIssued` `tax` and `fees`; the migration adds them to the events still to be published, with no tax or fee.
 
 **In events.** Their money is laravel-currency's, so a listener reads `paid.total.amount` in ISO's units. The outbox's waiting events are migrated with the rest. A queued listener's job that 0.1 pushed carries 0.1's amounts, and the queue restores the event through `Money`'s own deserializer, which reads the lowercase code but can't tell 0.1's units from 0.2's, so such a job of the eight currencies above would be off by 10 or 100. That's why the queue empties first: the application's queue isn't the package's to rewrite.
 

@@ -7,7 +7,7 @@ use crate::database::clock;
 use crate::models::hold;
 use crate::models::order::{self, ORDERS, OrderStatus};
 use crate::payments::{self, CheckoutRequest, OFFLINE, Settled};
-use crate::{Bundle, Error, Hold, Money, Order, PromoCode, TicketType, TicketingConfig};
+use crate::{Bundle, Error, Hold, Order, PromoCode, TicketType, TicketingConfig};
 
 const KEYS: &str = "ticketing_idempotency_keys";
 
@@ -172,6 +172,7 @@ impl<'a> Checkout<'a> {
                 cancel_url: urls.cancel.clone(),
                 idempotency_key: format!("ticketing-order-{}-checkout", order.id),
                 expires_at: hold.expires_at,
+                lines: order.lines().get().await?,
                 order: order.clone(),
             })
             .await?;
@@ -228,24 +229,11 @@ impl<'a> Checkout<'a> {
             Some(order) => order,
             None => {
                 hold::live(hold.id).await??;
-                let (quantity, subtotal) = hold.whole().await?;
-                let (discount, promo) = match &self.promo {
-                    Some(code) => {
-                        let promo = PromoCode::claim(hold.event_id, code).await?;
-                        (promo.discount(&subtotal), Some(promo.id))
-                    }
-                    None => (Money::zero(subtotal.currency)?, None),
+                let promo = match &self.promo {
+                    Some(code) => Some(PromoCode::claim(hold.event_id, code).await?),
+                    None => None,
                 };
-                order::create(
-                    hold,
-                    quantity,
-                    self.email.as_deref(),
-                    &subtotal,
-                    &discount,
-                    promo,
-                    gateway,
-                )
-                .await?
+                order::create(hold, self.email.as_deref(), promo.as_ref(), gateway).await?
             }
         };
         if let Some(key) = key {

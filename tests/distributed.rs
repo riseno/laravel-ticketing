@@ -4282,3 +4282,208 @@ async fn holds_on_three_servers_with_a_ticket_type_loaded_before_it_joined_a_ful
         })
         .await;
 }
+
+/// A concert of `capacity` at $49 with 10% of sales tax added at checkout, a $2 booking fee a
+/// ticket, and a $3 service fee an order, taxed and not refundable.
+async fn taxed_concert(capacity: i64) -> (Event, TicketType, TaxRate) {
+    let (concert, ga) = concert(capacity).await;
+    let rate = (concert.tax_rates().create())
+        .name("Sales tax")
+        .percent("10")
+        .inclusive(false)
+        .await
+        .unwrap();
+    (concert.fees().create())
+        .name("Booking fee")
+        .amount(usd(200))
+        .await
+        .unwrap();
+    (concert.fees().create())
+        .name("Service fee")
+        .amount(usd(300))
+        .per_order(true)
+        .taxed(true)
+        .refundable(false)
+        .await
+        .unwrap();
+    (concert, ga, rate)
+}
+
+/// Whether the order's totals are what its lines add up to.
+async fn adds_up(order: &Order) -> bool {
+    let lines = order.lines().get().await.unwrap();
+    let sum = |kept: &dyn Fn(&laravel_ticketing::OrderLine) -> bool| -> i64 {
+        lines
+            .iter()
+            .filter(|line| kept(line))
+            .map(|line| line.amount.amount)
+            .sum()
+    };
+    use laravel_ticketing::LineKind::{Discount, Fee, Tax};
+    sum(&|line| line.counts()) == order.total.amount
+        && sum(&|line| line.kind == Tax) == order.tax.amount
+        && sum(&|line| line.kind == Fee && line.counts()) == order.fees.amount
+        && -sum(&|line| line.kind == Discount) == order.discount.amount
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_hold_checked_out_on_three_servers_at_once_is_one_order_priced_once() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let hold = cluster
+            .on(0, async || {
+                let (concert, ga, _rate) = taxed_concert(10).await;
+                (concert.promo_codes().create())
+                    .code("EARLY")
+                    .percent_off(10)
+                    .max_uses(1)
+                    .await
+                    .unwrap();
+                Arc::new(ga.hold(3).await.unwrap())
+            })
+            .await;
+        let orders = race(&cluster, 6, |_| {
+            let hold = Arc::clone(&hold);
+            Box::pin(async move {
+                let checkout = hold.checkout().with_promo("EARLY").await;
+                checkout.map(|checkout| checkout.order.id).unwrap()
+            })
+        })
+        .await;
+        assert!(orders.iter().all(|order| *order == orders[0]), "{orders:?}");
+        cluster
+            .on(1, async || {
+                let order = Order::find_or_fail(orders[0]).await.unwrap();
+                // Tickets, their discount and tax, two fees, and the service fee's tax, once...
+                let numbers = order.lines().pluck(laravel_ticketing::OrderLine::number);
+                assert_eq!(numbers.await.unwrap(), [1, 2, 3, 4, 5, 6]);
+                assert_eq!(
+                    (
+                        order.subtotal,
+                        order.discount,
+                        order.tax,
+                        order.fees,
+                        order.total
+                    ),
+                    (
+                        usd(14_700),
+                        usd(1470),
+                        usd(1323 + 30),
+                        usd(900),
+                        usd(15_483)
+                    )
+                );
+                assert!(adds_up(&order).await);
+                let promo = PromoCode::first_where(PromoCode::event_id.eq(order.event_id));
+                assert_eq!(promo.await.unwrap().unwrap().uses, 1);
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taxed_orders_tickets_refunded_on_three_servers_give_back_all_but_the_fees_kept() {
+    let cluster = cluster(3).await;
+    for _ in 0..5 {
+        let (order, tickets) = cluster
+            .on(0, async || {
+                let (_concert, ga, _rate) = taxed_concert(10).await;
+                let hold = ga.hold(6).await.unwrap();
+                let order = common::buy(&cluster, &hold).await.order;
+                let tickets = order.tickets().order_by(Ticket::number).get().await;
+                (order, Arc::new(tickets.unwrap()))
+            })
+            .await;
+        // Each ticket refunded once, though asked for by servers racing for half of them twice...
+        let refunds = race(&cluster, 9, |i| {
+            let tickets = Arc::clone(&tickets);
+            Box::pin(async move { tickets[i % 6].refund().await })
+        })
+        .await;
+        let refused: Vec<_> = refunds
+            .iter()
+            .filter_map(|refund| refund.as_ref().err())
+            .collect();
+        // A ticket refunded already, or an order refunded already once its last went...
+        let void = |error: &&laravel::Error| error.is_ticket_void() || error.is_order_not_paid();
+        assert!(
+            refused.len() == 3 && refused.iter().all(void),
+            "{refused:?}"
+        );
+        let refunds: Vec<Refund> = refunds.into_iter().filter_map(Result::ok).collect();
+        let sum = |part: fn(&Refund) -> Money| Money::sum(refunds.iter().map(part)).unwrap();
+        // ...gives back the total, but the service fee and its tax, to the cent.
+        assert_eq!(order.total, usd(29_400 + 2970 + 1200 + 300));
+        assert_eq!(sum(|refund| refund.amount), usd(29_400 + 2940 + 1200));
+        assert_eq!(sum(|refund| refund.tax), usd(2940));
+        assert_eq!(sum(|refund| refund.fees), usd(1200));
+        cluster
+            .on(2, async || {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                assert_eq!(
+                    (order.status, order.refunded),
+                    (OrderStatus::Refunded, usd(33_540))
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orders_checked_out_on_servers_while_staff_change_the_rate_each_have_one_rate() {
+    let cluster = cluster(3).await;
+    let (rate, holds) = cluster
+        .on(0, async || {
+            let (_concert, ga, rate) = taxed_concert(40).await;
+            let mut holds = Vec::new();
+            for _ in 0..40 {
+                holds.push(ga.hold(1).await.unwrap());
+            }
+            (rate, Arc::new(holds))
+        })
+        .await;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let staff = {
+        let (app, done) = (cluster.apps[0].clone(), Arc::clone(&done));
+        tokio::spawn(async move {
+            app.scope(async || {
+                let mut rate = rate;
+                for percent in ["20", "10"].iter().cycle() {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    rate.update().percent(*percent).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+        })
+    };
+    let orders = race(&cluster, 40, |i| {
+        let holds = Arc::clone(&holds);
+        Box::pin(async move { holds[i].checkout().await.unwrap().order })
+    })
+    .await;
+    done.store(true, Ordering::Relaxed);
+    staff.await.unwrap();
+    cluster
+        .on(1, async || {
+            for order in &orders {
+                let taxes: Vec<String> = (order.lines().get().await.unwrap().into_iter())
+                    .filter_map(|line| {
+                        line.percent
+                            .filter(|_| line.kind == laravel_ticketing::LineKind::Tax)
+                    })
+                    .collect();
+                assert!(taxes.len() == 2 && taxes[0] == taxes[1], "{taxes:?}");
+                let total = if taxes[0] == "20" {
+                    4900 + 980 + 200 + 300 + 60
+                } else {
+                    4900 + 490 + 200 + 300 + 30
+                };
+                assert_eq!(order.total, usd(total), "{taxes:?}");
+                assert!(adds_up(order).await);
+            }
+        })
+        .await;
+}

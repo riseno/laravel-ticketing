@@ -9,7 +9,7 @@ use laravel::event;
 use laravel::testing::prelude::*;
 use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
-    Currency, HoldRecord, OrderPaid, OrderStatus, Outbox, RefundIssued, testing,
+    Currency, HoldRecord, LineKind, OrderPaid, OrderStatus, Outbox, RefundIssued, testing,
 };
 use laravel_ticketing_0_1 as old;
 
@@ -248,9 +248,9 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
                     .await
                     .unwrap()
                     .unwrap()
-                    .amount_off
+                    .amount_off()
             };
-            assert_eq!(off(ga.event_id).await, Some(500));
+            assert_eq!(off(ga.event_id).await, Some(isk(500)));
             let reserved = TicketType::find_or_fail(made.reserved).await.unwrap();
             let mut seats: Vec<(Option<i64>, Option<i64>)> = (reserved.seats().get())
                 .await
@@ -283,6 +283,53 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
             );
             let refund = order.refunds().first().await.unwrap().unwrap();
             assert_eq!(refund.amount, isk(4_833));
+            assert_eq!((refund.tax, refund.fees), (isk(0), isk(0)));
+
+            // An order 0.2 didn't price has a line of what it cost, one of its discount under
+            // it, and no tax or fee...
+            assert_eq!((order.tax, order.fees), (isk(0), isk(0)));
+            let lines: Vec<(LineKind, String, Option<i64>, i64, Money, Money)> =
+                (order.lines().get().await.unwrap().into_iter())
+                    .map(|line| {
+                        (
+                            line.kind,
+                            line.description,
+                            line.parent,
+                            line.quantity,
+                            line.unit_price,
+                            line.amount,
+                        )
+                    })
+                    .collect();
+            assert_eq!(
+                lines,
+                [
+                    (
+                        LineKind::Ticket,
+                        "General admission".into(),
+                        None,
+                        3,
+                        isk(5_000),
+                        isk(15_000)
+                    ),
+                    (
+                        LineKind::Discount,
+                        "FRIENDS".into(),
+                        Some(1),
+                        1,
+                        isk(-500),
+                        isk(-500)
+                    ),
+                ]
+            );
+            let bundle = Order::find_or_fail(made.bundled).await.unwrap();
+            let lines = bundle.lines().get().await.unwrap();
+            assert!(
+                lines.len() == 1
+                    && (lines[0].kind, lines[0].quantity, lines[0].amount)
+                        == (LineKind::Bundle, 1, isk(9_000)),
+                "{lines:?}"
+            );
             let tickets = order
                 .tickets()
                 .order_by(Ticket::number)
@@ -306,6 +353,7 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
             ] {
                 let order = Order::find_or_fail(order).await.unwrap();
                 assert_eq!(order.total, total);
+                let amount_off = Money::of_minor(amount_off, total.currency).unwrap();
                 assert_eq!(off(order.event_id).await, Some(amount_off), "{total}");
             }
 
@@ -313,13 +361,21 @@ async fn money_0_1_kept_in_stripes_units_is_in_iso_units_after_the_upgrade() {
             let events = event::fake();
             Outbox::publish().await.unwrap();
             events.assert_dispatched_where::<OrderPaid>(|paid| {
-                paid.order_id == made.partly_refunded && paid.total == isk(14_500)
+                paid.order_id == made.partly_refunded
+                    && (
+                        paid.subtotal,
+                        paid.discount,
+                        paid.tax,
+                        paid.fees,
+                        paid.total,
+                    ) == (isk(15_000), isk(500), isk(0), isk(0), isk(14_500))
             });
             events.assert_dispatched_where::<OrderPaid>(|paid| {
                 paid.order_id == made.ariary && paid.total == Money::of(10_000, "MGA").unwrap()
             });
             events.assert_dispatched_where::<RefundIssued>(|issued| {
-                issued.order_id == made.partly_refunded && issued.amount == isk(4_833)
+                issued.order_id == made.partly_refunded
+                    && (issued.amount, issued.tax, issued.fees) == (isk(4_833), isk(0), isk(0))
             });
 
             // ...and the order 0.1.1 refunded a ticket of is refunded to its last króna, though

@@ -365,13 +365,23 @@ pub(crate) struct Sold {
 
 /// The hold's sold seats, in seat order, to number its tickets by.
 pub(crate) async fn sold(hold: i64) -> laravel::Result<Vec<Sold>> {
+    of(hold)
+        .filter(col("es.status").eq(SeatStatus::Sold))
+        .get()
+        .await
+}
+
+/// The seats the hold has, or had last, in seat order, to price its order by.
+pub(crate) async fn priced(hold: i64) -> laravel::Result<Vec<Sold>> {
+    of(hold).get().await
+}
+
+fn of(hold: i64) -> db::Builder {
     db::table("ticketing_event_seats as es")
         .join("ticketing_seats as s", col("s.id").eq(col("es.seat_id")))
         .select(["es.seat_id", "s.label", "es.held_price"])
-        .filter(col("es.hold_id").eq(hold) & col("es.status").eq(SeatStatus::Sold))
+        .filter(col("es.hold_id").eq(hold))
         .order_by("s.section_id")
         .order_by("s.row_index")
         .order_by("s.position")
-        .get()
-        .await
 }

@@ -1,5 +1,6 @@
 pub(crate) mod batcher;
 pub(crate) mod checkout;
+pub(crate) mod pricing;
 pub(crate) mod seat_map;
 pub(crate) mod tickets;
 pub(crate) mod waiting_room;

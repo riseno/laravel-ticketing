@@ -8,7 +8,7 @@ use crate::models::{
     HoldRecord, HoldStatus, Order, OrderStatus, PromoCode, Refund, RefundStatus, TicketStatus,
     TicketType, WaitlistEntry, WaitlistStatus, hold, order, refund, ticket,
 };
-use crate::services::waiting_room;
+use crate::services::{pricing, waiting_room};
 use crate::{Error, Money};
 
 /// What settling a payment did.
@@ -74,7 +74,7 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                     .await?;
                 refund::create(
                     &order,
-                    order.total.amount,
+                    pricing::proportion(&order, order.total.amount),
                     0,
                     "payment_after_expiry",
                     RefundStatus::Pending,
@@ -120,6 +120,10 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         id: outbox::id(),
         order_id: order.id,
         user_id: order.user_id,
+        subtotal: order.subtotal,
+        discount: order.discount,
+        tax: order.tax,
+        fees: order.fees,
         total: order.total,
         late,
     })
@@ -207,7 +211,7 @@ pub(crate) async fn refunded(
     };
     let refund = refund::create(
         &order,
-        extra,
+        pricing::proportion(&order, extra),
         voided as usize,
         "gateway",
         RefundStatus::Refunded,

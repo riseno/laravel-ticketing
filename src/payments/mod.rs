@@ -11,7 +11,7 @@ mod webhooks;
 use async_trait::async_trait;
 use laravel::time::Timestamp;
 
-use crate::{Money, Order};
+use crate::{Money, Order, OrderLine};
 
 pub use fake::{FakeGateway, FakeRefund, FakeSession};
 pub(crate) use settlement::{
@@ -92,6 +92,9 @@ pub struct CheckoutRequest {
     /// soon after as the gateway allows, so it can't be paid long after its tickets went back on
     /// sale.
     pub expires_at: Timestamp,
+    /// The order's lines, which its total adds up: its tickets, seats or bundles, their
+    /// discounts and taxes, and its fees, for a gateway that shows them.
+    pub lines: Vec<OrderLine>,
 }
 
 /// A checkout session a gateway opened.
