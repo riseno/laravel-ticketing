@@ -202,6 +202,9 @@ impl Seating {
             if self.every {
                 break;
             }
+            // ponytail: a type whose only block left is at the back still reads every seat, in a
+            // dozen pages at 20,000 seats, so its hold took 34.5 ms where 0.2.1's took 29.5 on
+            // PostgreSQL; find the blocks in SQL if a sale needs that faster.
             self.read_best(self.best.len().max(BEST)).await?;
         }
         let ticket_type = self.ticket_type.name.clone();
