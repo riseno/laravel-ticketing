@@ -1,11 +1,13 @@
+use std::collections::HashMap;
+
 use laravel::db::{self, col};
 use serde::Serialize;
 
-use crate::models::hold::{self, HoldRecord, HoldStatus};
+use crate::models::hold::{self, HoldStatus};
 use crate::models::ticket;
+use crate::models::waitlist_entry::ENTRIES;
 use crate::{
-    Event, EventSeat, Order, Pool, SeatStatus, Ticket, TicketType, TicketingError, WaitlistEntry,
-    WaitlistStatus, payments,
+    Event, EventSeat, Order, Pool, SeatStatus, TicketType, TicketingError, WaitlistStatus, payments,
 };
 
 /// The work that isn't any one model's: the sweeper and stats. A hold starts at its ticket type
@@ -38,16 +40,19 @@ impl Tickets {
     ///
     /// # Errors
     ///
-    /// Fails when the database can't be read or written. A gateway's failures are kept on their
-    /// rows for the next sweep.
+    /// Fails when the database can't be read. A gateway's failures are kept on their rows for
+    /// the next sweep, and an item that fails is logged, counted in [`Sweep::failed`] and left
+    /// for the next sweep, after the items behind it.
     pub async fn sweep() -> laravel::Result<Sweep> {
         let mut sweep = Sweep::default();
         for _ in 0..ROUNDS {
             let due = hold::due(BATCH).await?;
             let mut ended = 0;
             for id in &due {
-                if hold::end(*id, HoldStatus::Expired).await? {
-                    ended += 1;
+                match hold::end(*id, HoldStatus::Expired).await {
+                    Ok(true) => ended += 1,
+                    Ok(false) => {}
+                    Err(error) => sweep.fail(error, "hold", *id),
                 }
             }
             sweep.expired_holds += ended;
@@ -56,22 +61,29 @@ impl Tickets {
             }
         }
         for (gateway, id) in payments::due_webhooks(BATCH).await? {
-            if let Some(Ok(())) = payments::handle(&gateway, &id).await? {
-                sweep.webhooks += 1;
+            match payments::handle(&gateway, &id).await {
+                Ok(Some(Ok(()))) => sweep.webhooks += 1,
+                Ok(_) => {}
+                Err(error) => sweep.fail(error, "webhook", id),
             }
         }
         for id in payments::due_refunds(BATCH).await? {
-            if payments::refund(id).await? {
-                sweep.refunds += 1;
+            match payments::refund(id).await {
+                Ok(true) => sweep.refunds += 1,
+                Ok(false) => {}
+                Err(error) => sweep.fail(error, "refund", id),
             }
         }
         for id in ticket::unissued(BATCH).await? {
-            let order = Order::find_or_fail(id).await?;
-            match db::transaction_with_attempts(5, async |_| ticket::issue(&order).await).await {
+            let issued = async || {
+                let order = Order::find_or_fail(id).await?;
+                db::transaction_with_attempts(5, async |_| ticket::issue(&order).await).await
+            };
+            match issued().await {
                 Ok(_) => sweep.reissued += 1,
                 // Refunded or cancelled since it was read, so it has none to issue...
                 Err(error) if error.is_order_not_paid() => {}
-                Err(error) => return Err(error),
+                Err(error) => sweep.fail(error, "order", id),
             }
         }
         Ok(sweep)
@@ -91,36 +103,28 @@ impl Tickets {
     ///
     /// Fails when the database can't be read.
     pub async fn stats(event: &Event) -> laravel::Result<Vec<Stats>> {
+        let ticket_types = event.ticket_types().order_by(TicketType::id).get().await?;
+        let ids: Vec<i64> = ticket_types
+            .iter()
+            .map(|ticket_type| ticket_type.id)
+            .collect();
+        let checked_in =
+            per_type(ticket::TICKETS, &ids, col("checked_in_at").is_not_null()).await?;
+        let waiting = per_type(ENTRIES, &ids, col("status").eq(WaitlistStatus::Waiting)).await?;
+        let holds = per_type(hold::HOLDS, &ids, col("status").eq(HoldStatus::Active)).await?;
         let mut stats = Vec::new();
-        for ticket_type in event.ticket_types().order_by(TicketType::id).get().await? {
-            let checked_in = Ticket::query()
-                .filter(
-                    Ticket::ticket_type_id.eq(ticket_type.id) & Ticket::checked_in_at.is_not_null(),
-                )
-                .count()
-                .await?;
-            let waiting = WaitlistEntry::query()
-                .filter(WaitlistEntry::ticket_type_id.eq(ticket_type.id))
-                .filter(WaitlistEntry::status.eq(WaitlistStatus::Waiting))
-                .count()
-                .await?;
-            let holds = HoldRecord::query()
-                .filter(
-                    HoldRecord::ticket_type_id.eq(ticket_type.id)
-                        & HoldRecord::status.eq(HoldStatus::Active),
-                )
-                .count()
-                .await?;
+        for ticket_type in ticket_types {
+            let of = |counts: &HashMap<i64, u64>| counts.get(&ticket_type.id).copied().unwrap_or(0);
             stats.push(Stats {
-                name: ticket_type.name.clone(),
+                available: ticket_type.available(),
+                active_holds: of(&holds),
+                checked_in: of(&checked_in),
+                waiting: of(&waiting),
+                name: ticket_type.name,
                 pool: false,
                 capacity: ticket_type.capacity,
                 sold: ticket_type.sold,
                 held: ticket_type.held,
-                available: ticket_type.available(),
-                active_holds: holds,
-                checked_in,
-                waiting,
             });
         }
         for pool in event.pools().order_by(Pool::id).get().await? {
@@ -140,6 +144,24 @@ impl Tickets {
     }
 }
 
+/// The rows of `table` that match `matching`, counted by ticket type, of those of `ids`.
+async fn per_type(
+    table: &str,
+    ids: &[i64],
+    matching: db::Condition,
+) -> laravel::Result<HashMap<i64, u64>> {
+    let counts: Vec<(i64, i64)> = db::table(table)
+        .select(("ticket_type_id", col("id").count().alias("count")))
+        .filter(col("ticket_type_id").is_in(ids) & matching)
+        .group_by(["ticket_type_id"])
+        .get()
+        .await?;
+    Ok(counts
+        .into_iter()
+        .map(|(id, count)| (id, count.unsigned_abs()))
+        .collect())
+}
+
 /// How many holds the sweeper expires per round, and rounds per sweep.
 const BATCH: u64 = 100;
 const ROUNDS: usize = 50;
@@ -156,6 +178,16 @@ pub struct Sweep {
     pub refunds: u64,
     /// Paid orders whose missing tickets were issued now.
     pub reissued: u64,
+    /// Holds, webhooks, refunds and orders that failed now, each logged and left for the next
+    /// sweep.
+    pub failed: u64,
+}
+
+impl Sweep {
+    fn fail(&mut self, error: laravel::Error, item: &'static str, id: impl std::fmt::Display) {
+        tracing::warn!(item, id = %id, %error, "The sweeper couldn't handle an item yet");
+        self.failed += 1;
+    }
 }
 
 /// A ticket type's or pool's stock, for [`Tickets::stats`].

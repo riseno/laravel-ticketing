@@ -4,7 +4,7 @@ use laravel::time::Timestamp;
 
 use laravel_currency::Currency;
 
-use crate::database::{clock, stock};
+use crate::database::{clock, latest, stock};
 use crate::models::order::ORDERS;
 use crate::{
     Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, QuoteRequest,
@@ -25,7 +25,8 @@ use crate::{
 /// [`Error::InvalidPromoCode`]. Its pool, and whether it has seats, stay while it has tickets
 /// held or sold, as they give their stock back to them: an update of either is refused with
 /// [`Error::TicketTypeInUse`]. One with orders, its own or a bundle's, can't be deleted:
-/// `delete` fails with [`Error::NotDeletable`].
+/// `delete` fails with [`Error::NotDeletable`]. Its `deleting` hook deletes it, in the transaction
+/// that checks, so `TicketType::destroy` counts none, though `Deleted` still fires.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -226,20 +227,34 @@ impl TicketType {
     ///
     /// Fails when the database can't be read.
     pub async fn current_price(&self) -> laravel::Result<Option<Money>> {
-        let tiers = self.price_tiers();
-        if !tiers.exists().await? {
-            return Ok(Some(self.price));
-        }
         let now = clock::now()?;
-        let on = tiers
-            .filter(col("starts_at").is_null() | col("starts_at").le(now.clone()))
-            .filter(col("ends_at").is_null() | col("ends_at").gt(now))
-            .order_by(db::raw!("starts_at IS NULL"))
-            .order_by(PriceTier::starts_at.desc())
-            .order_by(PriceTier::id.desc())
+        let tiers = || db::table("ticketing_price_tiers").filter(col("ticket_type_id").eq(self.id));
+        let on = |column: &str| {
+            (tiers().select([column]))
+                .filter(col("starts_at").is_null() | col("starts_at").le(now.clone()))
+                .filter(col("ends_at").is_null() | col("ends_at").gt(now.clone()))
+                .order_by(db::raw!("starts_at IS NULL"))
+                .order_by(col("starts_at").desc())
+                .order_by(col("id").desc())
+                .limit(1)
+        };
+        // One read: whether it has tiers, and the price of the one on...
+        let read: Option<(i64, Option<i64>, Option<String>)> = db::table(stock::TYPES)
+            .select([
+                tiers().select([col("id").count()]).alias("tiers"),
+                on("price_amount").alias("amount"),
+                on("price_currency").alias("currency"),
+            ])
+            .filter(col("id").eq(self.id))
             .first()
             .await?;
-        Ok(on.map(|tier| tier.price))
+        Ok(match read {
+            Some((tiers, amount, currency)) if tiers > 0 => match (amount, currency) {
+                (Some(amount), Some(currency)) => Some(Money::of_minor(amount, currency.as_str())?),
+                _ => None,
+            },
+            _ => Some(self.price),
+        })
     }
 
     /// The waitlist for this ticket type, which offers stock that comes back to the people on
@@ -316,13 +331,20 @@ impl Hooks for TicketType {
         let ordered = db::table(ORDERS).filter(db::raw!(
             "hold_id IN (SELECT COALESCE(bundle_hold_id, id) FROM ticketing_holds WHERE ticket_type_id = {id})"
         ));
-        if ordered.exists().await? {
-            return Err(Error::NotDeletable {
-                name: self.name.clone(),
+        // ...and its foreign keys only the first part's ticket type, so it's the event's row that's
+        // locked, as deleting the event locks it.
+        db::transaction_with_attempts(5, async |_| {
+            crate::models::event::lock(self.event_id).await?;
+            if latest(ordered.clone())?.exists().await? {
+                return Err(Error::NotDeletable {
+                    name: self.name.clone(),
+                }
+                .into());
             }
-            .into());
-        }
-        Ok(())
+            Self::query().filter(Self::id.eq(id)).delete().await?;
+            Ok(())
+        })
+        .await
     }
 }
 

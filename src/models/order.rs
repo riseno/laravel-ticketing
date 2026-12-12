@@ -258,16 +258,20 @@ impl Order {
             .await?
             .parts()
             .await?;
-        let mut returned_before = Vec::with_capacity(parts.len());
-        for part in &parts {
-            let returned = ticket_rows
-                .clone()
-                .filter(col("order_id").eq(self.id) & col("status").ne(TicketStatus::Valid))
-                .filter(col("ticket_type_id").eq(part.ticket_type_id))
-                .count()
-                .await?;
-            returned_before.push(i64::try_from(returned).unwrap_or(i64::MAX));
-        }
+        let returned: Vec<(i64, i64)> = ticket_rows
+            .clone()
+            .select(("ticket_type_id", col("id").count().alias("count")))
+            .filter(col("order_id").eq(self.id) & col("status").ne(TicketStatus::Valid))
+            .group_by(["ticket_type_id"])
+            .get()
+            .await?;
+        let returned_before: Vec<i64> = (parts.iter())
+            .map(|part| {
+                (returned.iter())
+                    .find(|(ticket_type, _)| *ticket_type == part.ticket_type_id)
+                    .map_or(0, |(_, count)| *count)
+            })
+            .collect();
         let ids: Vec<i64> = tickets.iter().map(|ticket| ticket.id).collect();
         if !ids.is_empty() {
             ticket_rows

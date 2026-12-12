@@ -3816,10 +3816,11 @@ async fn load() {
         let failed: usize = reports.iter().map(|report| report.failed).sum();
         let attempts: usize = reports.iter().map(|report| report.attempts).sum();
         println!(
-            "load: 3 servers, {}, batching {}: {attempts} holds tried for {tickets} tickets in {seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+            "load: 3 servers, {}, batching {}: {attempts} holds tried for {tickets} tickets in {seconds:.2}s, {:.0} tried/s, {held} held, {:.0} held/s, {failed} failed",
             if seated { "seated" } else { "standing" },
             if batching { "on" } else { "off" },
-            attempts as f64 / seconds
+            attempts as f64 / seconds,
+            held as f64 / seconds
         );
         assert_eq!(
             held,
@@ -4061,7 +4062,7 @@ async fn rush_of_buyers(tickets: i64, buyers: usize, sale: Sale, batching: bool,
         .filter(|outcome| **outcome == Err(false))
         .count();
     println!(
-        "load: 3 servers, {}, batching {}, {}{queue}: {buyers} holds tried for {tickets} {} in {hold_seconds:.2}s, {:.0} holds/s, {held} held, {failed} failed",
+        "load: 3 servers, {}, batching {}, {}{queue}: {buyers} holds tried for {tickets} {} in {hold_seconds:.2}s, {:.0} tried/s, {held} held, {:.0} held/s, {failed} failed",
         match sale {
             Sale::Standing => "standing",
             Sale::Seated => "seated",
@@ -4079,6 +4080,7 @@ async fn rush_of_buyers(tickets: i64, buyers: usize, sale: Sale, batching: bool,
             "tickets"
         },
         rate(hold_seconds),
+        held as f64 / hold_seconds,
     );
     assert_eq!(
         held as i64,
@@ -4558,4 +4560,122 @@ async fn an_order_checked_out_while_staff_move_its_rate_to_the_event_has_one_rat
             assert!(adds_up(&order).await);
         })
         .await;
+}
+
+/// What `delete` on server 0 and an order for `hold` on server 1, its checkout or else a cash
+/// payment, return, with the delete stopped for a moment before its `delete from {table}`, once it
+/// has checked for orders, and the order made meanwhile.
+async fn order_while_deleting(
+    cluster: &Cluster,
+    table: &'static str,
+    hold: Hold,
+    checkout: bool,
+    delete: impl Future<Output = laravel::Result<()>> + Send + 'static,
+) -> (laravel::Result<()>, laravel::Result<i64>) {
+    let checked = Arc::new(tokio::sync::Notify::new());
+    let stopping = Arc::new(AtomicBool::new(true));
+    cluster
+        .on(0, async || {
+            let (checked, stopping) = (Arc::clone(&checked), Arc::clone(&stopping));
+            db::manager().before_executing(move |query| {
+                let sql = query.sql.to_lowercase().replace(['`', '"'], "");
+                if sql.starts_with(&format!("delete from {table} "))
+                    && stopping.swap(false, Ordering::SeqCst)
+                {
+                    checked.notify_one();
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Ok(())
+            });
+        })
+        .await;
+    let app = cluster.apps[0].clone();
+    let deleting = tokio::spawn(async move { app.scope(async || delete.await).await });
+    checked.notified().await;
+    let ordered = cluster
+        .on(1, async || {
+            if checkout {
+                hold.checkout().await.map(|session| session.order.id)
+            } else {
+                hold.pay(Payment::offline("cash"))
+                    .await
+                    .map(|paid| paid.order().id)
+            }
+        })
+        .await;
+    let deleted = deleting.await.expect("the delete panicked");
+    (deleted, ordered)
+}
+
+/// Whether `deleted` is the delete refused for the event's orders.
+fn refused(deleted: &laravel::Result<()>) -> bool {
+    deleted
+        .as_ref()
+        .is_err_and(|error| matches!(Error::from_laravel(error), Some(Error::NotDeletable { .. })))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_made_as_its_event_or_a_bundles_ticket_type_is_deleted_stops_the_delete_or_misses_it()
+ {
+    for checkout in [false, true] {
+        // The event deleted and its hold with it, or the event kept for the order...
+        let cluster = common::cluster(2).await;
+        let (concert, ga) = cluster.on(0, async || concert(10).await).await;
+        let hold = cluster.on(1, async || ga.hold(2).await.unwrap()).await;
+        let id = concert.id;
+        let (deleted, ordered) =
+            order_while_deleting(&cluster, "ticketing_events", hold, checkout, async move {
+                concert.delete().await
+            })
+            .await;
+        assert!(
+            (deleted.is_ok() && ordered.is_err()) || (refused(&deleted) && ordered.is_ok()),
+            "{deleted:?}, {ordered:?}"
+        );
+        cluster
+            .on(0, async || {
+                let orders = Order::query().filter(Order::event_id.eq(id)).count();
+                let kept = Event::find(id).await.unwrap().is_some();
+                assert_eq!(
+                    (kept, orders.await.unwrap()),
+                    (ordered.is_ok(), u64::from(ordered.is_ok()))
+                );
+            })
+            .await;
+
+        // ...and a bundle's part deleted from the bundle, or kept for the order: a bundle's order
+        // is its first part's, which the part deleted isn't, but its order lines name each part's.
+        let cluster = common::cluster(2).await;
+        let (weekend, sunday) = cluster
+            .on(0, async || {
+                let (_festival, weekend, [_saturday, sunday, _parking]) =
+                    common::weekend(10, 10).await;
+                (weekend, sunday)
+            })
+            .await;
+        let hold = cluster.on(1, async || weekend.hold(1).await.unwrap()).await;
+        let id = sunday.id;
+        let (deleted, ordered) = order_while_deleting(
+            &cluster,
+            "ticketing_ticket_types",
+            hold,
+            checkout,
+            async move { sunday.delete().await },
+        )
+        .await;
+        assert!(
+            deleted.is_ok() || (refused(&deleted) && ordered.is_ok()),
+            "{deleted:?}, {ordered:?}"
+        );
+        cluster
+            .on(0, async || {
+                let kept = TicketType::find(id).await.unwrap().is_some();
+                let lines = db::table("ticketing_order_lines").filter(col("ticket_type_id").eq(id));
+                assert!(
+                    kept || lines.count().await.unwrap() == 0,
+                    "{deleted:?}, {ordered:?}"
+                );
+            })
+            .await;
+    }
 }

@@ -285,6 +285,7 @@ impl Hold {
             payments::gateway().await?.expire_checkout(&order).await?;
         }
         let paid = db::transaction_with_attempts(5, async |_| {
+            crate::models::event::share(self.record.event_id).await?;
             lock(id).await?;
             let order = Order::for_hold(&self.record, &payment.gateway).await?;
             payments::settle(order, &payment).await
@@ -1327,9 +1328,21 @@ pub(crate) async fn lock(id: i64) -> laravel::Result<()> {
 /// The ticket types of a hold's parts, in the caller's transaction, with their rows locked first
 /// for several, as [`Stock::lock_all`] locks them.
 pub(crate) async fn ticket_types(parts: &[HoldRecord]) -> laravel::Result<Vec<TicketType>> {
+    let ids: Vec<i64> = parts.iter().map(|part| part.ticket_type_id).collect();
+    let read = TicketType::query()
+        .filter(TicketType::id.is_in(ids))
+        .get()
+        .await?;
     let mut ticket_types = Vec::with_capacity(parts.len());
     for part in parts {
-        ticket_types.push(TicketType::find_or_fail(part.ticket_type_id).await?);
+        match read
+            .iter()
+            .find(|ticket_type| ticket_type.id == part.ticket_type_id)
+        {
+            Some(ticket_type) => ticket_types.push(ticket_type.clone()),
+            // Gone, so it fails as it did...
+            None => ticket_types.push(TicketType::find_or_fail(part.ticket_type_id).await?),
+        }
     }
     if ticket_types.len() > 1 {
         let stocks: Vec<Stock> = ticket_types.iter().map(Stock::of).collect();

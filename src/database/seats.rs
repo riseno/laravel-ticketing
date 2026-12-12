@@ -13,7 +13,7 @@ use crate::{Error, SeatStatus, TicketType};
 
 pub(crate) const EVENT_SEATS: &str = "ticketing_event_seats";
 
-/// The fewest seats a batch reads to pick the best from, before it reads them all.
+/// The fewest seats a batch reads to pick the best from, before it reads more.
 const BEST: usize = 16;
 
 /// A seat on sale, with what picking it needs to know.
@@ -106,23 +106,28 @@ impl Seating {
                 .unwrap_or(usize::MAX)
                 .saturating_mul(8)
                 .max(BEST);
-            seating.read_best(Some(limit)).await?;
+            seating.read_best(limit).await?;
         }
         Ok(seating)
     }
 
-    /// Read the best seats on sale, up to `limit`, or all of them.
-    async fn read_best(&mut self, limit: Option<usize>) -> laravel::Result<()> {
+    /// Read up to `limit` more of the best seats on sale, the next best after those read.
+    async fn read_best(&mut self, limit: usize) -> laravel::Result<()> {
         let mut query = places()
             .filter(col("es.ticket_type_id").eq(self.ticket_type.id))
             .filter(col("es.status").eq(SeatStatus::Available))
             .order_by("es.rank")
-            .order_by("es.id");
-        if let Some(limit) = limit {
-            query = query.limit(limit as u64);
+            .order_by("es.id")
+            .limit(limit as u64);
+        if let Some(last) = self.best.last() {
+            query = query.filter(
+                col("es.rank").gt(last.rank)
+                    | (col("es.rank").eq(last.rank) & col("es.id").gt(last.id)),
+            );
         }
-        self.best = latest(query)?.get().await?;
-        self.every = limit.is_none_or(|limit| self.best.len() < limit);
+        let page: Vec<Place> = latest(query)?.get().await?;
+        self.every = page.len() < limit;
+        self.best.extend(page);
         Ok(())
     }
 
@@ -186,8 +191,8 @@ impl Seating {
         }
     }
 
-    /// The best seats side by side for a hold that didn't choose, reading every seat on sale when
-    /// the best ones read first have none.
+    /// The best seats side by side for a hold that didn't choose, reading as many again of the
+    /// next best, under the ticket type's row lock, each time those read have none.
     async fn best_for(&mut self, spec: &Spec) -> laravel::Result<Result<Vec<Place>, Error>> {
         loop {
             if let Some(block) = best_block(&self.best, &self.taken, spec.quantity, spec.accessible)
@@ -197,7 +202,7 @@ impl Seating {
             if self.every {
                 break;
             }
-            self.read_best(None).await?;
+            self.read_best(self.best.len().max(BEST)).await?;
         }
         let ticket_type = self.ticket_type.name.clone();
         let left = self

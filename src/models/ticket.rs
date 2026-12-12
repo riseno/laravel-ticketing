@@ -9,7 +9,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::database::{clock, seats};
+use crate::database::{clock, latest, seats};
 use crate::events::{TicketCheckedIn, TicketIssued, TicketTransferred, outbox};
 use crate::{Error, Event, HasTickets, HoldRecord, Money, Order, TicketType, TicketingConfig};
 
@@ -337,6 +337,12 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
         .await?
         .parts()
         .await?;
+    // Read under the order's lock, so the numbers it has are all it has...
+    let had: Vec<i64> = latest(db::table(TICKETS).filter(col("order_id").eq(order.id)))?
+        .pluck("number")
+        .await?;
+    let now = clock::now()?;
+    let mut rows = Vec::new();
     let mut issued = Vec::new();
     let mut number = 0;
     for part in &parts {
@@ -351,6 +357,9 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
             .map(|bundles| (part.quantity / bundles.max(1)).max(1));
         for nth in 0..part.quantity {
             number += 1;
+            if had.contains(&number) {
+                continue;
+            }
             let index = usize::try_from(nth).ok();
             let seat = index.and_then(|index| seats.get(index));
             // A seat's own price, but in a bundle, each its share of what the part cost...
@@ -363,47 +372,45 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
                         .map(|share| share.amount)
                 })
                 .unwrap_or(0);
-            let now = clock::now()?;
-            let added = db::table(TICKETS)
-                .insert_or_ignore(values! {
-                    order_id: order.id,
-                    event_id: order.event_id,
-                    ticket_type_id: part.ticket_type_id,
-                    user_id: order.user_id,
-                    number: number,
-                    seat_id: seat.map(|seat| seat.seat_id),
-                    seat_label: seat.map(|seat| seat.label.as_str()),
-                    price_amount: price,
-                    price_currency: &order.subtotal.currency,
-                    bundle_number: each.map(|each| nth / each + 1),
-                    code: laravel::str::random(32),
-                    status: TicketStatus::Valid,
-                    created_at: now.clone(),
-                    updated_at: now,
-                })
-                .await?;
-            if added > 0 {
-                issued.push(number);
-            }
+            rows.push(values! {
+                order_id: order.id,
+                event_id: order.event_id,
+                ticket_type_id: part.ticket_type_id,
+                user_id: order.user_id,
+                number: number,
+                seat_id: seat.map(|seat| seat.seat_id),
+                seat_label: seat.map(|seat| seat.label.clone()),
+                price_amount: price,
+                price_currency: &order.subtotal.currency,
+                bundle_number: each.map(|each| nth / each + 1),
+                code: laravel::str::random(32),
+                status: TicketStatus::Valid,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+            issued.push(number);
         }
+    }
+    for chunk in rows.chunks(500) {
+        db::table(TICKETS).insert_or_ignore(chunk.to_vec()).await?;
     }
     db::table(crate::models::order::ORDERS)
         .filter(col("id").eq(order.id) & col("issued_at").is_null())
-        .update(values! { issued_at: clock::now()? })
+        .update(values! { issued_at: now })
         .await?;
     let tickets = order.tickets().order_by(Ticket::number).get().await?;
-    for ticket in tickets
-        .iter()
+    let events: Vec<TicketIssued> = (tickets.iter())
         .filter(|ticket| issued.contains(&ticket.number))
-    {
-        outbox::record(&TicketIssued {
+        .map(|ticket| TicketIssued {
             id: outbox::id(),
             ticket_id: ticket.id,
             order_id: order.id,
             ticket_type_id: ticket.ticket_type_id,
             user_id: ticket.user_id,
         })
-        .await?;
+        .collect();
+    if !events.is_empty() {
+        outbox::record_all(&events).await?;
     }
     Ok(tickets)
 }

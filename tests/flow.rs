@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::{
     Cluster, FakeStripe, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure,
@@ -22,7 +22,7 @@ use laravel_ticketing::prelude::*;
 use laravel_ticketing::{
     Currency, EventSeat, FakeGateway, HoldRecord, HoldStatus, Inbox, LineKind, OrderLine,
     OrderPaid, OrderRefunded, OrderStatus, Outbox, Payment, PaymentEvent, PaymentGateway, Quote,
-    Received, RefundFailed, RefundIssued, RefundStatus, SeatStatus, Stripe, TicketCheckedIn,
+    Received, RefundFailed, RefundIssued, RefundStatus, SeatStatus, Stats, Stripe, TicketCheckedIn,
     TicketIssued, TicketStatus, TicketsHeld, WaitingRoom, WaitingRoomAdmitted, WaitlistOffered,
     WaitlistStatus, Webhook, Webhooks, consistent, sign_stripe_webhook, testing,
 };
@@ -4475,8 +4475,9 @@ async fn an_event_or_a_ticket_type_with_orders_isnt_deleted() {
                 .unwrap();
             let _unsold = unsold.hold(1).await.unwrap();
             fresh(&unsold).await.delete().await.unwrap();
+            // ...by its hook, so `destroy` counts none.
             let id = concert.id;
-            concert.delete().await.unwrap();
+            assert_eq!(Event::destroy([id]).await.unwrap(), 0);
             assert!(Event::find(id).await.unwrap().is_none());
             assert!(ga.fresh().await.unwrap().is_none());
         })
@@ -5774,6 +5775,301 @@ async fn what_the_package_looks_up_has_an_index() {
                 }
             }
             assert!(missing.is_empty(), "no index for {missing:?}");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_item_the_sweeper_cant_handle_doesnt_stop_the_rest() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let stuck = ga.hold(1).await.unwrap();
+            run_out(stuck.id).await;
+            let paid = ga.hold(2).await.unwrap().pay(Payment::offline("cash"));
+            let paid = paid.await.unwrap();
+            // Ending the hold offers its stock to the waitlist, which fails until it's fixed...
+            let broken = Arc::new(AtomicBool::new(true));
+            let failing = Arc::clone(&broken);
+            db::manager().before_executing(move |query| {
+                if failing.load(Ordering::SeqCst)
+                    && query.sql.contains("ticketing_waitlist_entries")
+                {
+                    Err(laravel::Error::msg("the waitlist is broken"))
+                } else {
+                    Ok(())
+                }
+            });
+
+            // ...and the sweeper goes on to the order the hold doesn't touch...
+            let sweep = Tickets::sweep().await.unwrap();
+            assert_eq!(
+                (sweep.expired_holds, sweep.failed, sweep.reissued),
+                (0, 1, 1)
+            );
+            assert_eq!(paid.order().tickets().count().await.unwrap(), 2);
+            assert_eq!(
+                stuck.fresh().await.unwrap().unwrap().status,
+                HoldStatus::Active
+            );
+            // ...and ends the hold once it can.
+            broken.store(false, Ordering::SeqCst);
+            let sweep = Tickets::sweep().await.unwrap();
+            assert_eq!((sweep.expired_holds, sweep.failed), (1, 0));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_waitlist_offers_by_the_ticket_type_as_it_is_not_as_its_caller_loaded_it() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let kai = user("Kai").await;
+            let (_concert, ga) = concert(10).await;
+            fresh(&ga).await.update().max_per_order(4).await.unwrap();
+
+            // `ga` was loaded before staff changed it, as a hold's end or a refund may have
+            // loaded it before their transaction waited for the change...
+            let entry = ga.waitlist().join(&kai).quantity(2).await.unwrap();
+            assert_eq!(entry.status, WaitlistStatus::Offered);
+            assert_eq!(entry.hold().await.unwrap().unwrap().quantity, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waitlist_offer_keeps_to_a_max_per_order_lowered_after_its_entry_joined() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (taylor, jess, sam) = (user("Taylor").await, user("Jess").await, user("Sam").await);
+            let (_concert, ga) = concert(10).await;
+            let hold = ga.hold(10).for_user(&taylor).await.unwrap();
+            let jess_entry = ga.waitlist().join(&jess).quantity(6).await.unwrap();
+            let sam_entry = ga.waitlist().join(&sam).quantity(2).await.unwrap();
+            fresh(&ga).await.update().max_per_order(4).await.unwrap();
+
+            run_out(hold.id).await;
+            Tickets::sweep().await.unwrap();
+            assert_eq!(
+                jess_entry.fresh().await.unwrap().unwrap().status,
+                WaitlistStatus::Expired,
+                "6 is more than one order may have now"
+            );
+            let offered = sam_entry.fresh().await.unwrap().unwrap();
+            assert_eq!(offered.status, WaitlistStatus::Offered);
+            assert_eq!(offered.hold().await.unwrap().unwrap().quantity, 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_that_ended_unpaid_isnt_checked_out_again_and_a_paid_one_gives_its_order() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let expired = ga.hold(1).await.unwrap();
+            expired.checkout().await.unwrap();
+            run_out(expired.id).await;
+            Tickets::sweep().await.unwrap();
+            assert_eq!(
+                refused(expired.checkout().await),
+                Error::HoldClosed {
+                    hold: expired.id,
+                    status: "expired".into()
+                },
+                "its checkout session is dead"
+            );
+
+            let released = ga.hold(1).await.unwrap();
+            released.checkout().await.unwrap();
+            released.clone().release().await.unwrap();
+            assert_eq!(
+                refused(released.checkout().await),
+                Error::HoldClosed {
+                    hold: released.id,
+                    status: "released".into()
+                }
+            );
+
+            // A paid one's checkout is the repeat it was, cancelled since or not...
+            let paid = ga.hold(1).await.unwrap();
+            let bought = buy(&cluster, &paid).await;
+            let again = paid.checkout().await.unwrap();
+            assert_eq!(
+                (again.order.id, again.session_id, again.order.status),
+                (bought.order.id, bought.session_id, OrderStatus::Paid)
+            );
+            again.order.cancel().await.unwrap();
+            assert_eq!(
+                paid.checkout().await.unwrap().order.status,
+                OrderStatus::Cancelled
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seats_past_the_best_read_first_are_read_a_page_at_a_time_not_all_at_once() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, reserved, stalls) = common::seated(10, 10).await;
+            let mut back = seat(&stalls, "J", "5").await;
+            update!(back { accessible: true }).await.unwrap();
+            // The best 16 have no accessible seat, so the hold reads on, under the ticket
+            // type's row lock, where it read every seat on sale...
+            let unbounded = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&unbounded);
+            db::manager().listen(move |query| {
+                let sql = query.sql.to_lowercase().replace(['`', '"'], "");
+                if sql.contains("from ticketing_event_seats as es")
+                    && sql.contains("order by es.rank")
+                    && !sql.contains(" limit ")
+                {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            });
+
+            let hold = reserved.hold(2).accessible().await.unwrap();
+            assert_eq!(
+                labels(&hold).await,
+                ["Stalls, row J, seat 5", "Stalls, row J, seat 6"]
+            );
+            assert!(
+                !unbounded.load(Ordering::SeqCst),
+                "the hold read every seat on sale"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_count_an_events_ticket_types_together_not_one_by_one() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let kai = user("Kai").await;
+            let (concert, ga) = concert(3).await;
+            for name in ["VIP", "Balcony", "Lawn"] {
+                (concert.ticket_types().create().name(name))
+                    .capacity(10)
+                    .price(usd(4900))
+                    .await
+                    .unwrap();
+            }
+            let paid = ga.hold(2).await.unwrap().pay(Payment::offline("cash"));
+            let tickets = paid.await.unwrap().issue().await.unwrap();
+            concert
+                .check_in(&tickets[0].qr_code().unwrap())
+                .await
+                .unwrap();
+            let _held = ga.hold(1).await.unwrap();
+            ga.waitlist().join(&kai).await.unwrap();
+            let counting = Arc::new(AtomicBool::new(false));
+            let counts = Arc::new(AtomicU64::new(0));
+            let (on, seen) = (Arc::clone(&counting), Arc::clone(&counts));
+            db::manager().listen(move |query| {
+                if on.load(Ordering::SeqCst) && query.sql.to_lowercase().contains("count(") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            counting.store(true, Ordering::SeqCst);
+            let stats = Tickets::stats(&concert).await.unwrap();
+            counting.store(false, Ordering::SeqCst);
+            let of = |stats: &Stats| (stats.checked_in, stats.active_holds, stats.waiting);
+            assert_eq!(
+                stats.iter().map(of).collect::<Vec<_>>(),
+                [(1, 1, 1), (0, 0, 0), (0, 0, 0), (0, 0, 0)]
+            );
+            assert_eq!(
+                counts.load(Ordering::SeqCst),
+                3,
+                "a count of each for all four, not of each for each"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundles_parts_and_an_orders_tickets_are_read_and_written_together_not_one_by_one() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            ga.price_tiers()
+                .create()
+                .name("Early bird")
+                .price(usd(3900))
+                .ends_at(hours(2))
+                .await
+                .unwrap();
+            let (_, weekend, _) = common::weekend(10, 10).await;
+            let recording = Arc::new(AtomicBool::new(false));
+            let statements = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (on, seen) = (Arc::clone(&recording), Arc::clone(&statements));
+            db::manager().listen(move |query| {
+                if on.load(Ordering::SeqCst) {
+                    let sql = query.sql.to_lowercase().replace(['`', '"'], "");
+                    seen.lock().unwrap().push(sql);
+                }
+            });
+            // Recording on clears what was recorded, and off gives it back...
+            let record = |on: bool| {
+                recording.store(on, Ordering::SeqCst);
+                std::mem::take(&mut *statements.lock().unwrap())
+            };
+            let count = |statements: &[String], matching: &dyn Fn(&str) -> bool| {
+                statements.iter().filter(|sql| matching(sql)).count()
+            };
+
+            record(true);
+            assert_eq!(ga.hold(2).await.unwrap().subtotal, usd(7800));
+            let tiered = record(false);
+            assert_eq!(
+                count(&tiered, &|sql| sql.contains("ticketing_price_tiers")),
+                1,
+                "a tiered price is read in one statement"
+            );
+
+            let paid = weekend.hold(2).await.unwrap().pay(Payment::offline("cash"));
+            let paid = paid.await.unwrap();
+            record(true);
+            let tickets = paid.issue().await.unwrap();
+            let issue = record(false);
+            assert_eq!(tickets.len(), 6);
+            let inserts = |table: &str| {
+                let into = format!(" into {table} ");
+                count(&issue, &|sql| sql.starts_with("insert") && sql.contains(&into))
+            };
+            assert_eq!(
+                (inserts("ticketing_tickets"), inserts("ticketing_outbox")),
+                (1, 1),
+                "six tickets and their events are inserted in one statement each"
+            );
+
+            let order = Order::find_or_fail(tickets[0].order_id).await.unwrap();
+            record(true);
+            order.refund().tickets(&tickets[..1]).await.unwrap();
+            let refund = record(false);
+            let returned = count(&refund, &|sql| {
+                sql.contains("count(") && sql.contains("from ticketing_tickets")
+            });
+            let restocked = (refund.iter())
+                .position(|sql| sql.contains("set sold = sold -"))
+                .unwrap();
+            let read = count(&refund[..restocked], &|sql| {
+                sql.starts_with("select") && sql.contains("from ticketing_ticket_types")
+            });
+            assert_eq!(
+                (returned, read),
+                (1, 1),
+                "the three parts' returned tickets are counted, and their ticket types read, in one statement"
+            );
         })
         .await;
 }

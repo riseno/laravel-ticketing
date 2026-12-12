@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+For 0.2.2.
+
+- Deleting an event or a ticket type checks for orders and deletes it in one transaction, with the event's row locked, which `hold.pay(..)` and `hold.checkout()` wait for before they read the hold to make its order: the delete is refused with `Error::NotDeletable` for an order that committed first, and an order that comes after finds its hold gone, or its bundle without the part deleted, on every database. 0.2.1 checked with a plain read, so an order made between the check and the delete was deleted with the event on PostgreSQL and SQLite, and on PostgreSQL a bundle's order could be paid for a part deleted meanwhile. As the `deleting` hook deletes the row itself, `Event::destroy(ids)` and `TicketType::destroy(ids)` count 0 for those rows, and the `Deleted` event still fires for each.
+- `hold.checkout()` of a hold whose order expired or was cancelled unpaid fails with `Error::HoldClosed` or `Error::HoldExpired`, 409, as a checkout of an ended hold does, where 0.2.1 returned its dead checkout session; a paid order's checkout still returns it.
+- The sweeper logs an item it can't handle, a hold, a webhook, a refund or an order's tickets, counts it in the new `Sweep::failed`, and goes on with the rest, which 0.2.1 left for the next minute behind it; `ticketing:sweep` warns when any failed.
+- A waitlist offer holds the ticket type as it is when the offer locks it, so a change staff made since the caller read it no longer fails the hold's end or the refund that offered it, and an entry for more than a `max_per_order` lowered since it joined leaves the line, as one past a user's or the event's limit does.
+- A hold of the best seats side by side that the best seats read first don't have reads the next best a page at a time, each twice the last, where 0.2.1 read every seat on sale of the type, under its row lock.
+- Fewer queries: `Tickets::stats` counts check-ins, waiting entries and active holds in three queries for the event, where it made three a ticket type; a bundle's ticket types are read in one query, a refund of a bundle's tickets counts those returned in one, `current_price` reads a type with tiers in one, and an order's tickets are inserted and their `TicketIssued` events recorded in one statement each.
+- `ticketing:bench` and the load test report holds held per second beside those tried, most of which a rush refuses as sold out.
+
 ## 0.2.1
 
 Released 2026-12-12.

@@ -1,13 +1,16 @@
-use laravel::db::{self, col};
+use laravel::db::{self, Driver, col, values};
 use laravel::model::{BelongsTo, HasMany, Hooks, model};
 use laravel::time::Timestamp;
 
+use crate::database::latest;
 use crate::models::order::ORDERS;
 use crate::{Bundle, Error, Fee, Pool, PromoCode, TaxRate, TicketType, Venue};
 
 /// Something people buy tickets to: a concert, a conference, a museum's day. Its ticket types,
 /// pools and promo codes are created through it. One with orders can't be deleted, as their
-/// payments, refunds and tickets are kept: `delete` fails with [`Error::NotDeletable`].
+/// payments, refunds and tickets are kept: `delete` fails with [`Error::NotDeletable`]. Its
+/// `deleting` hook deletes it, in the transaction that checks, so `Event::destroy` counts none,
+/// though `Deleted` still fires.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -64,13 +67,51 @@ pub struct Event {
 
 impl Hooks for Event {
     async fn deleting(&self) -> laravel::Result<()> {
-        let ordered = db::table(ORDERS).filter(col("event_id").eq(self.id));
-        if ordered.exists().await? {
-            return Err(Error::NotDeletable {
-                name: self.name.clone(),
+        // Checked and deleted with the event's row locked, which an order made at once waits for,
+        // and then finds deleted or is found; the delete after the hook finds it gone.
+        let id = self.id;
+        db::transaction_with_attempts(5, async |_| {
+            lock(id).await?;
+            if latest(db::table(ORDERS).filter(col("event_id").eq(id)))?
+                .exists()
+                .await?
+            {
+                return Err(Error::NotDeletable {
+                    name: self.name.clone(),
+                }
+                .into());
             }
-            .into());
-        }
-        Ok(())
+            Self::query().filter(Self::id.eq(id)).delete().await?;
+            Ok(())
+        })
+        .await
     }
+}
+
+/// Lock the event's row until the transaction ends, which [`share`] waits for: `FOR UPDATE`, as
+/// PostgreSQL's key share doesn't wait for an update's lock, and on SQLite, a write, as it has one
+/// writer.
+pub(crate) async fn lock(id: i64) -> laravel::Result<()> {
+    let row = db::table("ticketing_events").filter(col("id").eq(id));
+    match db::default_connection()?.driver() {
+        Driver::Sqlite => {
+            row.update(values! { name: col("name") }).await?;
+        }
+        _ => {
+            row.lock_for_update().value::<i64>("id").await?;
+        }
+    }
+    Ok(())
+}
+
+/// Lock the event's row against [`lock`] until the transaction ends, first in a transaction that
+/// makes an order, so it reads its hold's parts after an event or a ticket type deleted at once,
+/// as MySQL's first read fixes what the transaction sees. On SQLite the hold's lock, a write,
+/// waits for the delete's.
+pub(crate) async fn share(id: i64) -> laravel::Result<()> {
+    if db::default_connection()?.driver() != Driver::Sqlite {
+        let row = db::table("ticketing_events").filter(col("id").eq(id));
+        row.shared_lock().value::<i64>("id").await?;
+    }
+    Ok(())
 }

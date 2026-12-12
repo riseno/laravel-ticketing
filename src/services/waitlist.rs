@@ -3,8 +3,8 @@ use std::pin::Pin;
 
 use laravel::db::{self, col, values};
 
-use crate::database::clock;
 use crate::database::stock::Stock;
+use crate::database::{clock, latest};
 use crate::events::{WaitlistOffered, outbox};
 use crate::models::hold::{self, Spec};
 use crate::models::waitlist_entry::ENTRIES;
@@ -137,6 +137,15 @@ impl<'a> Waitlist<'a> {
     /// return the entries offered a hold.
     pub(crate) async fn offer(ticket_type: &TicketType) -> laravel::Result<Vec<WaitlistEntry>> {
         Stock::of(ticket_type).lock().await?;
+        // Offered as it is under the lock, not as the caller loaded it: staff may have changed
+        // its limits, seats or pool since, which a hold of the copy would be refused for...
+        let Some(ticket_type) =
+            latest(TicketType::query().filter(TicketType::id.eq(ticket_type.id)))?
+                .first()
+                .await?
+        else {
+            return Ok(Vec::new());
+        };
         let lasts = laravel::config()
             .section::<TicketingConfig>()
             .waitlist_hold_for;
@@ -178,8 +187,15 @@ impl<'a> Waitlist<'a> {
                 admission: None,
                 bundle: None,
             };
-            let hold = db::transaction(async |_| hold::reserve(std::slice::from_ref(&spec)).await);
-            match hold.await.map(|mut parts| parts.swap_remove(0)) {
+            // ...and to a max per order lowered since the entry joined.
+            let hold = match hold::check_quantity(&ticket_type, entry.quantity) {
+                Ok(()) => {
+                    db::transaction(async |_| hold::reserve(std::slice::from_ref(&spec)).await)
+                        .await
+                }
+                Err(error) => Err(error.into()),
+            };
+            match hold.map(|mut parts| parts.swap_remove(0)) {
                 Ok(hold) => {
                     db::table(ENTRIES)
                         .filter(col("id").eq(entry.id))
@@ -198,7 +214,11 @@ impl<'a> Waitlist<'a> {
                 }
                 Err(error) => match Error::from_laravel(&error) {
                     // They'd pass a limit: they leave the line, and the next is offered...
-                    Some(Error::UserLimitExceeded { .. } | Error::EventLimitExceeded { .. }) => {
+                    Some(
+                        Error::OrderLimitExceeded { .. }
+                        | Error::UserLimitExceeded { .. }
+                        | Error::EventLimitExceeded { .. },
+                    ) => {
                         WaitlistEntry::transition(
                             entry.id,
                             WaitlistStatus::Offered,

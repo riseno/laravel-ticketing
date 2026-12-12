@@ -15,6 +15,12 @@ impl SweepCommand {
             "Expired {} holds, handled {} webhooks, sent {} refunds, issued tickets for {} orders.",
             sweep.expired_holds, sweep.webhooks, sweep.refunds, sweep.reissued
         ));
+        if sweep.failed > 0 {
+            console.warn(format!(
+                "{} failed and are left for the next sweep; the log says why.",
+                sweep.failed
+            ));
+        }
         Ok(())
     }
 }

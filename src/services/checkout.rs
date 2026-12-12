@@ -141,6 +141,12 @@ impl<'a> Checkout<'a> {
         };
         let urls = Urls::from(&self);
         if order.status != OrderStatus::Pending {
+            // An order closed unpaid has only its dead session, so it's refused as its ended hold
+            // is; a paid one, cancelled since or not, is the buyer's to see.
+            let unpaid = matches!(order.status, OrderStatus::Expired | OrderStatus::Cancelled);
+            if unpaid && order.paid_at.is_none() {
+                hold::live(hold.id).await??;
+            }
             return Ok(CheckoutSession {
                 session_id: order.gateway_session_id.clone().unwrap_or_default(),
                 url: order.checkout_url.clone().unwrap_or(urls.success),
@@ -195,10 +201,11 @@ impl<'a> Checkout<'a> {
     }
 
     /// The order for this checkout: the key's, the hold's, or a new one, in a transaction. The
-    /// hold is locked first, so its checkouts take turns, and SQLite's write lock is taken before
-    /// anything is read.
+    /// hold is locked first, after its event, so its checkouts take turns, and SQLite's write lock
+    /// is taken before anything is read.
     async fn order(&self, gateway: &str) -> laravel::Result<Order> {
         let hold = self.hold;
+        crate::models::event::share(hold.event_id).await?;
         hold::lock(hold.id).await?;
         // The hold has one order, so only a client's key needs a row: stored as its buyer's, so
         // nobody else's key, nor a hold's id, can be taken from them...

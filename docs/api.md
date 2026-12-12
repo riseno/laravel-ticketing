@@ -196,7 +196,7 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | `ticketing:sweep` | `Tickets::sweep()`; scheduled every minute (`SweepCommand`), so `schedule:run` every minute from cron, or `schedule:work`, must run, or holds that ran out keep their tickets |
 | `ticketing:stats <event>` | The event's stock, check-ins and waitlist (`StatsCommand`) |
 | `ticketing:outbox:publish` | `Outbox::publish()` once (`PublishCommand`) |
-| `ticketing:bench [--tickets N] [--buyers N] [--concurrency N] [--force]` | Races buyers for a new event's tickets, reports holds per second, and checks nothing was oversold (`BenchCommand`) |
+| `ticketing:bench [--tickets N] [--buyers N] [--concurrency N] [--force]` | Races buyers for a new event's tickets, reports holds tried and held per second, and checks nothing was oversold (`BenchCommand`) |
 
 ## Tables
 

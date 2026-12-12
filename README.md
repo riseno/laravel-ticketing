@@ -403,7 +403,7 @@ The database is the only thing servers share, so any of them can serve any reque
 
 SQLite is for development and tests: it allows one writer at a time, which keeps it correct but serializes every server.
 
-The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, in run 48599819892, 9,999 buyers raced for 2,000 tickets, standing, or seated in 100 rows of 20 with every buyer after the best seat left, or for 2,000 bundles of a standing ticket and a parking space: as guests, as signed-in buyers, and as signed-in buyers through a waiting room. Holds per second:
+The load test runs three instances in one process on PostgreSQL 16, in CI's `load` job: `cargo test --release --features laravel/database-postgres --test distributed load -- --ignored --nocapture`, with `TEST_DATABASE_URL` set. On a GitHub runner, in run 48599819892, 9,999 buyers raced for 2,000 tickets, standing, or seated in 100 rows of 20 with every buyer after the best seat left, or for 2,000 bundles of a standing ticket and a parking space: as guests, as signed-in buyers, and as signed-in buyers through a waiting room. Holds tried per second, four in five of them refused as sold out, which costs little, once the 2,000 were held:
 
 | Each buyer holds | Batching | Guests | Signed in | Through a waiting room |
 | --- | --- | --- | --- | --- |

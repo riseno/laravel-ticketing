@@ -6,8 +6,8 @@ use laravel::prelude::*;
 use crate::services::tickets;
 use crate::{Error, Event, Money, TicketType};
 
-/// Race buyers for a new event's tickets, report holds per second, and check none were
-/// oversold. It writes to the database it runs on, then deletes its event.
+/// Race buyers for a new event's tickets, report holds tried and held per second, and check none
+/// were oversold. It writes to the database it runs on, then deletes its event.
 #[derive(clap::Parser)]
 #[command(name = "ticketing:bench")]
 pub struct BenchCommand {
@@ -91,13 +91,16 @@ pub struct BenchReport {
 
 impl std::fmt::Display for BenchReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Most tries of a rush are sold out, which costs little, so what's held gets its own rate.
+        let seconds = self.seconds.max(f64::EPSILON);
         write!(
             f,
-            "{} holds tried in {:.2}s: {:.0} holds/s, {} held, {} sold out, {} failed",
+            "{} holds tried in {:.2}s: {:.0} tried/s, {} held, {:.0} held/s, {} sold out, {} failed",
             self.attempts,
             self.seconds,
-            self.attempts as f64 / self.seconds.max(f64::EPSILON),
+            self.attempts as f64 / seconds,
             self.held,
+            self.held as f64 / seconds,
             self.sold_out,
             self.failed
         )
@@ -130,4 +133,24 @@ pub async fn bench(
         failed: outcomes.iter().filter(|outcome| **outcome == 2).count(),
         seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_gives_the_holds_held_per_second_beside_those_tried() {
+        let report = BenchReport {
+            attempts: 10_000,
+            held: 2_000,
+            sold_out: 8_000,
+            failed: 0,
+            seconds: 2.0,
+        };
+        assert_eq!(
+            report.to_string(),
+            "10000 holds tried in 2.00s: 5000 tried/s, 2000 held, 1000 held/s, 8000 sold out, 0 failed"
+        );
+    }
 }
