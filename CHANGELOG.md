@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-For 0.2.2.
+Released 2026-12-12.
 
 - Deleting an event or a ticket type checks for orders and deletes it in one transaction, with the event's row locked, which `hold.pay(..)` and `hold.checkout()` wait for before they read the hold to make its order: the delete is refused with `Error::NotDeletable` for an order that committed first, and an order that comes after finds its hold gone, or its bundle without the part deleted, on every database. 0.2.1 checked with a plain read, so an order made between the check and the delete was deleted with the event on PostgreSQL and SQLite, and on PostgreSQL a bundle's order could be paid for a part deleted meanwhile. As the `deleting` hook deletes the row itself, `Event::destroy(ids)` and `TicketType::destroy(ids)` count 0 for those rows, and the `Deleted` event still fires for each.
 - `hold.checkout()` of a hold whose order expired or was cancelled unpaid fails with `Error::HoldClosed` or `Error::HoldExpired`, 409, as a checkout of an ended hold does, where 0.2.1 returned its dead checkout session; a paid order's checkout still returns it.
