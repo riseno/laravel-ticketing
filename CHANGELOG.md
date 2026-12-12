@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+Released 2026-12-12.
+
+### Upgrading from 0.2.0
+
+- Run `laravel migrate`: this release adds migrations `0001_01_02_000010` and `0001_01_02_000011`, which add and back-fill `orders.issued_at` and add indexes, and took 8 s on PostgreSQL and 22 s on MySQL at 900,000 orders.
+- Handle the new errors, all 409: `Error::PaidElsewhere` (a box office's `hold.pay(..)` of an order paid some other way), `Error::TicketTypeInUse` (changing `pool_id` or `seated` of a ticket type with tickets held or sold) and `Error::NotDeletable` (deleting an event or a ticket type that has orders).
 
 - A box office's `hold.pay(..)` of an order the buyer paid for at its checkout session, before or after the gateway's webhook came, or that another payment paid, fails with the new `Error::PaidElsewhere`, 409, and records nothing, so the till takes no second payment; 0.2.0 took it, and a late webhook's card payment was then dropped. `PaymentGateway::expire_checkout` fails with it for a session that was paid: Stripe's, when Stripe won't expire a session it says is complete, and the fake's, for a session given to `paid(..)` or `pay(..)`. A gateway's own `expire_checkout` that returns `Ok` for a paid session still lets the till take the money. A card payment that comes for an order paid already some other way is logged as an error, to refund one of them by hand.
 - A box-office payment refused because its hold's stock was sold since is recorded as the till's, so its refund isn't sent to the gateway the buyer had opened checkout at.
