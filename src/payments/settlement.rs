@@ -16,8 +16,11 @@ use crate::{Error, Money};
 pub(crate) enum Settled {
     /// Paid now: issue its tickets.
     Paid(Order),
-    /// Paid before.
+    /// Paid before, by this payment.
     Already(Order),
+    /// Paid before, by another payment: the order's own, as the gateway may have taken a second
+    /// for it.
+    Elsewhere(Order),
     /// The payment came after its hold expired, and its stock was sold or it would pass a limit,
     /// as the refusal says: refund it.
     Refund(Order, Error),
@@ -38,7 +41,13 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
         from,
         OrderStatus::Paid | OrderStatus::Refunding | OrderStatus::Refunded
     ) {
-        return Ok(Settled::Already(order));
+        let same =
+            order.gateway == payment.gateway && order.gateway_payment_id == payment.reference;
+        return Ok(if same {
+            Settled::Already(order)
+        } else {
+            Settled::Elsewhere(order)
+        });
     }
     let hold = HoldRecord::find_or_fail(order.hold_id).await?;
     // Every part of the hold, one per ticket type for a bundle's, is paid for together...
@@ -68,6 +77,7 @@ pub(crate) async fn settle(order: Order, payment: &Payment) -> laravel::Result<S
                     .update(values! {
                         status: OrderStatus::Refunding,
                         refund_reason: "payment_after_expiry",
+                        gateway: &payment.gateway,
                         gateway_payment_id: payment.reference.as_deref(),
                         updated_at: clock::now()?,
                     })

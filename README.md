@@ -275,7 +275,7 @@ return Ok(Redirect::to(checkout.url));
 - **The amount it charged**: a payment of another amount than the order's total is left unsettled, and logged as an error, for you to look into.
 - **Amounts Stripe takes**: Stripe gets each amount in its own units, which aren't ISO 4217's for a few currencies, so 5,000 ISK is sent as `500000`. A promo code's discount is rounded down, and refunds are split by ticket, to amounts Stripe charges: whole ariary for MGA, tens of fils for BHD, JOD, KWD, OMR and TND, and hundredths of the dinar for IQD and LYD.
 - **A free order**, such as with a 100% code, is paid at checkout without the gateway, and has no fee.
-- **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`. It closes the buyer's open checkout session first, so they can't pay there too. While the gateway can't close it, the payment fails with `Error::Gateway` and records nothing, so take no money yet.
+- **At a box office**: `hold.pay(Payment::offline("cash")).await?.issue().await?`. It closes the buyer's open checkout session first, so they can't pay there too. While the gateway can't close it, the payment fails with `Error::Gateway` and records nothing, so take no money yet; when the buyer paid there already, or the order was paid otherwise, it fails with `Error::PaidElsewhere`, so take none at all.
 - **Another gateway**: implement `PaymentGateway`, register it with `TicketingServiceProvider::new().gateway(..)`, and send its webhooks to `Webhooks::receive`.
 
 ## Deliver tickets

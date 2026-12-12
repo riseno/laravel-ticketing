@@ -717,3 +717,48 @@ async fn an_event_in_0_1s_shape_after_the_upgrade_is_kept_back_not_published() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_0_1_issued_is_issued_after_the_upgrade_and_one_it_didnt_issue_is_swept() {
+    let mut made = (0, 0);
+    let cluster = after(async |url| {
+        let (app, gateway) = version_0_1(url).await;
+        made = app
+            .scope(async || {
+                let concert = old::Event::create().name("Rust Fest").await.unwrap();
+                let ga = (concert.ticket_types().create().name("GA").capacity(10))
+                    .price(old::Money::new(4_900, "usd"))
+                    .await
+                    .unwrap();
+                let issued = bought(&gateway, &ga.hold(2).await.unwrap(), None).await;
+                // As though 0.1 stopped between taking the payment and issuing the tickets...
+                let unissued = bought(&gateway, &ga.hold(1).await.unwrap(), None).await;
+                db::table("ticketing_tickets")
+                    .filter(col("order_id").eq(unissued.id))
+                    .delete()
+                    .await
+                    .unwrap();
+                (issued.id, unissued.id)
+            })
+            .await;
+    })
+    .await;
+    cluster
+        .app()
+        .command("migrate --force")
+        .await
+        .assert_successful();
+    cluster
+        .on(0, async || {
+            let unissued: Vec<i64> = db::table("ticketing_orders")
+                .filter(col("issued_at").is_null())
+                .pluck("id")
+                .await
+                .unwrap();
+            assert_eq!(unissued, [made.1]);
+            assert_eq!(Tickets::sweep().await.unwrap().reissued, 1);
+            let order = Order::find_or_fail(made.1).await.unwrap();
+            assert_eq!(order.tickets().count().await.unwrap(), 1);
+        })
+        .await;
+}

@@ -18,8 +18,8 @@ Each is a `#[model]`: `create()`, `find`, `query()`, `update!` and route model b
 
 | Model | Table | Methods beyond the model's |
 | --- | --- | --- |
-| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `bundles()`, `tax_rates()`, the rates of its ticket types without their own, `fees()`, `venue()`, `seat_map()`, `waiting_room()`, `check_in(payload)`; `max_per_user` caps a user across its types |
-| `TicketType` | `ticketing_ticket_types` | `hold(quantity)`, `hold_seats(seat_ids)`, `quote(quantity)`, `quote_seats(seat_ids)`, `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `tax_rates()`, its own, which replace its event's, `applicable_tax_rates()`, its own or else its event's, in one query, `fees()`, its event's, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats; made or changed into another currency than its event's fixed fees and amounts off, it's refused |
+| `Event` | `ticketing_events` | `ticket_types()`, `pools()`, `promo_codes()`, `bundles()`, `tax_rates()`, the rates of its ticket types without their own, `fees()`, `venue()`, `seat_map()`, `waiting_room()`, `check_in(payload)`; `max_per_user` caps a user across its types; deleting one with orders is refused |
+| `TicketType` | `ticketing_ticket_types` | `hold(quantity)`, `hold_seats(seat_ids)`, `quote(quantity)`, `quote_seats(seat_ids)`, `available()`, `current_price()`, `waitlist()`, `price_tiers()`, `tax_rates()`, its own, which replace its event's, `applicable_tax_rates()`, its own or else its event's, in one query, `fees()`, its event's, `event()`, `pool()`, `seats()`, `add_seats(&section)`; `seated` once it has seats, when `capacity` is its number of seats; made or changed into another currency than its event's fixed fees and amounts off, it's refused, as is a change of its `pool_id` or `seated` while it has tickets held or sold, or deleting it with orders |
 | `Pool` | `ticketing_pools` | `available()` |
 | `PriceTier` | `ticketing_price_tiers` | |
 | `PromoCode` | `ticketing_promo_codes` | `discount(&subtotal)`, which comes off the tickets before tax; `amount_off`, an `AmountOff`, the money a code created with `.amount_off(money)` takes off, in the currency of the event's ticket types, which `amount_off.money()` reads, or `percent_off`, a `Percent` from 0 to 100, `.percent_off(15)` or `.percent_off("12.5")`; codes are stored in capitals, created or changed |
@@ -72,7 +72,7 @@ Statuses: `LineKind` (above), `HoldStatus` (`Active`, `Paid`, `Expired`, `Releas
 
 | Item | What it does |
 | --- | --- |
-| `PaymentGateway` | `name()`, `create_checkout(&CheckoutRequest)`, `expire_checkout(&order)`, `refund(&order, &amount, idempotency_key)`, all or part of the payment; every amount is `Money`, in ISO 4217's minor units |
+| `PaymentGateway` | `name()`, `create_checkout(&CheckoutRequest)`, `expire_checkout(&order)`, which is fine for a session that expired already and fails with `PaidElsewhere` for one that was paid, `refund(&order, &amount, idempotency_key)`, all or part of the payment; every amount is `Money`, in ISO 4217's minor units |
 | `CheckoutRequest` | `order`, `lines`, the order's `OrderLine`s, `description`, `success_url`, `cancel_url`, `idempotency_key`, `expires_at`: when the hold runs out, for the session to close then, or as soon after as the gateway allows. Stripe gets it clamped to 30 minutes to a day, counted from the order's creation, 40 minutes after it for a shorter hold, and the first checkout's time is kept on the order, `checkout_expires_at`, so a retry sends the same however late it comes. A first try that never reached Stripe, whose time is too soon for a new session when it's retried, is asked again with a new one |
 | `GatewaySession` | `id`, `url` |
 | `Stripe::new(secret)` | The Stripe gateway (feature `stripe`): a session's line items are the order's tickets, seats or bundles after their discount, its fees the buyer pays, and its taxes added at checkout, a line a rate, which come to its total; or one line of the total, past Stripe's 100. A line without a discount is its quantity at its unit price, and one with a discount one item of what it comes to, named as `2 × Lawn`. It calls Stripe through the framework's HTTP client, so `client::fake()` answers for it in a test |
@@ -136,6 +136,7 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | `EventLimitExceeded { event, max, already }` | 422 | Past the event's `max_per_user`, across its types |
 | `HoldExpired { hold }` | 410 | Checkout of a hold whose time is up |
 | `HoldClosed { hold, status }` | 409 | Checkout of a released, expired or paid hold |
+| `PaidElsewhere { order }` | 409 | A box office's `hold.pay(..)` of an order paid already: at its checkout session, though the gateway's webhook may not have come yet, or by another payment. Take no money for it |
 | `PromoCodeNotFound { code }` | 422 | No such code for the event |
 | `PromoCodeUsedUp { code, max_uses }` | 422 | Every use is taken |
 | `PromoCodeExpired { code }` | 422 | Past `expires_at` |
@@ -165,6 +166,8 @@ async fn email_tickets(paid: laravel::event::Event<OrderPaid>) -> laravel::Resul
 | `InvalidTaxRate { tax_rate, message }` | 422 | A tax rate without a name, or whose percent isn't a number from 0 to 100 |
 | `InvalidFee { fee, message }` | 422 | A fee created or changed without a name, with both an amount and a percent or neither, a percentage per order, an amount below nothing or in another currency than the event's tickets; at checkout, one below nothing or in another currency than the order's; a ticket type made or changed into another currency than the fee's. Each message says what to do instead |
 | `InvalidPromoCode { code, message }` | 422 | A promo code created or changed with a percentage off that isn't a number from 0 to 100, or an amount off below nothing or in another currency than the event's tickets; a ticket type made or changed into another currency than the amount off's. Each message says what to do instead |
+| `TicketTypeInUse { ticket_type, change }` | 409 | A ticket type's `pool_id` or `seated` changed while it has tickets held or sold; `change` is `pool` or `seats` |
+| `NotDeletable { name }` | 409 | Deleting an event or a ticket type that has orders, its own or a bundle's |
 | `Gateway(message)` | 502 | The gateway refused or was unreachable, or couldn't close the session of a hold paid at a box office |
 | `InvalidSignature(message)` | 400 | A webhook whose signature doesn't match |
 | `NotConfigured(message)` | 500 | A missing setting, such as the QR key |

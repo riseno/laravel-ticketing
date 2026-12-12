@@ -33,6 +33,7 @@ struct FakeState {
     sessions: Vec<FakeSession>,
     refunds: Vec<FakeRefund>,
     expired: Vec<String>,
+    paid: Vec<String>,
     failing: bool,
 }
 
@@ -128,7 +129,8 @@ impl FakeGateway {
     }
 
     /// The `checkout.session.completed` webhook a payment of the session would send, with a new
-    /// event id, to send to [`Webhooks::receive`] once, twice, or after another.
+    /// event id, to send to [`Webhooks::receive`] once, twice, or after another. The session is
+    /// paid from now, so closing it fails with [`Error::PaidElsewhere`], as Stripe's would.
     ///
     /// ```no_run
     /// # async fn example(gateway: laravel_ticketing::FakeGateway, session: &str) -> laravel::Result<()> {
@@ -139,6 +141,7 @@ impl FakeGateway {
     /// ```
     #[must_use]
     pub fn paid(&self, session_id: &str) -> Webhook {
+        self.state().paid.push(session_id.to_owned());
         let session = self.session(session_id);
         paid(
             session_id,
@@ -306,7 +309,11 @@ impl PaymentGateway for FakeGateway {
     async fn expire_checkout(&self, order: &Order) -> laravel::Result<()> {
         self.check()?;
         if let Some(session) = &order.gateway_session_id {
-            self.state().expired.push(session.clone());
+            let mut state = self.state();
+            if state.paid.contains(session) {
+                return Err(Error::PaidElsewhere { order: order.id }.into());
+            }
+            state.expired.push(session.clone());
         }
         Ok(())
     }

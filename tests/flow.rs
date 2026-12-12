@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use common::{
     Cluster, FakeStripe, WEBHOOK_SECRET, buy, cluster, cluster_with, concert, configure,
     forget_session, fresh, labels, outbox, refused, run_out, seat, usd, user, with_stripe,
@@ -1178,6 +1181,40 @@ async fn a_refund_the_gateway_refuses_is_sent_again_by_the_sweeper() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sweeper_finds_a_paid_order_without_tickets_without_counting_every_orders() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            let issued = ga.hold(1).await.unwrap().pay(Payment::offline("cash"));
+            issued.await.unwrap().issue().await.unwrap();
+            // Paid, and the server stopped before it issued the tickets...
+            let paid = ga.hold(2).await.unwrap().pay(Payment::offline("cash"));
+            let paid = paid.await.unwrap();
+            let counted = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&counted);
+            db::manager().listen(move |query| {
+                let sql = query.sql.to_lowercase();
+                if sql.contains("count(") && sql.contains("ticketing_tickets") {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            });
+
+            // ...so the sweeper issues them, finding the order by when its tickets were issued,
+            // where it counted every paid order's tickets...
+            assert_eq!(Tickets::sweep().await.unwrap().reissued, 1);
+            assert!(
+                !counted.load(Ordering::SeqCst),
+                "the sweeper counted every paid order's tickets"
+            );
+            assert_eq!(paid.order().tickets().count().await.unwrap(), 2);
+            // ...once.
+            assert_eq!(Tickets::sweep().await.unwrap().reissued, 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_voids_the_tickets_without_a_refund_and_a_box_office_sale_issues_them() {
     let cluster = one().await;
     cluster
@@ -1392,30 +1429,37 @@ async fn a_box_office_payment_for_a_hold_whose_stock_was_resold_is_refused_and_r
     let cluster = one().await;
     cluster
         .on(0, async || {
-            let (_concert, ga) = concert(2).await;
-            let late = ga.hold(2).await.unwrap();
-            run_out(late.id).await;
-            Tickets::sweep().await.unwrap();
-            let _resold = ga.hold(2).await.unwrap();
+            // A hold paid at the till, and one whose buyer had opened checkout at the gateway...
+            for checked_out in [false, true] {
+                let (_concert, ga) = concert(2).await;
+                let late = ga.hold(2).await.unwrap();
+                if checked_out {
+                    late.checkout().await.unwrap();
+                }
+                run_out(late.id).await;
+                Tickets::sweep().await.unwrap();
+                let _resold = ga.hold(2).await.unwrap();
 
-            let id = late.id;
-            assert!(matches!(
-                refused(late.pay(Payment::offline("cash")).await),
-                Error::SoldOut { requested: 2, .. }
-            ));
-            let order = Order::first_where(Order::hold_id.eq(id))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (order.status, order.refund_reason.as_deref()),
-                (OrderStatus::Refunded, Some("payment_after_expiry"))
-            );
-            assert!(
-                cluster.gateway.refunds().is_empty(),
-                "cash goes back at the till"
-            );
-            assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
+                let id = late.id;
+                assert!(matches!(
+                    refused(late.pay(Payment::offline("cash")).await),
+                    Error::SoldOut { requested: 2, .. }
+                ));
+                let order = Order::first_where(Order::hold_id.eq(id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    (order.status, order.refund_reason.as_deref()),
+                    (OrderStatus::Refunded, Some("payment_after_expiry"))
+                );
+                assert_eq!(order.gateway, "offline", "{checked_out}");
+                assert!(
+                    cluster.gateway.refunds().is_empty(),
+                    "cash goes back at the till"
+                );
+                assert_eq!((fresh(&ga).await.sold, fresh(&ga).await.held), (0, 2));
+            }
         })
         .await;
 }
@@ -3965,7 +4009,7 @@ async fn a_box_office_payment_closes_the_buyers_checkout_session_first() {
         .await;
 
     // Stripe that fails to answer closes nothing, so the till waits; one that says the session
-    // can't be closed, as it's complete or expired already, lets it take the money...
+    // can't be closed, as it expired already, lets it take the money...
     let stripe = with_stripe(&cluster, "testing");
     stripe
         .scope(async || {
@@ -3977,6 +4021,10 @@ async fn a_box_office_payment_closes_the_buyers_checkout_session_first() {
                         .push(client::response().status(400).json(
                             json!({ "error": { "message": "This Checkout Session is expired." } }),
                         )),
+                )
+                .with(
+                    "api.stripe.com/v1/checkout/sessions/cs_till",
+                    json!({ "id": "cs_till", "status": "expired" }),
                 )
                 .with(
                     "api.stripe.com/v1/checkout/sessions",
@@ -4000,6 +4048,93 @@ async fn a_box_office_payment_closes_the_buyers_checkout_session_first() {
                     && request.header("idempotency-key") == Some(key.as_str())
             });
             assert_eq!(expired.count(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_office_payment_for_an_order_paid_at_its_checkout_session_is_refused() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (_concert, ga) = concert(10).await;
+            // The buyer paid at their session, and its webhook comes after the till asks...
+            let late = ga.hold(2).await.unwrap();
+            let session = late.checkout().await.unwrap().session_id;
+            let webhook = cluster.gateway.paid(&session);
+            let refused = late.pay(Payment::offline("cash")).await.unwrap_err();
+            assert!(refused.is_paid_elsewhere(), "{refused}");
+            Webhooks::receive(webhook).await.unwrap();
+            let order = Order::first_where(Order::gateway_session_id.eq(&session))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(order.gateway_payment_id, Some(format!("pi_fake_{session}")));
+            assert_eq!(order.tickets().count().await.unwrap(), 2);
+
+            // ...or before it...
+            let early = ga.hold(2).await.unwrap();
+            let (order, _tickets, _session) = bought(&cluster, &early).await;
+            let refused = early.pay(Payment::offline("cash")).await.unwrap_err();
+            assert!(refused.is_paid_elsewhere(), "{refused}");
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(order.gateway, "fake");
+
+            // ...while the till's own payment, told again, is the one it took.
+            let till = ga.hold(1).await.unwrap();
+            let paid = till.clone().pay(Payment::offline("cash")).await.unwrap();
+            let again = till.pay(Payment::offline("cash")).await.unwrap();
+            assert_eq!(again.order().id, paid.order().id);
+        })
+        .await;
+
+    // Stripe says it can't close a session that's complete, and the webhook settles it...
+    let not_open = "Only Checkout Sessions with a status in [\"open\"] can be expired.";
+    let stripe = with_stripe(&cluster, "testing");
+    let order = stripe
+        .scope(async || {
+            let _http = client::fake()
+                .with(
+                    "/expire",
+                    client::response()
+                        .status(400)
+                        .json(json!({ "error": { "message": not_open } })),
+                )
+                .with(
+                    "api.stripe.com/v1/checkout/sessions/cs_paid",
+                    json!({ "id": "cs_paid", "status": "complete" }),
+                )
+                .with(
+                    "api.stripe.com/v1/checkout/sessions",
+                    json!({ "id": "cs_paid", "url": "https://checkout.stripe.com/c/pay/cs_paid" }),
+                );
+            let (_concert, ga) = concert(10).await;
+            let hold = ga.hold(1).await.unwrap();
+            let order = hold.checkout().await.unwrap().order;
+            let refused = hold.pay(Payment::offline("cash")).await.unwrap_err();
+            assert!(refused.is_paid_elsewhere(), "{refused}");
+            let order = Order::find_or_fail(order.id).await.unwrap();
+            assert_eq!(
+                (order.status, order.gateway.as_str()),
+                (OrderStatus::Pending, "stripe")
+            );
+            order.id
+        })
+        .await;
+    let (signature, body) = completed("evt_paid", "cs_paid", order, 4900);
+    stripe
+        .post("/stripe/webhook")
+        .header("content-type", "application/json")
+        .header("stripe-signature", signature)
+        .body(body)
+        .await
+        .assert_ok();
+    stripe
+        .scope(async || {
+            let order = Order::find_or_fail(order).await.unwrap();
+            assert_eq!(order.status, OrderStatus::Paid);
+            assert_eq!(order.gateway_payment_id.as_deref(), Some("pi_cs_paid"));
         })
         .await;
 }
@@ -4226,6 +4361,124 @@ async fn a_hold_of_a_ticket_type_loaded_before_its_pool_or_limits_changed_takes_
             assert_eq!(ga.held, 1);
             assert_eq!(Pool::find_or_fail(venue.id).await.unwrap().held, 1);
             assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_types_pool_and_seats_stay_while_it_has_tickets_held_or_sold() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let pool = async |name: &str| {
+                let pools = concert.pools();
+                pools.create().name(name).capacity(10).await.unwrap()
+            };
+            let (hall, lawn) = (pool("Hall").await, pool("Lawn").await);
+            let make = async |name: &str, pool: &Pool| {
+                (concert.ticket_types().create().name(name))
+                    .capacity(10)
+                    .price(usd(4900))
+                    .pool(pool)
+                    .await
+                    .unwrap()
+            };
+            let ga = make("GA", &hall).await;
+            let (picnic, blanket) = (make("Picnic", &lawn).await, make("Blanket", &lawn).await);
+            let held = ga.hold(4).await.unwrap();
+            let _picnic = picnic.hold(4).await.unwrap();
+            // Moved to the lawn with its hold live, the hold would give its four back there, and
+            // the hall would keep them held for ever...
+            let in_use = refused(fresh(&ga).await.update().pool_id(lawn.id).await);
+            assert_eq!(
+                in_use,
+                Error::TicketTypeInUse {
+                    ticket_type: "GA".into(),
+                    change: "pool"
+                }
+            );
+            assert_eq!(
+                in_use.message(),
+                "GA has tickets held or sold, so its pool can't change."
+            );
+            assert!(matches!(
+                refused(fresh(&ga).await.update().seated(true).await),
+                Error::TicketTypeInUse {
+                    change: "seats",
+                    ..
+                }
+            ));
+            assert_eq!(fresh(&ga).await.pool_id, Some(hall.id));
+            held.release().await.unwrap();
+            let pools = async || {
+                let held = async |pool: &Pool| Pool::find_or_fail(pool.id).await.unwrap().held;
+                (held(&hall).await, held(&lawn).await)
+            };
+            assert_eq!(pools().await, (0, 4));
+            assert!(matches!(
+                refused(blanket.hold(7).await),
+                Error::SoldOut { available: 6, .. }
+            ));
+            // ...as a sale would give back a refund's.
+            let sold = fresh(&ga).await.hold(1).await.unwrap();
+            let _paid = sold.pay(Payment::offline("cash")).await.unwrap();
+            assert!(
+                fresh(&ga)
+                    .await
+                    .update()
+                    .pool_id(lawn.id)
+                    .await
+                    .unwrap_err()
+                    .is_ticket_type_in_use()
+            );
+            assert_eq!(consistent(&ga).await.unwrap(), Ok(()));
+            // With none held or sold, it moves, and a copy loaded before moves it there again.
+            let mut empty = make("Standing", &hall).await;
+            fresh(&empty).await.update().pool_id(lawn.id).await.unwrap();
+            assert_eq!(fresh(&empty).await.pool_id, Some(lawn.id));
+            empty.update().pool_id(lawn.id).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_or_a_ticket_type_with_orders_isnt_deleted() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (festival, weekend, parts) = common::weekend(10, 1).await;
+            let held = weekend.hold(1).await.unwrap();
+            let _paid = held.pay(Payment::offline("cash")).await.unwrap();
+            // Each part has the order, though it's the first part's...
+            for part in &parts {
+                assert_eq!(
+                    refused(fresh(part).await.delete().await),
+                    Error::NotDeletable {
+                        name: part.name.clone()
+                    }
+                );
+            }
+            let refusal = refused(festival.delete().await);
+            assert_eq!(
+                refusal.message(),
+                "Rust Fest has orders, so it can't be deleted."
+            );
+            assert_eq!(Order::query().count().await.unwrap(), 1);
+            // ...while one with holds and no orders is deleted, with them.
+            let (concert, ga) = concert(10).await;
+            let _held = ga.hold(2).await.unwrap();
+            let unsold = (concert.ticket_types().create().name("Unsold"))
+                .capacity(10)
+                .price(usd(4900))
+                .await
+                .unwrap();
+            let _unsold = unsold.hold(1).await.unwrap();
+            fresh(&unsold).await.delete().await.unwrap();
+            let id = concert.id;
+            concert.delete().await.unwrap();
+            assert!(Event::find(id).await.unwrap().is_none());
+            assert!(ga.fresh().await.unwrap().is_none());
         })
         .await;
 }
@@ -5476,4 +5729,51 @@ async fn stripe_gets_a_line_for_each_ticket_fee_and_tax_and_charges_the_total() 
     assert_eq!(status().await, OrderStatus::Pending);
     post(completed("evt_paid", "cs_taxed", order.id, 9903)).await;
     assert_eq!(status().await, OrderStatus::Paid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_package_looks_up_has_an_index() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            // A paid order without tickets, a buyer's orders newest first, a refund by the
+            // gateway's id, a ticket type's check-ins and newest holds, an event's tickets by
+            // status, and the foreign keys deleting an event goes through...
+            let lookups: [(&str, &[&str]); 20] = [
+                ("ticketing_orders", &["status", "issued_at", "id"]),
+                ("ticketing_orders", &["user_id", "id"]),
+                ("ticketing_orders", &["event_id"]),
+                ("ticketing_orders", &["ticket_type_id"]),
+                ("ticketing_refunds", &["gateway_refund_id"]),
+                ("ticketing_refunds", &["order_id"]),
+                ("ticketing_tickets", &["ticket_type_id", "checked_in_at"]),
+                ("ticketing_tickets", &["event_id", "status"]),
+                ("ticketing_tickets", &["refund_id"]),
+                ("ticketing_holds", &["ticket_type_id", "id"]),
+                ("ticketing_holds", &["event_id"]),
+                ("ticketing_idempotency_keys", &["order_id"]),
+                ("ticketing_pools", &["event_id"]),
+                ("ticketing_ticket_types", &["event_id"]),
+                ("ticketing_price_tiers", &["ticket_type_id"]),
+                ("ticketing_bundles", &["event_id"]),
+                ("ticketing_bundle_items", &["ticket_type_id"]),
+                ("ticketing_tax_rates", &["event_id"]),
+                ("ticketing_tax_rates", &["ticket_type_id"]),
+                ("ticketing_fees", &["event_id"]),
+            ];
+            let connection = db::default_connection().unwrap();
+            let mut missing = Vec::new();
+            for (table, columns) in lookups {
+                let indexes = connection.schema().indexes(table).await.unwrap();
+                // ...each by an index that starts with its columns.
+                if !indexes.iter().any(|index| {
+                    index.columns.len() >= columns.len()
+                        && index.columns.iter().zip(columns).all(|(a, b)| a == b)
+                }) {
+                    missing.push((table, columns));
+                }
+            }
+            assert!(missing.is_empty(), "no index for {missing:?}");
+        })
+        .await;
 }

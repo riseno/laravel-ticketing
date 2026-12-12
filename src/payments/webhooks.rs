@@ -233,8 +233,16 @@ fn process(event: &PaymentEvent) -> Pin<Box<dyn Future<Output = laravel::Result<
                     gateway: order.gateway.clone(),
                     reference: payment_id.clone(),
                 };
-                if let Settled::Refund(order, _) = settle_and_issue(&order, &payment).await? {
-                    refund_pending(order.id).await?;
+                match settle_and_issue(&order, &payment).await? {
+                    Settled::Refund(order, _) => refund_pending(order.id).await?,
+                    Settled::Elsewhere(order) => tracing::error!(
+                        order = order.id,
+                        session = session_id,
+                        payment = payment_id.as_deref(),
+                        paid_by = order.gateway_payment_id.as_deref(),
+                        "An order paid for already was paid for again at its checkout session; refund one payment by hand"
+                    ),
+                    Settled::Paid(_) | Settled::Already(_) => {}
                 }
                 Ok(())
             }

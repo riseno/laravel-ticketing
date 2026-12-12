@@ -327,8 +327,9 @@ impl<'a> IntoFuture for CheckIn<'a> {
 
 /// Issue `order`'s tickets in the caller's transaction, once: each has its place in the order,
 /// which is unique, so issuing again adds none, and its seat, in seat order, those of each part
-/// of a bundle's hold in turn. Records [`TicketIssued`] for each new one. The order's row is
-/// locked and read first, and an order refunded or cancelled since it was paid is refused with
+/// of a bundle's hold in turn. Records [`TicketIssued`] for each new one, and when the order's
+/// tickets were issued, so [`unissued`] needn't count them. The order's row is locked and read
+/// first, and an order refunded or cancelled since it was paid is refused with
 /// [`Error::OrderNotPaid`], as its stock is back on sale.
 pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
     let order = &crate::models::order::paid(order.id, "issued").await?;
@@ -386,6 +387,10 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
             }
         }
     }
+    db::table(crate::models::order::ORDERS)
+        .filter(col("id").eq(order.id) & col("issued_at").is_null())
+        .update(values! { issued_at: clock::now()? })
+        .await?;
     let tickets = order.tickets().order_by(Ticket::number).get().await?;
     for ticket in tickets
         .iter()
@@ -403,14 +408,15 @@ pub(crate) async fn issue(order: &Order) -> laravel::Result<Vec<Ticket>> {
     Ok(tickets)
 }
 
-/// The paid orders with fewer tickets than they bought, such as after a crash between
-/// [`Hold::pay`](crate::Hold::pay) and [`Hold::issue`](crate::Hold::issue).
+/// The paid orders whose tickets weren't issued, such as after a crash between
+/// [`Hold::pay`](crate::Hold::pay) and [`Hold::issue`](crate::Hold::issue): found by the index on
+/// `(status, issued_at, id)`, as a count of every paid order's tickets read them all. It's ordered
+/// as the index is: by `id` alone, PostgreSQL walks the primary key, expecting such an order among
+/// the first, and reads every order when there's none.
 pub(crate) async fn unissued(limit: u64) -> laravel::Result<Vec<i64>> {
     db::table(crate::models::order::ORDERS)
-        .filter(col("status").eq(crate::OrderStatus::Paid))
-        .filter(db::raw!(
-            "quantity > (SELECT COUNT(*) FROM ticketing_tickets WHERE ticketing_tickets.order_id = ticketing_orders.id)"
-        ))
+        .filter(col("status").eq(crate::OrderStatus::Paid) & col("issued_at").is_null())
+        .order_by("issued_at")
         .order_by("id")
         .limit(limit)
         .pluck("id")

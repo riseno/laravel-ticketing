@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- A box office's `hold.pay(..)` of an order the buyer paid for at its checkout session, before or after the gateway's webhook came, or that another payment paid, fails with the new `Error::PaidElsewhere`, 409, and records nothing, so the till takes no second payment; 0.2.0 took it, and a late webhook's card payment was then dropped. `PaymentGateway::expire_checkout` fails with it for a session that was paid: Stripe's, when Stripe won't expire a session it says is complete, and the fake's, for a session given to `paid(..)` or `pay(..)`. A gateway's own `expire_checkout` that returns `Ok` for a paid session still lets the till take the money. A card payment that comes for an order paid already some other way is logged as an error, to refund one of them by hand.
+- A box-office payment refused because its hold's stock was sold since is recorded as the till's, so its refund isn't sent to the gateway the buyer had opened checkout at.
+- A ticket type's `pool_id` or `seated` changed while it has tickets held or sold is refused with the new `Error::TicketTypeInUse`, 409, as its holds and orders would give their stock back to a pool or seats they didn't take it from; 0.2.0 moved it, and the old pool's count stayed taken for good.
+- Deleting an event, or a ticket type, that has orders, its own or a bundle's, is refused with the new `Error::NotDeletable`, 409, on every database, so the orders, tickets and refunds the books need stay; 0.2.0 deleted them with it on PostgreSQL and SQLite, and failed with a foreign key error on MySQL. One without orders still deletes, with its holds and the rest.
+- A migration, `0001_01_02_000010`, adds the orders' `issued_at`, set when an order's tickets are issued, and sets it for the paid orders that have their tickets. The sweeper looks for a paid order whose tickets weren't issued by it, so it no longer counts every paid order's tickets each minute.
+- A migration, `0001_01_02_000011`, indexes what the package looks up and deletes by: a buyer's orders, a refund by the gateway's id, an order's refunds, a refund's tickets, a ticket type's check-ins and newest holds, an event's tickets by status, and the foreign keys deleting an event goes through. With `0001_01_02_000010`, it took 8 s on PostgreSQL 16 and 22 s on MySQL 8.4 at 900,000 orders and 1.6 million tickets, so run them outside a sale.
+
 ## 0.2.0
 
 Released 2026-12-11.

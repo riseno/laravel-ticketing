@@ -63,8 +63,9 @@ pub trait PaymentGateway: Send + Sync + 'static {
     /// session, as a retry after a crash sends the same key.
     async fn create_checkout(&self, request: &CheckoutRequest) -> laravel::Result<GatewaySession>;
 
-    /// Close the order's checkout session, so it can't be paid any more. A session that's closed
-    /// already is fine.
+    /// Close the order's checkout session, so it can't be paid any more. A session that expired
+    /// already is fine; one that was paid, though its webhook may not have come yet, fails with
+    /// [`Error::PaidElsewhere`](crate::Error::PaidElsewhere), so the box office takes no money.
     async fn expire_checkout(&self, order: &Order) -> laravel::Result<()>;
 
     /// Refund `amount` of the order's payment, all of it or part, and return the gateway's

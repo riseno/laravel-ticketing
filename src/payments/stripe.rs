@@ -96,18 +96,28 @@ impl Stripe {
             .header("idempotency-key", key)
             .form(form)
             .await?;
-        let body: Value = response.json().unwrap_or(Value::Null);
-        if !response.successful() {
-            let message = body["error"]["message"]
-                .as_str()
-                .map_or_else(|| format!("status {}", response.status()), str::to_owned);
-            return Ok(Err((
-                response.status().as_u16(),
-                format!("Stripe: {message}"),
-            )));
-        }
-        Ok(Ok(body))
+        Ok(answer(&response))
     }
+
+    /// Get the object at `path`, or the status and message of Stripe's refusal.
+    async fn get(&self, path: &str) -> laravel::Result<Result<Value, (u16, String)>> {
+        let response = client::get(format!("{}{path}", self.api_base))
+            .token(&self.secret)
+            .await?;
+        Ok(answer(&response))
+    }
+}
+
+/// Stripe's answer, or the status and message of its refusal.
+fn answer(response: &client::Response) -> Result<Value, (u16, String)> {
+    let body: Value = response.json().unwrap_or(Value::Null);
+    if !response.successful() {
+        let message = body["error"]["message"]
+            .as_str()
+            .map_or_else(|| format!("status {}", response.status()), str::to_owned);
+        return Err((response.status().as_u16(), format!("Stripe: {message}")));
+    }
+    Ok(body)
 }
 
 /// The application's `STRIPE_PREFIX`, if it has one.
@@ -222,14 +232,27 @@ impl PaymentGateway for Stripe {
             return Ok(());
         };
         let key = format!("ticketing-order-{}-expire", order.id);
-        let path = format!("/v1/checkout/sessions/{session}/expire");
-        match self.send(&path, &key, Vec::new()).await? {
-            Ok(_) => Ok(()),
-            // A session that's complete or expired already can't be paid either...
-            Err((400..=499, message)) => {
-                tracing::info!(order = order.id, %message, "Stripe didn't expire the checkout session");
+        let path = format!("/v1/checkout/sessions/{session}");
+        let message = match self
+            .send(&format!("{path}/expire"), &key, Vec::new())
+            .await?
+        {
+            Ok(_) => return Ok(()),
+            Err((400..=499, message)) => message,
+            Err((_, message)) => return Err(Error::Gateway(message).into()),
+        };
+        // Stripe expires only an open session: one that's complete was paid, though its webhook
+        // may not have come yet, and one that's expired, or that Stripe doesn't have, can't be...
+        match self.get(&path).await? {
+            Ok(found) if found["status"] == "complete" => {
+                Err(Error::PaidElsewhere { order: order.id }.into())
+            }
+            Ok(found) if found["status"] == "expired" => Ok(()),
+            Err((404, _)) => {
+                tracing::info!(order = order.id, %message, "Stripe has no such checkout session");
                 Ok(())
             }
+            Ok(_) => Err(Error::Gateway(message).into()),
             Err((_, message)) => Err(Error::Gateway(message).into()),
         }
     }

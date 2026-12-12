@@ -1,10 +1,11 @@
-use laravel::db::{self, col};
+use laravel::db::{self, col, values};
 use laravel::model::{BelongsTo, Changes, Draft, HasMany, Hooks, model};
 use laravel::time::Timestamp;
 
 use laravel_currency::Currency;
 
-use crate::database::clock;
+use crate::database::{clock, stock};
+use crate::models::order::ORDERS;
 use crate::{
     Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, QuoteRequest,
     TaxRate, Waitlist,
@@ -21,7 +22,10 @@ use crate::{
 ///
 /// An event with fixed fees or promo codes with an amount off sells in their currency: a ticket
 /// type made or changed into another is refused with [`Error::InvalidFee`] or
-/// [`Error::InvalidPromoCode`].
+/// [`Error::InvalidPromoCode`]. Its pool, and whether it has seats, stay while it has tickets
+/// held or sold, as they give their stock back to them: an update of either is refused with
+/// [`Error::TicketTypeInUse`]. One with orders, its own or a bundle's, can't be deleted:
+/// `delete` fails with [`Error::NotDeletable`].
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -277,8 +281,48 @@ impl Hooks for TicketType {
         one_currency(event, &name, currency).await
     }
 
-    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
-        one_currency(self.event_id, &self.name, self.price.currency).await
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        one_currency(self.event_id, &self.name, self.price.currency).await?;
+        let change = match (changes.has(Self::pool_id), changes.has(Self::seated)) {
+            (true, _) => "pool",
+            (_, true) => "seats",
+            _ => return Ok(()),
+        };
+        // Holds and orders give their stock back to the pool and seats the ticket type has then,
+        // so they're kept while it has any: changed in one update that a hold taking stock at
+        // once waits for, which then sees what it took, or makes take none...
+        let kept = db::table(stock::TYPES)
+            .filter(col("id").eq(self.id) & col("held").eq(0) & col("sold").eq(0))
+            .update(values! { pool_id: self.pool_id, seated: self.seated })
+            .await?;
+        if kept == 0 {
+            // ...but MySQL counts only the rows an update changes, so this one may have found
+            // them changed already, by another copy of the ticket type.
+            let now = Self::find_or_fail(self.id).await?;
+            if (now.pool_id, now.seated) != (self.pool_id, self.seated) {
+                return Err(Error::TicketTypeInUse {
+                    ticket_type: self.name.clone(),
+                    change,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        // A bundle's order is its first hold's, and each part's hold names the first...
+        let id = self.id;
+        let ordered = db::table(ORDERS).filter(db::raw!(
+            "hold_id IN (SELECT COALESCE(bundle_hold_id, id) FROM ticketing_holds WHERE ticket_type_id = {id})"
+        ));
+        if ordered.exists().await? {
+            return Err(Error::NotDeletable {
+                name: self.name.clone(),
+            }
+            .into());
+        }
+        Ok(())
     }
 }
 

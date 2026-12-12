@@ -1,10 +1,13 @@
-use laravel::model::{BelongsTo, HasMany, model};
+use laravel::db::{self, col};
+use laravel::model::{BelongsTo, HasMany, Hooks, model};
 use laravel::time::Timestamp;
 
-use crate::{Bundle, Fee, Pool, PromoCode, TaxRate, TicketType, Venue};
+use crate::models::order::ORDERS;
+use crate::{Bundle, Error, Fee, Pool, PromoCode, TaxRate, TicketType, Venue};
 
 /// Something people buy tickets to: a concert, a conference, a museum's day. Its ticket types,
-/// pools and promo codes are created through it.
+/// pools and promo codes are created through it. One with orders can't be deleted, as their
+/// payments, refunds and tickets are kept: `delete` fails with [`Error::NotDeletable`].
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -21,7 +24,7 @@ use crate::{Bundle, Fee, Pool, PromoCode, TaxRate, TicketType, Venue};
 ///     .await?;
 /// # Ok(()) }
 /// ```
-#[model(table = "ticketing_events")]
+#[model(table = "ticketing_events", hooks)]
 #[non_exhaustive]
 pub struct Event {
     pub id: i64,
@@ -57,4 +60,17 @@ pub struct Event {
     /// The booking fees on its orders.
     #[has_many]
     pub fees: HasMany<Fee>,
+}
+
+impl Hooks for Event {
+    async fn deleting(&self) -> laravel::Result<()> {
+        let ordered = db::table(ORDERS).filter(col("event_id").eq(self.id));
+        if ordered.exists().await? {
+            return Err(Error::NotDeletable {
+                name: self.name.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
 }

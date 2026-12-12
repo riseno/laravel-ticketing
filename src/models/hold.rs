@@ -270,7 +270,8 @@ impl Hold {
     /// # Errors
     ///
     /// Fails with [`Error::Gateway`] when the buyer's checkout session couldn't be closed, so take
-    /// no money until it can; with [`Error::SoldOut`], [`Error::UserLimitExceeded`],
+    /// no money until it can; with [`Error::PaidElsewhere`] when the buyer paid at it already, or
+    /// the order was paid by another payment; with [`Error::SoldOut`], [`Error::UserLimitExceeded`],
     /// [`Error::EventLimitExceeded`] or [`Error::AdmissionUsedUp`] as above; or when the database
     /// can't be written.
     pub async fn pay(self, payment: Payment) -> laravel::Result<Hold<Paid>> {
@@ -296,6 +297,9 @@ impl Hold {
                     record,
                     state: Paid { order },
                 })
+            }
+            payments::Settled::Elsewhere(order) => {
+                Err(Error::PaidElsewhere { order: order.id }.into())
             }
             // Its order is recorded as refunded, as a late gateway payment's would be...
             payments::Settled::Refund(order, refusal) => {

@@ -282,7 +282,10 @@ async fn free(order: Order, success_url: String) -> laravel::Result<CheckoutSess
         reference: Some("free".into()),
     };
     let order = match payments::settle_and_issue(&order, &payment).await? {
-        Settled::Paid(order) | Settled::Already(order) | Settled::Refund(order, _) => order,
+        Settled::Paid(order)
+        | Settled::Already(order)
+        | Settled::Elsewhere(order)
+        | Settled::Refund(order, _) => order,
     };
     Ok(CheckoutSession {
         session_id: String::new(),

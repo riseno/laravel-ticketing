@@ -83,6 +83,13 @@ pub enum Error {
     #[error("hold {hold} is {status}, so it can't be checked out; hold the tickets again")]
     #[status(409)]
     HoldClosed { hold: i64, status: String },
+    /// The order was paid for already, at its checkout session or by another payment, so the
+    /// hold can't be paid for again.
+    #[error(
+        "order {order} has been paid for already, at its checkout session or by another payment; take no money for it"
+    )]
+    #[status(409)]
+    PaidElsewhere { order: i64 },
     /// No promo code of this event has the code.
     #[error("there's no promo code `{code}` for this event; check the spelling")]
     #[status(422)]
@@ -234,6 +241,23 @@ pub enum Error {
     #[error("the promo code {code} can't be used like that: {message}")]
     #[status(422)]
     InvalidPromoCode { code: String, message: String },
+    /// A ticket type's pool or seats can't change while it has tickets held or sold, as their
+    /// stock goes back to the pool and seats it has when they end or are refunded.
+    #[error(
+        "{ticket_type} has tickets held or sold, so its {change} can't change; change it before it goes on sale, or sell from another ticket type"
+    )]
+    #[status(409)]
+    TicketTypeInUse {
+        ticket_type: String,
+        change: &'static str,
+    },
+    /// An event or a ticket type with orders can't be deleted, as their payments, refunds and
+    /// tickets are kept.
+    #[error(
+        "{name} has orders, so it can't be deleted; keep it, as its orders' payments, refunds and tickets are kept"
+    )]
+    #[status(409)]
+    NotDeletable { name: String },
     /// The payment gateway refused a call or couldn't be reached. Its message is kept.
     #[error(
         "the payment gateway failed: {0}; a checkout can be tried again, and the sweeper sends refunds and expiries again"
@@ -296,6 +320,9 @@ impl Error {
             }
             Self::HoldClosed { .. } => {
                 "These tickets aren't held for you any more. Choose them again.".to_owned()
+            }
+            Self::PaidElsewhere { .. } => {
+                "These tickets have been paid for already. Take no payment for them.".to_owned()
             }
             Self::PromoCodeNotFound { code } => format!("The code {code} isn't valid for this event."),
             Self::PromoCodeUsedUp { code, .. } => format!("The code {code} has been used up."),
@@ -375,6 +402,11 @@ impl Error {
             Self::InvalidPromoCode { code, message } => {
                 format!("The promo code {code} can't be used like that: {message}.")
             }
+            Self::TicketTypeInUse {
+                ticket_type,
+                change,
+            } => format!("{ticket_type} has tickets held or sold, so its {change} can't change."),
+            Self::NotDeletable { name } => format!("{name} has orders, so it can't be deleted."),
             Self::Gateway(_) => {
                 "The payment provider couldn't be reached. Try again in a moment.".to_owned()
             }
@@ -483,6 +515,7 @@ checks! {
     is_event_limit_exceeded => EventLimitExceeded,
     is_hold_expired => HoldExpired,
     is_hold_closed => HoldClosed,
+    is_paid_elsewhere => PaidElsewhere,
     is_promo_code_not_found => PromoCodeNotFound,
     is_promo_code_used_up => PromoCodeUsedUp,
     is_promo_code_expired => PromoCodeExpired,
@@ -512,6 +545,8 @@ checks! {
     is_invalid_tax_rate => InvalidTaxRate,
     is_invalid_fee => InvalidFee,
     is_invalid_promo_code => InvalidPromoCode,
+    is_ticket_type_in_use => TicketTypeInUse,
+    is_not_deletable => NotDeletable,
     is_gateway => Gateway,
     is_invalid_signature => InvalidSignature,
     is_not_configured => NotConfigured,
@@ -587,6 +622,7 @@ mod tests {
                 hold: 1,
                 status: "released".into(),
             },
+            Error::PaidElsewhere { order: 2 },
             Error::PromoCodeNotFound {
                 code: "EARLY".into(),
             },
@@ -675,6 +711,13 @@ mod tests {
             Error::InvalidPromoCode {
                 code: "EARLY".into(),
                 message: text(),
+            },
+            Error::TicketTypeInUse {
+                ticket_type: "VIP".into(),
+                change: "pool",
+            },
+            Error::NotDeletable {
+                name: "Rust Fest".into(),
             },
             Error::Gateway("card_declined".into()),
             Error::InvalidSignature("no v1".into()),
