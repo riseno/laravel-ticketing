@@ -4485,6 +4485,63 @@ async fn an_event_or_a_ticket_type_with_orders_isnt_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_type_deleted_with_holds_gives_their_stock_back_first() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let (festival, weekend, [saturday, sunday, parking]) = common::weekend(10, 5).await;
+            let grounds = (festival.pools().create().name("Grounds"))
+                .capacity(4)
+                .await
+                .unwrap();
+            let mut days = [saturday, sunday];
+            for day in &mut days {
+                day.update().pool_id(grounds.id).await.unwrap();
+            }
+            let [saturday, sunday] = days;
+            let taylor = user("Taylor").await;
+            let _alone = saturday.hold(1).for_user(&taylor).await.unwrap();
+            let bundled = weekend.hold(1).for_user(&taylor).await.unwrap();
+            assert_eq!(
+                bundled.parts().await.unwrap()[0].ticket_type_id,
+                saturday.id
+            );
+            // The pool's last is offered to the first in Saturday's line, and the next waits...
+            for name in ["Abigail", "Jordan"] {
+                saturday.waitlist().join(&user(name).await).await.unwrap();
+            }
+            assert_eq!(outbox("WaitlistOffered").await, 1);
+            assert_eq!(grounds.fresh().await.unwrap().unwrap().held, 4);
+
+            // Deleting Saturday releases its holds, the weekend whole, as their first part is
+            // Saturday's: the pool, Sunday, Parking and Taylor's limits get their stock back...
+            fresh(&saturday).await.delete().await.unwrap();
+            assert_eq!(grounds.fresh().await.unwrap().unwrap().held, 0);
+            for kept in [&sunday, &parking] {
+                assert_eq!(fresh(kept).await.held, 0);
+                assert_eq!(consistent(kept).await.unwrap(), Ok(()));
+            }
+            let active = HoldRecord::query()
+                .filter(HoldRecord::status.eq(HoldStatus::Active))
+                .count()
+                .await
+                .unwrap();
+            assert_eq!(active, 0);
+            let counted: Option<i64> = db::table("ticketing_event_purchases")
+                .filter(col("user_id").eq(taylor.id))
+                .sum("quantity")
+                .await
+                .unwrap();
+            assert_eq!(counted.unwrap_or(0), 0);
+            assert_eq!(outbox("HoldReleased").await, 5);
+            // ...without offering Saturday's to the one waiting, as its line goes with it.
+            assert_eq!(outbox("WaitlistOffered").await, 1);
+            let _sunday = sunday.hold(4).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn amounts_in_ariary_dinars_and_krona_are_ones_stripe_takes() {
     let cluster = one().await;
     cluster

@@ -254,7 +254,7 @@ fn process(event: &PaymentEvent) -> Pin<Box<dyn Future<Output = laravel::Result<
                     return Ok(());
                 };
                 db::transaction_with_attempts(5, async |_| {
-                    hold::end_in_transaction(order.hold_id, HoldStatus::Released)
+                    hold::end_in_transaction(order.hold_id, HoldStatus::Released, None)
                         .await
                         .map(drop)
                 })

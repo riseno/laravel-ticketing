@@ -680,6 +680,9 @@ pub(crate) async fn reserve_all(
     let Some(first) = units.first() else {
         return Ok(Vec::new());
     };
+    // The event's row first, as its foreign keys would lock it after the ticket types' rows,
+    // which a ticket type deleted at once waits for under it.
+    crate::models::event::share(first[0].ticket_type.event_id).await?;
     if first.len() > 1 {
         let stocks: Vec<Stock> = first
             .iter()
@@ -1210,7 +1213,8 @@ pub(crate) fn end(
 ) -> Pin<Box<dyn Future<Output = laravel::Result<bool>> + Send>> {
     Box::pin(async move {
         let ended =
-            db::transaction_with_attempts(5, async |_| end_in_transaction(id, to).await).await?;
+            db::transaction_with_attempts(5, async |_| end_in_transaction(id, to, None).await)
+                .await?;
         let Some(Ended { session }) = ended else {
             return Ok(false);
         };
@@ -1224,8 +1228,13 @@ pub(crate) fn end(
 }
 
 /// End the hold in the caller's transaction: give its stock back, close its unpaid order and
-/// waitlist offer, offer the stock to the waitlist, and record the event.
-pub(crate) async fn end_in_transaction(id: i64, to: HoldStatus) -> laravel::Result<Option<Ended>> {
+/// waitlist offer, offer the stock to the waitlist, but not `deleting`'s, the ticket type being
+/// deleted, and record the event.
+pub(crate) async fn end_in_transaction(
+    id: i64,
+    to: HoldStatus,
+    deleting: Option<i64>,
+) -> laravel::Result<Option<Ended>> {
     if clock::skips_locked()? {
         let mine: Option<i64> = db::table(HOLDS)
             .filter(col("id").eq(id) & col("status").eq(HoldStatus::Active))
@@ -1308,7 +1317,7 @@ pub(crate) async fn end_in_transaction(id: i64, to: HoldStatus) -> laravel::Resu
             .await?;
         }
     }
-    for ticket_type in &ticket_types {
+    for ticket_type in ticket_types.iter().filter(|kept| Some(kept.id) != deleting) {
         Waitlist::offer(ticket_type).await?;
     }
     Ok(Some(Ended {

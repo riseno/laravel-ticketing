@@ -178,10 +178,17 @@ impl Stock {
     /// several taken in this order, no two transactions wait on each other's rows. Without pools,
     /// changing them in the order given is that order, so it locks nothing.
     pub(crate) async fn lock_all(stocks: &[Self]) -> laravel::Result<()> {
-        let mut pools: Vec<i64> = stocks.iter().filter_map(|stock| stock.pool).collect();
-        if pools.is_empty() {
+        if stocks.iter().all(|stock| stock.pool.is_none()) {
             return Ok(());
         }
+        Self::lock_every(stocks).await
+    }
+
+    /// Lock the rows of several stocks, given in any order, as [`Stock::lock_all`] does, with or
+    /// without pools: for a transaction that changes them in an order of its own, as one ending
+    /// several holds does.
+    pub(crate) async fn lock_every(stocks: &[Self]) -> laravel::Result<()> {
+        let mut pools: Vec<i64> = stocks.iter().filter_map(|stock| stock.pool).collect();
         let mut types: Vec<i64> = stocks.iter().map(|stock| stock.ticket_type).collect();
         for ids in [&mut types, &mut pools] {
             ids.sort_unstable();

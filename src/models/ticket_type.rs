@@ -4,11 +4,13 @@ use laravel::time::Timestamp;
 
 use laravel_currency::Currency;
 
+use crate::database::stock::Stock;
 use crate::database::{clock, latest, stock};
+use crate::models::hold::{self, HOLDS};
 use crate::models::order::ORDERS;
 use crate::{
-    Error, Event, EventSeat, Fee, HoldRequest, Money, Pool, PriceTier, PromoCode, QuoteRequest,
-    TaxRate, Waitlist,
+    Error, Event, EventSeat, Fee, HoldRequest, HoldStatus, Money, Pool, PriceTier, PromoCode,
+    QuoteRequest, TaxRate, Waitlist,
 };
 
 /// What a ticket is, as the business defines it: a name, a price, a capacity, and optionally a
@@ -25,8 +27,10 @@ use crate::{
 /// [`Error::InvalidPromoCode`]. Its pool, and whether it has seats, stay while it has tickets
 /// held or sold, as they give their stock back to them: an update of either is refused with
 /// [`Error::TicketTypeInUse`]. One with orders, its own or a bundle's, can't be deleted:
-/// `delete` fails with [`Error::NotDeletable`]. Its `deleting` hook deletes it, in the transaction
-/// that checks, so `TicketType::destroy` counts none, though `Deleted` still fires.
+/// `delete` fails with [`Error::NotDeletable`]. One with active holds releases them first, a
+/// bundle's whole, so they give back their pool's stock and their buyers' counts. Its `deleting`
+/// hook deletes it, in the transaction that checks, so `TicketType::destroy` counts none, though
+/// `Deleted` still fires.
 ///
 /// ```no_run
 /// use laravel::prelude::*;
@@ -331,6 +335,12 @@ impl Hooks for TicketType {
         let ordered = db::table(ORDERS).filter(db::raw!(
             "hold_id IN (SELECT COALESCE(bundle_hold_id, id) FROM ticketing_holds WHERE ticket_type_id = {id})"
         ));
+        let shared = Self::query().filter(db::raw!(
+            "id = {id} OR id IN (SELECT ticket_type_id FROM ticketing_bundle_items WHERE bundle_id IN (SELECT bundle_id FROM ticketing_bundle_items WHERE ticket_type_id = {id}))"
+        ));
+        let active = db::table(HOLDS)
+            .select(["id", "bundle_hold_id"])
+            .filter(col("ticket_type_id").eq(id) & col("status").eq(HoldStatus::Active));
         // ...and its foreign keys only the first part's ticket type, so it's the event's row that's
         // locked, as deleting the event locks it.
         db::transaction_with_attempts(5, async |_| {
@@ -340,6 +350,27 @@ impl Hooks for TicketType {
                     name: self.name.clone(),
                 }
                 .into());
+            }
+            // Its active holds would go with it and keep their stock, a pool's and a bundle's
+            // other parts' too, so they're released first, each whole by its first part, locked
+            // as the sweeper locks one. A hold made at once waits for the event's row, so a plain
+            // read finds them all. Then the rows of every ticket type they can be of, its own and
+            // its bundles', and their pools' are locked, in the order holding takes them, as
+            // ending several changes them in its own.
+            let mut holds: Vec<i64> = (active.get::<(i64, Option<i64>)>().await?.into_iter())
+                .map(|(part, first)| first.unwrap_or(part))
+                .collect();
+            holds.sort_unstable();
+            holds.dedup();
+            for &first in &holds {
+                hold::lock(first).await?;
+            }
+            if !holds.is_empty() {
+                let stocks: Vec<Stock> = shared.get().await?.iter().map(Stock::of).collect();
+                Stock::lock_every(&stocks).await?;
+            }
+            for first in holds {
+                hold::end_in_transaction(first, HoldStatus::Released, Some(id)).await?;
             }
             Self::query().filter(Self::id.eq(id)).delete().await?;
             Ok(())

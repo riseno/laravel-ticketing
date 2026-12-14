@@ -3083,6 +3083,8 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
         vec![(saturday.id, 1), (sunday.id, 1), (parking.id, 1)],
         vec![(saturday.id, 1), (sunday.id, 1)],
         vec![(sunday.id, 1), (parking.id, 2)],
+        vec![(saturday.id, 1)],
+        vec![(parking.id, 1)],
     ];
     let shared = Arc::new((ticket_types.clone(), bundles, buyers));
 
@@ -3091,35 +3093,34 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
         Box::pin(async move {
             let (ticket_types, bundles, buyers) = &*shared;
             let buyer = &buyers[i % buyers.len()];
+            let quantity = 1 + i64::from(i % 5 < 3 && i % 2 == 0);
             let hold = match i % 5 {
-                0..3 => (bundles[i % 5]).hold(1 + i64::from(i % 2 == 0)),
-                3 => ticket_types[0].hold(1),
-                _ => ticket_types[2].hold(1),
+                0..3 => (bundles[i % 5]).hold(quantity),
+                3 => ticket_types[0].hold(quantity),
+                _ => ticket_types[2].hold(quantity),
             };
             let hold = if i % 3 == 0 {
                 hold.await
             } else {
                 hold.for_user(buyer).await
             };
-            (i % 5, hold)
+            (i % 5, quantity, (i % 3 != 0).then_some(buyer.id), hold)
         })
     })
     .await;
 
     let other: Vec<_> = results
         .iter()
-        .filter_map(|(_, result)| result.as_ref().err())
+        .filter_map(|(.., result)| result.as_ref().err())
         .filter(|error| !error.is_sold_out() && !error.is_user_limit_exceeded())
         .map(ToString::to_string)
         .collect();
     assert!(other.is_empty(), "unexpected failures: {other:?}");
-    let held = results.iter().filter(|(_, result)| result.is_ok()).count();
-    assert!(held > 20, "{held} held");
     cluster
         .on(2, async || {
-            for (kind, result) in &results {
-                if let (Ok(hold), Some(items)) = (result, items.get(*kind)) {
-                    whole(hold, items).await;
+            for (kind, _, _, result) in &results {
+                if let Ok(hold) = result {
+                    whole(hold, &items[*kind]).await;
                 }
             }
             let [saturday, sunday, parking] = [
@@ -3137,6 +3138,47 @@ async fn bundles_and_their_ticket_types_rushed_on_three_servers_are_held_whole_o
                 .unwrap();
             assert_eq!(pool, saturday.held + sunday.held);
             assert!(pool <= 60 && parking.held <= 25);
+            // Nothing is let go in the rush, so what's left only shrinks, and a buyer's counts
+            // only grow: a hold refused doesn't fit what's left at the end, or its buyer's limit.
+            let counts: Vec<(i64, i64, i64)> = db::table("ticketing_purchases")
+                .select(["user_id", "ticket_type_id", "quantity"])
+                .get()
+                .await
+                .unwrap();
+            let types = [&saturday, &sunday, &parking];
+            for (kind, quantity, buyer, result) in &results {
+                let Err(refusal) = result else { continue };
+                let needs: Vec<(&TicketType, i64)> = (items[*kind].iter())
+                    .map(|&(id, each)| {
+                        let ticket_type = types.into_iter().find(|of| of.id == id).unwrap();
+                        (ticket_type, each * quantity)
+                    })
+                    .collect();
+                let fits = if refusal.is_sold_out() {
+                    let pooled: i64 = (needs.iter())
+                        .filter(|(ticket_type, _)| ticket_type.pool_id.is_some())
+                        .map(|(_, need)| need)
+                        .sum();
+                    pooled <= 60 - pool
+                        && (needs.iter())
+                            .all(|(ticket_type, need)| *need <= ticket_type.available())
+                } else {
+                    buyer.is_none_or(|buyer| {
+                        needs.iter().all(|(ticket_type, need)| {
+                            let counted = (counts.iter())
+                                .find(|&&(user, of, _)| (user, of) == (buyer, ticket_type.id))
+                                .map_or(0, |&(.., counted)| counted);
+                            ticket_type
+                                .max_per_user
+                                .is_none_or(|max| counted + need <= max)
+                        })
+                    })
+                };
+                assert!(
+                    !fits,
+                    "kind {kind} of {quantity} refused though it fits: {refusal}"
+                );
+            }
             // Each buyer's counts are what their holds have...
             for (table, column, of) in [
                 ("ticketing_purchases", "ticket_type_id", saturday.id),
@@ -4643,8 +4685,10 @@ async fn an_order_made_as_its_event_or_a_bundles_ticket_type_is_deleted_stops_th
             })
             .await;
 
-        // ...and a bundle's part deleted from the bundle, or kept for the order: a bundle's order
-        // is its first part's, which the part deleted isn't, but its order lines name each part's.
+        // ...and a bundle's part deleted, and its hold released with it, which a checkout then
+        // refuses and a box office's payment holds again without it, or kept for the order: a
+        // bundle's order is its first part's, which the part deleted isn't, but its order lines
+        // name each part's.
         let cluster = common::cluster(2).await;
         let (weekend, sunday) = cluster
             .on(0, async || {
@@ -4664,7 +4708,8 @@ async fn an_order_made_as_its_event_or_a_bundles_ticket_type_is_deleted_stops_th
         )
         .await;
         assert!(
-            deleted.is_ok() || (refused(&deleted) && ordered.is_ok()),
+            (deleted.is_ok() && (ordered.is_err() || !checkout))
+                || (refused(&deleted) && ordered.is_ok()),
             "{deleted:?}, {ordered:?}"
         );
         cluster
@@ -4678,4 +4723,86 @@ async fn an_order_made_as_its_event_or_a_bundles_ticket_type_is_deleted_stops_th
             })
             .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pooled_ticket_type_deleted_while_held_on_three_servers_gives_back_every_hold() {
+    let cluster = cluster_with(3, |builder, i| {
+        builder.with_env("TICKETING_BATCH_HOLDS", (i != 1).to_string())
+    })
+    .await;
+    // Two days in one pool, and the weekend of both and parking...
+    let (saturday, sunday, parking, weekend, grounds, buyers) = cluster
+        .on(0, async || {
+            let (concert, weekend, [saturday, sunday, parking]) = common::weekend(40, 40).await;
+            let grounds = concert
+                .pools()
+                .create()
+                .name("Grounds")
+                .capacity(60)
+                .await
+                .unwrap();
+            db::table("ticketing_ticket_types")
+                .filter(col("id").is_in([saturday.id, sunday.id]))
+                .update(values! { pool_id: grounds.id })
+                .await
+                .unwrap();
+            let mut buyers = Vec::new();
+            for i in 0..10 {
+                buyers.push(user(&format!("Buyer{i}")).await);
+            }
+            let days = (fresh(&saturday).await, fresh(&sunday).await);
+            (days.0, days.1, parking, weekend, grounds, buyers)
+        })
+        .await;
+    let shared = Arc::new((saturday.clone(), sunday.clone(), weekend, buyers));
+
+    // ...held on every server while Saturday is deleted on one of them.
+    let results = race(&cluster, 90, |i| {
+        let shared = Arc::clone(&shared);
+        Box::pin(async move {
+            let (saturday, sunday, weekend, buyers) = &*shared;
+            if i == 30 {
+                return saturday.clone().delete().await;
+            }
+            let hold = match i % 3 {
+                0 => saturday.hold(1),
+                1 => sunday.hold(1),
+                _ => weekend.hold(1),
+            };
+            hold.for_user(&buyers[i % buyers.len()]).await.map(drop)
+        })
+    })
+    .await;
+
+    results[30].as_ref().unwrap();
+    let mut refusals = results.iter().filter_map(|result| result.as_ref().err());
+    assert!(refusals.all(laravel::Error::is_sold_out));
+    cluster
+        .on(2, async || {
+            let (sunday, parking) = (fresh(&sunday).await, fresh(&parking).await);
+            let pool = Pool::find_or_fail(grounds.id).await.unwrap();
+            assert_eq!(pool.held, sunday.held);
+            for ticket_type in [&sunday, &parking] {
+                assert_eq!(consistent(ticket_type).await.unwrap(), Ok(()));
+            }
+            let held = db::table("ticketing_holds").filter(col("status").eq("active"));
+            let parted = held.clone().filter(db::raw!(
+                "bundle_hold_id NOT IN (SELECT id FROM ticketing_holds WHERE status = 'active')"
+            ));
+            assert_eq!(parted.count().await.unwrap(), 0);
+            let saturdays = held.clone().filter(col("ticket_type_id").eq(saturday.id));
+            assert_eq!(saturdays.count().await.unwrap(), 0);
+            let counts: Vec<(i64, i64)> = db::table("ticketing_event_purchases")
+                .select(["user_id", "quantity"])
+                .get()
+                .await
+                .unwrap();
+            for (user, counted) in counts {
+                let holds = held.clone().filter(col("user_id").eq(user));
+                let has: i64 = holds.sum("quantity").await.unwrap().unwrap_or(0);
+                assert_eq!(counted, has, "the event's count of user {user}");
+            }
+        })
+        .await;
 }

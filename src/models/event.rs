@@ -88,26 +88,22 @@ impl Hooks for Event {
     }
 }
 
-/// Lock the event's row until the transaction ends, which [`share`] waits for: `FOR UPDATE`, as
-/// PostgreSQL's key share doesn't wait for an update's lock, and on SQLite, a write, as it has one
-/// writer.
+/// Lock the event's row until the transaction ends, which [`share`] waits for, by a write: on
+/// PostgreSQL, `FOR UPDATE` would also wait on the key-share locks foreign keys put on the event,
+/// which a transaction can take after rows a delete then waits for, as a late payment counts its
+/// buyer against the event after it has taken its stock again.
 pub(crate) async fn lock(id: i64) -> laravel::Result<()> {
-    let row = db::table("ticketing_events").filter(col("id").eq(id));
-    match db::default_connection()?.driver() {
-        Driver::Sqlite => {
-            row.update(values! { name: col("name") }).await?;
-        }
-        _ => {
-            row.lock_for_update().value::<i64>("id").await?;
-        }
-    }
+    db::table("ticketing_events")
+        .filter(col("id").eq(id))
+        .update(values! { name: col("name") })
+        .await?;
     Ok(())
 }
 
 /// Lock the event's row against [`lock`] until the transaction ends, first in a transaction that
-/// makes an order, so it reads its hold's parts after an event or a ticket type deleted at once,
-/// as MySQL's first read fixes what the transaction sees. On SQLite the hold's lock, a write,
-/// waits for the delete's.
+/// makes a hold or an order, so it reads its hold's parts after an event or a ticket type deleted
+/// at once, as MySQL's first read fixes what the transaction sees. On SQLite the hold's lock, a
+/// write, waits for the delete's.
 pub(crate) async fn share(id: i64) -> laravel::Result<()> {
     if db::default_connection()?.driver() != Driver::Sqlite {
         let row = db::table("ticketing_events").filter(col("id").eq(id));
