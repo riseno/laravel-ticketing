@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
+
+Released on 2026-12-14.
 
 - Deleting a ticket type with active holds releases them first, in the transaction that deletes it, each as a buyer's release ends it, under the same locks, so they give back what they took: their pool's stock, their buyers' counts against the event's limit and their waiting-room admissions. A bundle's hold with a part of it is released whole, and its other parts' stock is offered to their waitlists. 0.2.2 deleted the holds with the ticket type, so a pool it shared sold that many fewer tickets for good, and a bundle's other parts stayed held: for good when the part deleted was the one its buyer holds it by, or else as a hold without that part. Each hold released records `HoldReleased`, and a later `hold.checkout()` of a bundle's hold whose first part is left fails with `Error::HoldClosed`, as it does of a hold its buyer released, where 0.2.2 made its order without the part deleted; a box office's `hold.pay(..)` of it still takes its other parts' stock again while there's enough, as it does for any hold released.
 - Making a hold takes its event's row in share mode first, as making an order does, so it waits for a ticket type or an event being deleted, and the delete locks the event's row by a write, so on MySQL a hold made as its ticket type is deleted no longer deadlocks with the delete, and on PostgreSQL the delete doesn't wait on a late payment counting its buyer against the event. The load test holds as many a second as 0.2.2's.
