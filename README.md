@@ -28,12 +28,14 @@ Every guarantee is the database's: a hold is one conditional `UPDATE`, a payment
 
 ## Install
 
-Requirements: Rust 1.99, `laravel-rust` 0.3.0, and PostgreSQL 13 or later or MySQL 8.0 or later in production. SQLite works for development and tests, on one server.
+Requirements: Rust 1.99, `laravel-rust` 0.4.0, and PostgreSQL 13 or later or MySQL 8.0 or later in production. SQLite works for development and tests, on one server.
 
 ```toml
 [dependencies]
-laravel-ticketing = "0.2"
+laravel-ticketing = "0.3"
 ```
+
+laravel-ticketing 0.2 is for laravel-rust 0.3. 0.3 needs laravel-rust 0.4.0 and laravel-currency 0.2.
 
 **Upgrading from 0.1?** Money is laravel-currency's `Money` now, in ISO 4217's minor units, and a migration moves what 0.1 stored to them, so stop every server and let the queue empty before you deploy and `migrate`. [Upgrading from 0.1](CHANGELOG.md#upgrading-from-01), in the CHANGELOG, has the steps and what changes in code, JSON, stored data and events.
 
