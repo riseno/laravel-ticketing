@@ -6,6 +6,7 @@ Released on 2026-12-20.
 
 - Moves to laravel-rust 0.4.0 (pinned `=0.4.0`) and laravel-currency 0.2. Nothing in the public API changes. 0.2 is for laravel-rust 0.3.
 - Nothing in 0.4.0 changed what ticketing uses, so no code needed a fix. SQLite's transactions begin immediately in 0.4.0, and the distributed tests pass on it.
+- Debug builds of the tests on PostgreSQL and MySQL overflowed their 2 MB test threads in `schedule:run`, which needs about twice the stack on laravel-rust 0.4.0 that it did on 0.3.0, so `.cargo/config.toml` sets `RUST_MIN_STACK` to 4 MB for this repository's tests. It isn't in the published crate.
 - The test of upgrading from 0.1 is removed: it filled a database with laravel-ticketing 0.1.1 from crates.io, which is built on laravel-rust 0.3, and its models and provider can't run beside 0.4's in one test binary. The migrations it covered are unchanged.
 
 ## 0.2.3

@@ -1,0 +1,4 @@
+# `schedule:run` needs about twice the stack on laravel-rust 0.4.0 that it did on 0.3.0, which
+# overflows the 2 MB test threads on PostgreSQL and MySQL in a debug build.
+[env]
+RUST_MIN_STACK = "4194304"
