@@ -2353,23 +2353,32 @@ async fn a_seat_refunded_on_one_server_is_held_again_once_on_the_others() {
             .await;
         let seat = ticket.seat_id.unwrap();
         let (reserved, ticket) = (Arc::new(reserved), Arc::new(ticket));
+        let refunded = Arc::new(AtomicBool::new(false));
         let results = race(&cluster, 7, |i| {
             let (reserved, ticket) = (Arc::clone(&reserved), Arc::clone(&ticket));
+            let refunded = Arc::clone(&refunded);
             Box::pin(async move {
                 if i == 0 {
-                    ticket.refund().await.unwrap();
+                    let refund = ticket.refund().await;
+                    refunded.store(true, Ordering::SeqCst);
+                    refund.unwrap();
                     return None;
                 }
-                for _ in 0..50 {
+                // Each buyer tries until the refund is done, then once more, however long the
+                // refund took to come...
+                loop {
+                    let done = refunded.load(Ordering::SeqCst);
                     match reserved.hold_seats([seat]).await {
                         Ok(hold) => return Some(hold),
                         Err(error) if error.is_seat_taken() || error.is_sold_out() => {
+                            if done {
+                                return None;
+                            }
                             tokio::time::sleep(Duration::from_millis(2)).await;
                         }
                         Err(error) => panic!("unexpected refusal: {error}"),
                     }
                 }
-                None
             })
         })
         .await;
