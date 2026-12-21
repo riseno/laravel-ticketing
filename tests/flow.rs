@@ -510,6 +510,71 @@ async fn a_server_batching_its_holds_makes_and_refuses_them_as_one_that_doesnt()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batching_servers_holds_inside_the_apps_transaction_commit_or_roll_back_with_it() {
+    let cluster = cluster_with(1, |builder, _| {
+        builder.with_env("TICKETING_BATCH_HOLDS", "true")
+    })
+    .await;
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let (_, weekend, ticket_types) = common::weekend(10, 10).await;
+            let [saturday, ..] = &ticket_types;
+            let held = async || {
+                let mut held = Vec::new();
+                for ticket_type in &ticket_types {
+                    let ticket_type = fresh(ticket_type).await;
+                    assert_eq!(consistent(&ticket_type).await.unwrap(), Ok(()));
+                    held.push(ticket_type.held);
+                }
+                held
+            };
+            let counted = async || -> i64 {
+                (db::table("ticketing_event_purchases").filter(col("user_id").eq(taylor.id)))
+                    .value("quantity")
+                    .await
+                    .unwrap()
+                    .unwrap_or(0)
+            };
+            // Outside a transaction, the batcher writes the hold...
+            let _outside = saturday.hold(1).for_user(&taylor).await.unwrap();
+
+            // ...and inside the app's own, it's made in that transaction, which sees it and takes
+            // it back with the rest when it rolls back...
+            let rolled_back = db::transaction(async |_| {
+                let hold = saturday.hold(2).for_user(&taylor).await.unwrap();
+                let _bundle = weekend.hold(1).for_user(&taylor).await.unwrap();
+                assert!(HoldRecord::find(hold.id).await?.is_some());
+                Err::<(), _>(laravel::Error::msg("the app changed its mind"))
+            })
+            .await;
+            assert_eq!(
+                rolled_back.unwrap_err().to_string(),
+                "the app changed its mind"
+            );
+            assert_eq!(held().await, [1, 0, 0]);
+            assert_eq!(counted().await, 1);
+            assert_eq!(outbox("TicketsHeld").await, 1);
+
+            // ...or keeps it when it commits, past a refusal it went on from.
+            db::transaction(async |_| {
+                assert!(saturday.hold(10).await.unwrap_err().is_sold_out());
+                let _hold = saturday.hold(2).for_user(&taylor).await?;
+                let _bundle = weekend.hold(1).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(held().await, [4, 1, 1]);
+            assert_eq!(counted().await, 3);
+            assert_eq!(outbox("TicketsHeld").await, 5);
+            let _after = saturday.hold(1).await.unwrap();
+            assert_eq!(held().await, [5, 1, 1]);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_payment_whose_pool_sold_out_is_refunded_and_takes_nothing_from_its_ticket_type() {
     let cluster = one().await;
     cluster

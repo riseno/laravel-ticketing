@@ -4757,12 +4757,13 @@ async fn a_pooled_ticket_type_deleted_while_held_on_three_servers_gives_back_eve
         .await;
     let shared = Arc::new((saturday.clone(), sunday.clone(), weekend, buyers));
 
-    // ...held on every server while Saturday is deleted on one of them.
+    // ...held on every server while Saturday is deleted on two of them at once, which release
+    // each hold once between them.
     let results = race(&cluster, 90, |i| {
         let shared = Arc::clone(&shared);
         Box::pin(async move {
             let (saturday, sunday, weekend, buyers) = &*shared;
-            if i == 30 {
+            if i == 30 || i == 31 {
                 return saturday.clone().delete().await;
             }
             let hold = match i % 3 {
@@ -4776,6 +4777,7 @@ async fn a_pooled_ticket_type_deleted_while_held_on_three_servers_gives_back_eve
     .await;
 
     results[30].as_ref().unwrap();
+    results[31].as_ref().unwrap();
     let mut refusals = results.iter().filter_map(|result| result.as_ref().err());
     assert!(refusals.all(laravel::Error::is_sold_out));
     cluster

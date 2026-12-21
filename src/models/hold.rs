@@ -491,7 +491,9 @@ impl<'a> HoldRequest<'a> {
                 Unit::Bundle(Box::new(bundle.clone()), self.quantity, ask)
             }
         };
-        let mut parts = if config.batch_holds {
+        // Inside the app's own transaction, the hold is made in it: the batcher's transaction
+        // would commit apart from it, and wait for any lock it holds.
+        let mut parts = if config.batch_holds && !db::in_transaction()? {
             batcher::hold(unit).await?
         } else {
             let unit = parts(vec![unit]).await?.swap_remove(0)?;

@@ -23,7 +23,8 @@ pub struct TicketingConfig {
     pub waitlist_hold_for: ExactDuration,
     /// Whether each server funnels its holds of a ticket type through one task that writes them
     /// in batches, one stock update per batch, read from `TICKETING_BATCH_HOLDS`. It cuts the time
-    /// a rush waits on the ticket type's row; the database enforces every limit either way.
+    /// a rush waits on the ticket type's row; the database enforces every limit either way. A hold
+    /// made inside the app's own transaction is made in it, not batched.
     #[env("TICKETING_BATCH_HOLDS", default = false)]
     pub batch_holds: bool,
     /// The key that signs QR codes, read from `TICKETING_QR_KEY`. Without it, the key comes from
