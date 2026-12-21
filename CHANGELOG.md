@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
+
+Released on 2026-12-21.
 
 - With `TICKETING_BATCH_HOLDS` on, a hold made inside the app's own transaction, such as a `db::transaction(..)`, is made in that transaction, as a hold made with batching off is, so it commits or rolls back with the app's work. laravel-rust 0.4.0's `db::in_transaction()` tells it so. 0.3.0 sent it to the server's batch writer, whose own transaction committed it apart from the app's, so a rollback kept the hold, and on SQLite waited for the app's write lock until the hold failed with "database is locked", after 100 s in the new test. Holds made outside a transaction are batched as before.
 - The distributed test of a pooled ticket type deleted while it's held deletes it on two servers at once, and checks that the pool gets each hold's tickets back once.
