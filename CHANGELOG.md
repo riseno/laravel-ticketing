@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Supports `laravel-rust` 0.5.0, which it now requires, with `laravel-currency` 0.3. laravel-ticketing 0.3.x stays on `laravel-rust` 0.4 and `laravel-currency` 0.2. No API changes; the 0.5.0 breaks (job dispatch returning an `Option`, `retry_on_lost_connection`'s removal, `App`'s new fields) don't touch it.
+- The repository's tests no longer set `RUST_MIN_STACK`: laravel-rust 0.5.0 keeps large futures off the stack in debug builds, which was what `schedule:run` overflowed.
+- laravel-rust 0.5.0 runs a write outside a transaction again after a dropped connection. Every stock, promo-code and refund write is inside a transaction. The lease claims that count an attempt (`attempts + 1` on a webhook, a refund retry or an outbox row) run outside one, so a drop after the commit counts one extra attempt, which only lengthens that row's backoff once.
+
 ## 0.3.1
 
 Released on 2026-12-21.
