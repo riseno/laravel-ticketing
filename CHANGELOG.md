@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- Supports `laravel-rust` 0.7.0, which it now requires, with `laravel-currency` 0.4. laravel-ticketing 0.4.x stays on `laravel-rust` 0.5 and `laravel-currency` 0.3. No API changes; nothing else was forced. MySQL's upserts now fail on a conflict with a second unique index; the purchase-count tables it upserts into have none.
+
 ## 0.4.0
 
 - Supports `laravel-rust` 0.5.0, which it now requires, with `laravel-currency` 0.3. laravel-ticketing 0.3.x stays on `laravel-rust` 0.4 and `laravel-currency` 0.2. No API changes; the 0.5.0 breaks (job dispatch returning an `Option`, `retry_on_lost_connection`'s removal, `App`'s new fields) don't touch it.
